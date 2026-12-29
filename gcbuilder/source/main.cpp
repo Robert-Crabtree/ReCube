@@ -1,4 +1,4 @@
-// GC Builder: the home screen, and the player for one recomp. Games run through gekko-recomp.
+// ReCube: the home screen, and the player for one recomp. Games run through gekko-recomp.
 #include "canvas.hpp"
 #include "gcrt/frontend.hpp"
 #include "gl_canvas.hpp"
@@ -83,7 +83,7 @@ std::string tuning(const std::string& id, const char* kind) {
 
 gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) {
     gcrt::GameInfo game{};
-    game.title = "GC Builder";
+    game.title = "ReCube";
     game.efb_height = 480;
     game.render_divisor = video.half_size ? 2 : 1;
     game.draw_rate = video.skip_frames ? 30 : 0;
@@ -158,6 +158,6 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "home" && argc >= 5) return run_home(argc, argv);
     if (mode == "play" && argc >= 4) return run_play(argc, argv);
-    std::printf("Start GC Builder.sh instead.\n");
+    std::printf("Start ReCube.sh instead.\n");
     return 2;
 }

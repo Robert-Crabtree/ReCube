@@ -489,7 +489,7 @@ private:
             return;
         }
         save_settings();
-        std::printf("Settings: %s\n", confirm_ == kQuit ? "quit" : "return to GC Builder");
+        std::printf("Settings: %s\n", confirm_ == kQuit ? "quit" : "return to ReCube");
         // The launcher goes back to the home screen after a game, unless it finds this.
         if (confirm_ == kQuit)
             if (FILE* f = std::fopen((conf_dir() + "/quit").c_str(), "w")) std::fclose(f);
@@ -613,7 +613,7 @@ private:
             draw_controls();
         } else if (confirm_) {
             const int x = canvas_.w / 2, y = canvas_.h / 2;
-            canvas_.text(x, y - 110, confirm_ == kQuit ? "Quit to BananaOS?" : "Return to GC Builder?", Font::large, kText, Align::centre);
+            canvas_.text(x, y - 110, confirm_ == kQuit ? "Quit to BananaOS?" : "Return to ReCube?", Font::large, kText, Align::centre);
             canvas_.text(x, y - 40, "Anything you haven't saved in the game is lost.", Font::small, kDim,
                          Align::centre);
             for (bool yes : {false, true}) {
@@ -639,7 +639,7 @@ private:
                 const int y = b.y + b.h / 2;
                 canvas_.text(b.x + 32, y, n < kSettings ? settings[n].title
                                           : n == kPad  ? "Controls"
-                                          : n == kHome ? "Return to GC Builder"
+                                          : n == kHome ? "Return to ReCube"
                                           : n == kQuit ? "Quit to BananaOS"
                                                        : "Close",
                              Font::small, kText);

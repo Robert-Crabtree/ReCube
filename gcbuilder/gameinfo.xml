@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./ReCube.sh</path>
+    <name>ReCube</name>
+    <desc>Turns your own GameCube discs into native games on the handheld. Engine by HammyGameDev. Recomp by Producdevity.</desc>
+    <image>./gcbuilder/icon.png</image>
+    <developer>HammyGameDev</developer>
+  </game>
+</gameList>

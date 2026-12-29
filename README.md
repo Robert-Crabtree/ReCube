@@ -1,3 +1,5 @@
+<img src="gcbuilder/icon.png" width="128" alt="ReCube icon">
+
 # ReCube
 
 ReCube turns your own GameCube discs into native ARM64 games, right on the handheld. No PC is needed, and no emulator runs the game.
@@ -6,8 +8,6 @@ ReCube turns your own GameCube discs into native ARM64 games, right on the handh
 [Starlet](https://github.com/Producdevity/starlet)).
 
 ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com/Bananalinux/BananaLinux). Other devices are untested.
-
-> The app was called GC Builder until test 19, and its files and screens still say so. The next version gets the new name.
 
 ## What it does
 
@@ -36,7 +36,7 @@ that you made from your own discs. ReCube is not affiliated with Nintendo.
 ## Building
 
 This repository holds the source. [gcbuilder/source/README.txt](gcbuilder/source/README.txt) explains how to build the program. Put the
-finished `gcbuilder` program in the `gcbuilder` folder, then copy that folder and `GC Builder.sh` to `roms/ports`.
+finished `gcbuilder` program in the `gcbuilder` folder, then copy that folder and `ReCube.sh` to `roms/ports`.
 
 ## License
 

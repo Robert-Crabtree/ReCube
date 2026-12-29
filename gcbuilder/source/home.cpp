@@ -75,7 +75,7 @@ public:
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
         const bool windowed = std::getenv("GCB_WINDOWED");
-        window_ = SDL_CreateWindow("GC Builder", 0, 0, windowed ? kW : 0, windowed ? kH : 0,
+        window_ = SDL_CreateWindow("ReCube", 0, 0, windowed ? kW : 0, windowed ? kH : 0,
                                    SDL_WINDOW_OPENGL | (windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
         if (window_) context_ = SDL_GL_CreateContext(window_);
         if (!context_) return;
@@ -380,7 +380,7 @@ private:
     }
 
     void draw_recomps() {
-        title("GC Builder", "Your recomps");
+        title("ReCube", "Your recomps");
         std::vector<Row> rows;
         for (const library::Recomp& r : recomps_)
             rows.push_back({r.name, r.data_bytes ? "" : "file missing", &r.banner, r.data_bytes ? kText : kDim});

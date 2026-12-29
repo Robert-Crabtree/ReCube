@@ -1,5 +1,5 @@
 #!/bin/bash
-# GC Builder: recompiles your own GameCube games and plays them. Needs only BananaOS.
+# ReCube: recompiles your own GameCube games and plays them. Needs only BananaOS.
 APP="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/gcbuilder"
 cd "$APP" || exit 1
 mkdir -p conf saves
@@ -7,7 +7,7 @@ mkdir -p conf saves
 [ -s log.txt ] && tail -c 1000000 log.txt > log.tmp && mv log.tmp log.txt
 rm -f log.tmp
 exec >> log.txt 2>&1
-echo; echo "GC Builder test 19, $(date)"; grep MemAvailable /proc/meminfo
+echo; echo "ReCube test 20, $(date)"; grep MemAvailable /proc/meminfo
 
 # roms/gc on this card, and on the second card when there is one.
 GC=("$(cd "$APP/../.." && pwd)/gc")

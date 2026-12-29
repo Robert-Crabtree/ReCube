@@ -1,4 +1,4 @@
-GC Builder. Engine by HammyGameDev. Recomp by Producdevity: gekko-recomp (translator, runtime) and Starlet (graphics,
+ReCube (GC Builder until test 19). Engine by HammyGameDev. Recomp by Producdevity: gekko-recomp (translator, runtime) and Starlet (graphics,
 disc images), GPLv3, github.com/Producdevity/gekko-recomp. Licence: LICENSE. The font is DejaVu, see FONT-LICENSE.txt.
 zlib is linked in, see ZLIB-LICENSE.txt.
 
@@ -11,3 +11,6 @@ ninja -C build gcbuilder
 player.profdata (how often each part of the player runs) and games/ID.layout, games/ID.programs come from recorded play;
 gekko-recomp's README says how to make them. games/GMSE01.programs is from github.com/Producdevity/sms-linux-arm-port
 (GPLv3). They hold counts, addresses and settings, nothing of a game.
+
+icon/ holds ReCube's icon (recube.svg is the drawing). The app's own copy is icon.png beside the program; gameinfo.xml
+tells BananaOS its name and picture.
