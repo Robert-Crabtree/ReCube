@@ -19,6 +19,9 @@ gcbuilder/gcbuilder
 gcbuilder/conf/
 gcbuilder/saves/
 gcbuilder/log.*
+gcbuilder/report*
+*.trace
+*.ppm
 build/
 __pycache__/
 *.zip

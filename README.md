@@ -15,6 +15,8 @@ ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com
 - Recompiles a game once and keeps it in `roms/gc/recomps`. You start your games from the home screen.
 - Uses the lower screen for a touch C-stick, a touch Z button and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
+- Can save a report when a picture looks wrong (Anbernic button, "Picture looks wrong?"). A report holds parts of the game, so never
+  post one in public.
 
 ## Games
 
@@ -24,7 +26,7 @@ ReCube is early. These games are known to run on the handheld:
 |---|---|
 | Animal Crossing | Boots and shows the picture; not played far |
 | Mario Kart: Double Dash!! | Mostly 55-60 fps in races |
-| Super Mario Sunshine | Mostly 30 fps, its full speed; some graphics glitches |
+| Super Mario Sunshine | Mostly 30 fps, its full speed; palm trees and some models in Delfino Plaza look wrong |
 
 Other games are untested, and many may not work yet.
 

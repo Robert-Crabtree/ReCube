@@ -1,5 +1,7 @@
 // Drives the lower screen as the engine does, with tests/shim.c in place of the hardware.
 #include "../lower_screen.hpp"
+#include "../report.hpp"
+#include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
 #include "gcrt/input.hpp"
 #include <SDL.h>
@@ -17,11 +19,20 @@ using namespace gcrt;
 const GxStats& gcrt::gx_stats() { static GxStats s; s.display_copies += 60; s.drawn_frames += 30; return s; }
 static unsigned rate;
 void gcrt::set_draw_rate(unsigned r) { rate = r; }
+// A recording that takes half a second.
+static std::string recording_to; static bool recording_works = true; static int polls;
+bool gcrt::record_frames(const std::string& d, unsigned, const std::string&) { if (!recording_works) return false; recording_to = d; polls = 0; return true; }
+Recording gcrt::recording() {
+    if (++polls < 4) return Recording::running;
+    if (FILE* f = fopen((recording_to + "/gx.trace").c_str(), "wb")) { for (int i = 0; i < 300000; ++i) fputc(unsigned(i) * unsigned(i) >> 7, f); fclose(f); }
+    if (FILE* f = fopen((recording_to + "/screen.ppm").c_str(), "wb")) { fputs("P6\n1 1\n255\nabc", f); fclose(f); }
+    return Recording::written;
+}
 static int touch, keys, failures;
 static std::string dir;
 static volatile sig_atomic_t quits;
-static constexpr int row(int n) { return 84 + n * 49 + 22; }
-enum { kHomeY = row(9), kQuitY = row(10) };
+static constexpr int row(int n) { return 80 + n * 46 + 21; }
+enum { kWrongY = row(9), kHomeY = row(10), kQuitY = row(11) };
 static bool marker() { char p[512]{}; (void)!readlink("/proc/self/exe", p, 500); std::string s(p); s = s.substr(0, s.rfind('/')) + "/conf/quit"; const bool is = !access(s.c_str(), F_OK); unlink(s.c_str()); return is; }
 static void ev(int fd, int type, int code, int value) { input_event e{}; e.type = type; e.code = code; e.value = value; (void)!write(fd, &e, sizeof e); }
 static void settle() { usleep(120000); }
@@ -103,7 +114,7 @@ int main() {
         check(with({L2}).trigger_r == 140 && with({R2}).trigger_l == 140, "R halfway on L2; L halfway takes R2");
         open_controls(); cell(cTouchZ); cell(cZ); push(R2); close(); check(with({R2}).buttons == PAD_Z && !with({R2}).trigger_l, "Z on a key");
         // With the pad's own buttons: to B, A chooses it, X becomes its key; the two trade places. The X that was captured does nothing else.
-        key(BTN_Z); pad(); push(Up); for (int n = 0; n < 3; ++n) push(Up); push(A); push(SDL_CONTROLLER_BUTTON_DPAD_DOWN); push(A); set({A}); pad(); set({}); pad();
+        key(BTN_Z); pad(); push(Up); for (int n = 0; n < 4; ++n) push(Up); push(A); push(SDL_CONTROLLER_BUTTON_DPAD_DOWN); push(A); set({A}); pad(); set({}); pad();
         set({}); pad(); settle(); shot("c4-after-a"); close();
         check(with({A}).buttons == PAD_B && with({B}).buttons == PAD_A, "A chosen as the key for B: A and B trade places");
         open_controls(); cell(cX); push(B); close();
@@ -132,11 +143,25 @@ int main() {
     check(system(("cmp -s " + dir + "/6-fps-temp.raw " + dir + "/6-hotter.raw").c_str()), "the temperature keeps up by itself");
     key(BTN_Z); read_pad(); tap(500, row(3)); press(PAD_B); read_pad(); shot("6-temp"); unlink((dir + "/temp").c_str());
     key(BTN_Z); check(!read_pad(PAD_X).buttons, "open again"); read_pad();
-    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500}, {ABS_MT_POSITION_Y, row(11)}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
+    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500}, {ABS_MT_POSITION_Y, row(12)}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
       for (int i = 0; i < 5; ++i) e[i].type = EV_ABS, e[i].code = v[i][0], e[i].value = v[i][1]; (void)!write(touch, e, sizeof *e * 5); settle(); }
     read_pad(); check(read_pad(PAD_X).buttons == PAD_X, "a tap down and up at once still counts (Close)");
     key(BTN_MODE); check(!read_pad(PAD_X).buttons, "F opens it too"); read_pad();
     key(BTN_Z); read_pad(); check(read_pad(PAD_X).buttons == PAD_X, "Anbernic closes it");
+    {
+        const auto wrong = [](int n) { tap(500, 96 + n * 72 + 30); };
+        const std::string app = [] { char e[512]{}; (void)!readlink("/proc/self/exe", e, 500); std::string s(e); return s.substr(0, s.rfind('/')); }();
+        (void)!system(("rm -f " + app + "/report-*.zip").c_str());
+        key(BTN_Z); read_pad(); tap(500, kWrongY); shot("r1-page"); press(PAD_A); shot("r2-recording"); check(report::state() == report::State::recording, "Save a report is picked first; A starts it");
+        check(!report::start(app, "GTST01"), "one at a time"); usleep(2500000); shot("r3-saved");
+        check(report::state() == report::State::saved && report::name() == "report-GTST01-1.zip", "saved");
+        check(!system(("python3 -I -c \"import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert z.read('gx.trace')==bytes((i*i%2**32>>7)&255 for i in range(300000)); assert z.read('screen.ppm').endswith(b'abc'); assert 'log.txt' in z.namelist()\" " + app + "/report-GTST01-1.zip").c_str()), "a zip that others read, with the same bytes");
+        check(access((app + "/report.tmp").c_str(), F_OK), "nothing else is left behind");
+        recording_works = false; wrong(1); check(report::state() == report::State::failed, "a failure says so"); recording_works = true;
+        wrong(0); shot("r4-safe"); wrong(2); shot("r5-back"); key(BTN_Z); read_pad(); read_pad();
+        check(lower_screen::load("GTST01").safe_drawing, "Safe drawing is kept"); key(BTN_Z); read_pad(); tap(500, kWrongY); wrong(0); press(PAD_B); key(BTN_Z); read_pad(); read_pad();
+        check(!lower_screen::load("GTST01").safe_drawing, "and can be turned off");
+    }
     key(BTN_Z); shot("9-rows"); tap(500, kHomeY); shot("8-home"); tap(690, 470); check(!quits, "Cancel does not return");
     marker(); tap(500, kHomeY); tap(1024 / 2 - 330 + 100, 768 / 2 + 90); check(quits == 1 && !marker(), "Return ends the game only");
     quits = 0; tap(690, 470);

@@ -1,0 +1,155 @@
+#include "report.hpp"
+
+#include "gcrt/frontend.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <mutex>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include <zlib.h>
+
+namespace report {
+namespace {
+
+namespace fs = std::filesystem;
+std::atomic<State> now{State::none};
+std::mutex name_mutex;
+std::string last_name;
+
+using Bytes = std::vector<std::uint8_t>;
+
+// The last bytes of a file, all of it when it is smaller.
+Bytes read_end(const fs::path& path, long most) {
+    Bytes bytes;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return bytes;
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f), take = size < most ? size : most;
+    std::fseek(f, size - take, SEEK_SET);
+    bytes.resize(std::size_t(take > 0 ? take : 0));
+    bytes.resize(std::fread(bytes.data(), 1, bytes.size(), f));
+    std::fclose(f);
+    return bytes;
+}
+
+class Zip {
+public:
+    explicit Zip(const fs::path& path) : file_(std::fopen(path.c_str(), "wb")), good_(file_) {}
+    bool add(const std::string& name, const Bytes& bytes) {
+        if (!good_) return false;
+        z_stream z{};
+        if (deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return good_ = false;
+        Bytes packed(deflateBound(&z, bytes.size()));
+        z.next_in = const_cast<Bytef*>(bytes.data());
+        z.avail_in = uInt(bytes.size());
+        z.next_out = packed.data();
+        z.avail_out = uInt(packed.size());
+        good_ = deflate(&z, Z_FINISH) == Z_STREAM_END;
+        packed.resize(z.total_out);
+        deflateEnd(&z);
+        Bytes entry; // what the local header and the directory have in common
+        put(entry, 20, 2), put(entry, 0, 2), put(entry, 8, 2), put(entry, 0, 2), put(entry, 0x21, 2);
+        put(entry, crc32(0, bytes.data(), uInt(bytes.size())), 4);
+        put(entry, packed.size(), 4), put(entry, bytes.size(), 4), put(entry, name.size(), 2), put(entry, 0, 2);
+        put(directory_, 0x02014b50, 4), put(directory_, 20, 2);
+        directory_.insert(directory_.end(), entry.begin(), entry.end());
+        put(directory_, 0, 2), put(directory_, 0, 2), put(directory_, 0, 2), put(directory_, 0, 4), put(directory_, size_, 4);
+        directory_.insert(directory_.end(), name.begin(), name.end());
+        Bytes head;
+        put(head, 0x04034b50, 4);
+        head.insert(head.end(), entry.begin(), entry.end());
+        head.insert(head.end(), name.begin(), name.end());
+        write(head), write(packed);
+        ++count_;
+        return good_;
+    }
+    bool finish() {
+        const std::size_t at = size_, length = directory_.size();
+        put(directory_, 0x06054b50, 4), put(directory_, 0, 4), put(directory_, count_, 2), put(directory_, count_, 2);
+        put(directory_, length, 4), put(directory_, at, 4), put(directory_, 0, 2);
+        write(directory_);
+        if (file_ && (std::fflush(file_) || fsync(fileno(file_)))) good_ = false;
+        if (file_ && std::fclose(file_)) good_ = false;
+        file_ = nullptr;
+        return good_;
+    }
+
+private:
+    static void put(Bytes& to, std::uint64_t value, int bytes) {
+        for (int n = 0; n < bytes; ++n) to.push_back(std::uint8_t(value >> 8 * n));
+    }
+    void write(const Bytes& bytes) {
+        if (good_ && std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) good_ = false;
+        size_ += bytes.size();
+    }
+    FILE* file_;
+    bool good_;
+    std::size_t size_ = 0;
+    unsigned count_ = 0;
+    Bytes directory_;
+};
+
+bool pack(const fs::path& folder, const fs::path& work, const std::string& game_id) {
+    std::error_code ec;
+    fs::path to;
+    for (int n = 1;; ++n)
+        if (to = folder / ("report-" + game_id + "-" + std::to_string(n) + ".zip"); !fs::exists(to, ec)) break;
+    std::fflush(stdout);
+    const Bytes trace = read_end(work / "gx.trace", 512l << 20);
+    if (trace.empty()) return false;
+    Zip zip(to);
+    zip.add("gx.trace", trace);
+    if (const Bytes screen = read_end(work / "screen.ppm", 64l << 20); !screen.empty()) zip.add("screen.ppm", screen);
+    zip.add("log.txt", read_end(folder / "log.txt", 200000));
+    if (!zip.finish()) {
+        fs::remove(to, ec);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(name_mutex);
+    last_name = to.filename().string();
+    return true;
+}
+
+void run(const fs::path folder, const std::string game_id) {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    const fs::path work = folder / "report.tmp";
+    std::error_code ec;
+    while (gcrt::recording() == gcrt::Recording::running) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    now = State::packing;
+    // The picture is taken where the frames are shown, a little behind the recording.
+    for (int n = 0; n < 50 && !fs::exists(work / "screen.ppm", ec); ++n) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool good = gcrt::recording() == gcrt::Recording::written && pack(folder, work, game_id);
+    fs::remove_all(work, ec);
+    std::printf("Report: %s\n", good ? name().c_str() : "could not be saved");
+    now = good ? State::saved : State::failed;
+}
+
+}
+
+bool start(const std::string& folder, const std::string& game_id) {
+    if (now == State::recording || now == State::packing) return false;
+    const fs::path work = fs::path(folder) / "report.tmp";
+    std::error_code ec;
+    fs::create_directories(work, ec);
+    if (!gcrt::record_frames(work.string(), 12, "ReCube " + game_id)) {
+        now = State::failed;
+        return false;
+    }
+    now = State::recording;
+    std::thread(run, fs::path(folder), game_id).detach();
+    return true;
+}
+State state() { return now; }
+std::string name() {
+    std::lock_guard<std::mutex> lock(name_mutex);
+    return last_name;
+}
+
+}

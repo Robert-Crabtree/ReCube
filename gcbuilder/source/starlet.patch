@@ -58,6 +58,18 @@ index 92cb966..7e4ddcc 100644
  - `GlesDirectLimits::geometry_min_vertices` (default 8) is the smallest draw kept as resident geometry. Smaller ones stream.
  
  ### Fog per vertex
+diff --git a/docs/Replay-traces.md b/docs/Replay-traces.md
+index 181322b..142593b 100644
+--- a/docs/Replay-traces.md
++++ b/docs/Replay-traces.md
+@@ -76,6 +76,7 @@ A cold run fails when:
+    | `STARLET_GX_TRACE_NAME` | Port and scene, shown by the replayer |
+ 
+    Several recordings in one run are numbered: `gx.trace` becomes `gx-1.trace`, `gx-2.trace`. The game runs slower while recording.
++   A port can record on request instead: `trace::request` in `starlet/gx/trace.hpp`.
+ 3. Compress it: `zstd -19 gx-1.trace -o starlet-traces/<port>-<scene>.trace.zst`.
+ 4. Make its reference at a known-good commit (below), then run `tools/replay-all.sh --twice --only <name>`.
+ 
 diff --git a/docs/SDK-services.md b/docs/SDK-services.md
 index f2a5e89..f24f5e0 100644
 --- a/docs/SDK-services.md
@@ -88,6 +100,31 @@ index 45bed2d..07ec1bc 100644
  // By magic word, otherwise by extension.
  std::unique_ptr<DiscImage> open_disc_image(const std::string& path);
  
+diff --git a/include/starlet/gx/decoder.hpp b/include/starlet/gx/decoder.hpp
+index 01dd104..555a68f 100644
+--- a/include/starlet/gx/decoder.hpp
++++ b/include/starlet/gx/decoder.hpp
+@@ -194,12 +194,19 @@ private:
+     bool fail(Error error, const char* message);
+     void latch_exception() noexcept;
+ #if defined(STARLET_GX_TRACE)
+-    // Declared first: memory_ and sink_ bind to it.
+     std::unique_ptr<trace::DecoderTap, void (*)(trace::DecoderTap*)> tap_;
+ #endif
+     State state_;
+     MemoryReader& memory_;
+     CommandSink& sink_;
++#if defined(STARLET_GX_TRACE)
++    // The recorder's while it watches.
++    MemoryReader& reader();
++    CommandSink& sink();
++#else
++    MemoryReader& reader() { return memory_; }
++    CommandSink& sink() { return sink_; }
++#endif
+     Limits limits_;
+     Status status_;
+     struct CachedLayout {
 diff --git a/include/starlet/gx/fast_shader.hpp b/include/starlet/gx/fast_shader.hpp
 index 894fe25..867720f 100644
 --- a/include/starlet/gx/fast_shader.hpp
@@ -101,10 +138,19 @@ index 894fe25..867720f 100644
  
  } // namespace starlet::gx
 diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
-index f6f9c2c..fcf7240 100644
+index f6f9c2c..690e97b 100644
 --- a/include/starlet/gx/gles/direct.hpp
 +++ b/include/starlet/gx/gles/direct.hpp
-@@ -70,6 +70,9 @@ struct GlesResidentCopy {
+@@ -34,6 +34,8 @@ struct GlesDirectLimits {
+     unsigned geometry_min_vertices = 8;
+     // On every use instead of once per frame.
+     bool verify_textures = false;
++    // Converts every draw anew and issues it alone, to tell a fault of the shortcuts from one of the game's data. Slow.
++    bool plain_draws = false;
+     DirectShading shading = DirectShading::exact;
+     // EFB pixels per draw-sync snapshot sample along each axis (1, 2 or 4). 0: quarter resolution with fast shading,
+     // full resolution otherwise.
+@@ -70,6 +72,9 @@ struct GlesResidentCopy {
      std::size_t capacity = 0;
      // Nonzero when the destination is stamped; see GlesDirectLimits::stamp_resident_copies.
      std::uint64_t stamp = 0;
@@ -114,7 +160,7 @@ index f6f9c2c..fcf7240 100644
      // write_back is the sequence number of a written-back copy (GlesRenderer::write_back), which is not stamped.
      // expected: the bytes its memory holds while the game leaves it alone, first the old ones, then the copy's own
      // once they landed.
-@@ -92,6 +95,8 @@ struct GlesResidentCopy {
+@@ -92,6 +97,8 @@ struct GlesResidentCopy {
      bool stamped(std::size_t block) const;
      // Whether every stamp, or for a written-back copy every expected byte, outside the covered ranges still holds.
      bool intact() const;
@@ -123,6 +169,49 @@ index f6f9c2c..fcf7240 100644
      // Offsets from destination, as below.
      bool covers(std::size_t begin, std::size_t end) const;
      // True once the covered ranges span all bytes the copy writes.
+@@ -224,6 +231,10 @@ public:
+     unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex,
+                            const std::string& fragment);
+     void flush();
++    // Whether the draws since the last flush leave what the copy reads and clears alone, so it can run before them.
++    bool leaves(const TextureCopy&);
++    // Submits what the next copy needs, not the draws.
++    void submit_creations();
+     // As flush(), but the recorded draws are not rendered. Their textures, programs and geometry still reach the GL
+     // side.
+     void discard_draws();
+diff --git a/include/starlet/gx/gles/renderer.hpp b/include/starlet/gx/gles/renderer.hpp
+index 2c82874..bf34aeb 100644
+--- a/include/starlet/gx/gles/renderer.hpp
++++ b/include/starlet/gx/gles/renderer.hpp
+@@ -46,6 +46,8 @@ struct GlesStats {
+     std::uint64_t write_back_issue_us = 0, write_back_copy_us = 0;
+     // copy_texture_known calls, and those whose copy already held the bytes.
+     std::uint64_t known_copies = 0, unchanged_copies = 0;
++    // Resident copies that ran before the draws recorded ahead of them.
++    std::uint64_t early_copies = 0;
+     // Frames ended after skip_frame(), and those that rendered anyway.
+     std::uint64_t skipped_frames = 0, skipped_frames_rendered = 0;
+     TextureCacheStats capture_cache;
+diff --git a/include/starlet/gx/trace.hpp b/include/starlet/gx/trace.hpp
+new file mode 100644
+index 0000000..1305e7b
+--- /dev/null
++++ b/include/starlet/gx/trace.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include <string>
++
++// With STARLET_GX_TRACE only. See docs/Replay-traces.md.
++namespace starlet::gx::trace {
++enum class RequestState { none, pending, written, failed };
++// Any thread, once a GlesRenderer exists: records at least the next frames to path, and more until
++// 4 display copies are among them. False while a recording is wanted or
++// running. The file holds game data.
++bool request(const std::string& path, unsigned frames, const std::string& source);
++RequestState request_state(); // Of the last request.
++}
 diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
 index ff982f0..c596f30 100644
 --- a/include/starlet/pad/pad.hpp
@@ -949,6 +1038,114 @@ index 604120b..f85ca10 100644
      if (be32(head + 0x1c) == gamecube_magic || be32(head + 0x18) == wii_magic) return std::make_unique<IsoImage>(path);
      if (ends_with_lower(path, ".wia") || ends_with_lower(path, ".rvz")) return std::make_unique<WiaImage>(path);
      if (ends_with_lower(path, ".iso") || ends_with_lower(path, ".gcm")) return std::make_unique<IsoImage>(path);
+diff --git a/src/gx/decoder.cpp b/src/gx/decoder.cpp
+index 789c58c..3c92621 100644
+--- a/src/gx/decoder.cpp
++++ b/src/gx/decoder.cpp
+@@ -54,10 +54,15 @@ bool primitive(std::uint8_t opcode) {
+ }
+ }
+ 
++#if defined(STARLET_GX_TRACE)
++MemoryReader& Decoder::reader() { return trace::enabled() ? trace::memory(*tap_) : memory_; }
++CommandSink& Decoder::sink() { return trace::enabled() ? trace::sink(*tap_) : sink_; }
++#endif
++
+ Decoder::Decoder(MemoryReader& memory, CommandSink& sink, Limits limits, EfbLayout efb)
+ #if defined(STARLET_GX_TRACE)
+-    : tap_(trace::attach(this, memory, sink, limits, efb), trace::detach), state_(efb), memory_(trace::memory(*tap_)),
+-      sink_(trace::sink(*tap_)), limits_(limits) {
++    : tap_(trace::attach(this, memory, sink, limits, efb), trace::detach), state_(efb), memory_(memory), sink_(sink),
++      limits_(limits) {
+ #else
+     : state_(efb), memory_(memory), sink_(sink), limits_(limits) {
+ #endif
+@@ -95,7 +100,7 @@ void Decoder::latch_exception() noexcept {
+ 
+ bool Decoder::read_memory(std::uint32_t address, std::uint8_t* destination, std::size_t size) {
+     const std::uint64_t end = std::uint64_t{address} + size;
+-    if (end > (std::uint64_t{1} << 32) || !memory_.copy(address, destination, size)) {
++    if (end > (std::uint64_t{1} << 32) || !reader().copy(address, destination, size)) {
+         return fail(Error::memory_read, "GX memory range is unavailable");
+     }
+     return true;
+@@ -165,7 +170,7 @@ bool Decoder::apply_bp(std::uint32_t word) {
+         ++state_.bp_revision_;
+         if (!color_register) ++state_.bp_state_revision_;
+     }
+-    if (notify_bp_[address] && !sink_.bp_write(state_, address, state_.bp_[address])) {
++    if (notify_bp_[address] && !sink().bp_write(state_, address, state_.bp_[address])) {
+         return fail(Error::sink_rejected, "GX sink rejected BP operation");
+     }
+     return true;
+@@ -198,11 +203,11 @@ bool Decoder::execute_list(std::uint32_t address, std::size_t size, unsigned dep
+     injecting_ = false;
+     // Parsed in place, so that draw_source and native_generation recognize the bytes.
+     if (size)
+-        if (const auto borrowed = memory_.begin_borrow(address, size); borrowed.data) {
++        if (const auto borrowed = reader().begin_borrow(address, size); borrowed.data) {
+             struct End {
+                 MemoryReader& memory;
+                 ~End() { memory.end_borrow(); }
+-            } end{memory_};
++            } end{reader()};
+             return parse_list(borrowed, depth, budget);
+         }
+     std::vector<std::uint8_t> bytes(size);
+@@ -244,7 +249,7 @@ Decoder::Fast Decoder::fast_command(const std::uint8_t* p, std::size_t remaining
+                 if (!tev || (value & 0x800000)) ++state_.bp_state_revision_;
+             }
+             if (kind == FastBp::observed) {
+-                if (!sink_.bp_write(state_, address, value))
++                if (!sink().bp_write(state_, address, value))
+                     fail(Error::sink_rejected, "GX sink rejected BP operation");
+                 if (!status_) return Fast::failed;
+             }
+@@ -408,7 +413,7 @@ bool Decoder::stream_bp(std::uint32_t word) {
+         bool keep;
+         {
+             const HostCallback callback{host_callback_};
+-            keep = sink_.filter_bp(state_, address, value);
++            keep = sink().filter_bp(state_, address, value);
+         }
+         if (!keep) return status_.error == Error::none;
+         word = std::uint32_t{address} << 24 | (value & 0xffffff);
+@@ -421,7 +426,7 @@ Decoder::Parse Decoder::host_command(ByteView input, std::size_t& consumed, unsi
+     bool handled;
+     {
+         const HostCallback callback{host_callback_};
+-        handled = sink_.host_command(state_, input, consumed);
++        handled = sink().host_command(state_, input, consumed);
+     }
+     if (!handled) {
+         fail(Error::sink_rejected, "GX sink rejected a host command");
+@@ -578,7 +583,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+             ok = fail(Error::invalid_xf_range, "GX indexed XF transfer exceeds matrix memory");
+         } else if (source > std::numeric_limits<std::uint32_t>::max()) {
+             ok = fail(Error::memory_read, "GX indexed XF address overflow");
+-        } else if (!memory_.copy_indexed_xf(static_cast<std::uint8_t>(array), static_cast<std::uint32_t>(source),
++        } else if (!reader().copy_indexed_xf(static_cast<std::uint8_t>(array), static_cast<std::uint32_t>(source),
+                                             bytes.data(), count * 4)) {
+             ok = fail(Error::memory_read, "GX memory range is unavailable");
+         } else {
+@@ -602,7 +607,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+     } else if (opcode == 0x40) {
+         ok = execute_list(be32(input.data + 1), be32(input.data + 5), depth + 1, budget);
+     } else if (opcode == 0x48) {
+-        if (!sink_.invalidate_vertices()) {
++        if (!sink().invalidate_vertices()) {
+             ok = fail(Error::sink_rejected, "GX sink rejected vertex-cache invalidation");
+         }
+     } else if (primitive(opcode)) {
+@@ -626,7 +631,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+             }
+             return draw.vertices.data + (n - 1) * draw.layout.stride;
+         };
+-        if (!sink_.draw(state_, draw, memory_)) {
++        if (!sink().draw(state_, draw, reader())) {
+             ok = fail(Error::sink_rejected, "GX sink rejected draw");
+         } else if (status_ && draw.vertex_count) {
+             const auto matrix_bytes = static_cast<std::size_t>(
 diff --git a/src/gx/direct.cpp b/src/gx/direct.cpp
 index 777d9e9..a1c4191 100644
 --- a/src/gx/direct.cpp
@@ -1039,7 +1236,7 @@ index f99a43f..a639b0b 100644
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..8f08286 100644
+index 25c4e8f..190b969 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
@@ -1167,7 +1364,7 @@ index 25c4e8f..8f08286 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3670,6 +3723,12 @@ struct GlesDirect::Impl {
+@@ -3670,19 +3723,25 @@ struct GlesDirect::Impl {
              return;
          }
          auto& p = program(state, draw);
@@ -1180,8 +1377,129 @@ index 25c4e8f..8f08286 100644
          if (line_point(draw)) {
              if (!p.batchable || !draw_batched(p, state, draw, memory, cmpr))
                  throw std::runtime_error(
+                     "GX lines and points need a fast unlit program without per-vertex texture matrices");
+             return;
+         }
+-        if (p.batchable && draw_batched(p, state, draw, memory, cmpr)) return;
++        if (p.batchable && !limits.plain_draws && draw_batched(p, state, draw, memory, cmpr)) return;
+         const auto format = stream_format(draw.layout);
+         // First, so draws outside the clip volume skip all state work.
+         Geometry* cached = nullptr;
+         std::uint64_t hash = 0;
+         bool cache = false;
+-        if (limits.geometries && cacheable(draw)) {
++        if (limits.geometries && !limits.plain_draws && cacheable(draw)) {
+             build_geometry_key(state, draw, format);
+             cached = find_geometry_by_pointer(draw, memory);
+             cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
+@@ -3919,6 +3978,96 @@ struct GlesDirect::Impl {
+         records.push_back(
+             {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
+     }
++    // The open segment's draws on the frame, in EFB pixels from the lower left, up to draws_end of indices.
++    struct Reach {
++        std::uint64_t segment = 0;
++        std::size_t indices = 0;
++        std::uint32_t record = 0;
++        bool anywhere = false, rgba6 = false;
++        std::vector<RasterRect> parts;
++    } reach;
++    // Whether the open draws leave alone every pixel p reads and clears, so that p can run before them.
++    bool leaves(const TextureCopy& p) {
++        static constexpr std::size_t most = 256;
++        if (records.empty() || p.strip || p.split || p.depth || limits.shading != DirectShading::fast) return false;
++        if (reach.segment != segment) {
++            reach.segment = segment;
++            reach.indices = reach.record = 0;
++            reach.anywhere = false;
++            reach.rgba6 = p.rgba6;
++            reach.parts.clear();
++        }
++        // Only draws of positions on the CPU are followed; a segment with others is not worth it.
++        if (records.size() > most) reach.anywhere = true;
++        // The last record followed may have grown since.
++        for (; !reach.anywhere && reach.record < records.size(); ++reach.record) {
++            const auto& r = records[reach.record];
++            const auto first = std::max<std::size_t>(r.first, reach.indices), end = std::size_t{r.first} + r.count;
++            const auto part = first < end ? reached(r, first, end) : std::optional<RasterRect>(RasterRect{});
++            if (r.resident || r.program->plan->rgba6 != p.rgba6 || !r.program->plan->fast || !part) {
++                reach.anywhere = true;
++                break;
++            }
++            reach.indices = std::max(reach.indices, end);
++            if (part->width && part->height) reach.parts.push_back(*part);
++            if (reach.record + 1 == records.size()) break;
++        }
++        if (reach.anywhere || reach.rgba6 != p.rgba6) return false;
++        const auto [top, bottom] = p.filtered() ? texture_copy_filter_rows(p) : std::pair(p.y, p.y + p.height - 1);
++        const RasterRect read{p.x, p.efb.height - 1 - bottom, p.width, bottom - top + 1};
++        return std::none_of(reach.parts.begin(), reach.parts.end(), [&](const RasterRect& d) {
++            return d.x < read.x + read.width && read.x < d.x + d.width && d.y < read.y + read.height &&
++                   read.y < d.y + d.height;
++        });
++    }
++    // Empty when unknown: perspective, or eye positions that only the GPU has.
++    std::optional<RasterRect> reached(const Record& r, std::size_t first, std::size_t end) const {
++        const auto& state = states[r.state];
++        const auto& raster = raster_states[state.raster].raster;
++        if (r.resident || state.expanded || raster.strip || raster.split) return {};
++        const auto& run = runs[r.run];
++        if (!run.format.registers || !r.program->plan->transform.orthographic) return {};
++        float projection[4]; // GXTransform starts with it.
++        std::memcpy(projection, uniforms.data() + r.blocks.shared, sizeof projection);
++        float x[2] = {INFINITY, -INFINITY}, y[2] = {INFINITY, -INFINITY};
++        for (auto i = first; i < end; ++i) {
++            float eye[3];
++            std::memcpy(eye, vertices.data() + run.base + std::size_t{indices[i]} * run.format.stride, sizeof eye);
++            const float cx = raster.viewport.x +
++                             (eye[0] * projection[0] + projection[1] + 1) * 0.5f * raster.viewport.width,
++                        cy = raster.viewport.y +
++                             (eye[1] * projection[2] + projection[3] + 1) * 0.5f * raster.viewport.height;
++            if (!std::isfinite(cx) || !std::isfinite(cy)) return {};
++            x[0] = std::min(x[0], cx), x[1] = std::max(x[1], cx);
++            y[0] = std::min(y[0], cy), y[1] = std::max(y[1], cy);
++        }
++        // Rendered pixels whose centre can be inside; the margin absorbs rounding here and in the GPU.
++        const float d = float(target.divisor);
++        const auto low = [&](float v, int least) {
++            return std::max(int(std::ceil(std::clamp(v, -4096.0f, 4096.0f) / d - 0.55f) * d), least);
++        };
++        const auto high = [&](float v, int most) {
++            return std::min(int(std::floor(std::clamp(v, -4096.0f, 4096.0f) / d - 0.45f) * d + d), most);
++        };
++        const auto& s = raster.scissor;
++        const int x0 = low(x[0], s.x), x1 = high(x[1], s.x + s.width), y0 = low(y[0], s.y),
++                  y1 = high(y[1], s.y + s.height);
++        if (x0 >= x1 || y0 >= y1) return RasterRect{};
++        return RasterRect{x0, y0, x1 - x0, y1 - y0};
++    }
++    // Creates what is waiting before the open segment runs.
++    void submit_creations() {
++        if (pending.empty()) return;
++        auto ops = std::make_shared<std::vector<std::function<void()>>>();
++        for (auto& op : pending) ops->push_back(std::move(op));
++        pending.clear();
++        run_gl(
++            [ops] {
++                sync_stats::Task timed("seg: creations");
++                for (auto& op : *ops) op();
++            },
++            false);
++    }
+     void check_segment() {
+         if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
+             flush();
+@@ -4553,6 +4702,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+     return impl_->link_internal(words, vertex, fragment);
+ }
+ void GlesDirect::flush() { impl_->flush(); }
++bool GlesDirect::leaves(const TextureCopy& p) { return impl_->leaves(p); }
++void GlesDirect::submit_creations() { impl_->submit_creations(); }
+ void GlesDirect::discard_draws() { impl_->flush(true); }
+ std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
+ std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..597eb84 100644
+index 38f1868..775adac 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
 @@ -2621,10 +2621,12 @@ ivec4 pair(int x,int y){
@@ -1219,6 +1537,356 @@ index 38f1868..597eb84 100644
          gl_check("resident texture-copy materialization");
      }
      // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
+@@ -3666,8 +3669,13 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+         return;
+     }
+     try {
++        // Games that shred the picture tile by tile, as Super Mario Sunshine's guide book does, copy and clear a tile,
++        // draw into it, and go on with the next: a pass each. A copy whose pixels no open draw touches runs before
++        // them, so that all tiles are drawn in one.
++        const bool early = !contents && !g.writes_back(token, required) && g.direct->leaves(p);
+         if (!g.merges(p, token, required)) g.flush_copies();
+-        g.flush_direct();
++        if (early) g.direct->submit_creations();
++        else g.flush_direct();
+         if (p.clear) g.count_strip_write(*p.clear);
+         std::shared_ptr<Impl::WriteBack> write_back;
+         if (contents || g.writes_back(token, required)) {
+@@ -3694,7 +3702,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+         }
+         const auto target = g.direct->resident_copy(p, token, destination, capacity,
+                                                     write_back ? write_back->sequence : 0, contents != nullptr);
+-        g.direct->flush();
++        if (early) g.direct->submit_creations();
++        else g.direct->flush();
++        if (early) {
++            ++g.stats.early_copies;
++            g.skip_touched = true; // The draws it overtook have to run.
++        }
+         g.pending_copies.push_back({p, target, token, required});
+         if (write_back) {
+             write_back->texture = target.texture;
+diff --git a/src/gx/trace/recorder.cpp b/src/gx/trace/recorder.cpp
+index a49f8b1..685dd88 100644
+--- a/src/gx/trace/recorder.cpp
++++ b/src/gx/trace/recorder.cpp
+@@ -1,4 +1,5 @@
+ #include "recorder.hpp"
++#include "starlet/gx/trace.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -9,12 +10,14 @@
+ #include <unistd.h>
+ 
+ namespace starlet::gx::trace {
++std::atomic<bool> watching{false};
+ namespace {
+ 
+ struct Config {
+     std::string path, trigger, source;
+     std::vector<unsigned> starts; // Ascending.
+     unsigned frames = 8;
++    unsigned pictures = 0, most_frames = 0; // Of a request: goes on to most_frames until this many were drawn.
+     bool numbered() const { return starts.size() > 1 || !trigger.empty(); }
+ };
+ 
+@@ -76,8 +79,11 @@ struct Global {
+     GlesLimits limits;
+     std::atomic<DecoderTap*> main{nullptr};
+     std::atomic<bool> recording{false};
++    std::atomic<RequestState> request{RequestState::none};
++    unsigned settle = 0; // Boundaries until the calls that were running at the request have returned.
+     bool done = false, state_written = false;
+     unsigned boundaries = 0, frames = 0, recordings = 0;
++    std::atomic<unsigned> pictures{0}; // Display copies recorded.
+     std::string file_path;
+     std::FILE* file = nullptr;
+     std::unordered_map<std::uint64_t, std::uint64_t> chunks;
+@@ -87,10 +93,13 @@ struct Global {
+ };
+ 
+ Global& global() {
+-    static Global* g = new Global;
++    static Global* g = [] {
++        auto* made = new Global;
++        if (!made->config.path.empty()) watching = true;
++        return made;
++    }();
+     return *g;
+ }
+-bool enabled() { return !global().config.path.empty(); }
+ 
+ // The memory an outermost call read is written before its events.
+ struct Unit {
+@@ -235,22 +244,50 @@ void finalize_locked(const char* why) {
+     Writer w(bytes);
+     w.op(Op::end);
+     write_file(bytes);
+-    std::fclose(g.file);
++    const bool written = !std::ferror(g.file);
++    const bool closed = std::fclose(g.file) == 0;
+     g.file = nullptr;
+     g.recording.store(false, std::memory_order_release);
+     g.done = g.config.trigger.empty() && g.recordings >= g.config.starts.size();
+     std::fprintf(stderr, "starlet: gx trace: %u frames written to %s (%s)\n", g.frames, g.file_path.c_str(), why);
++    if (g.request.load() != RequestState::pending) return;
++    watching = false;
++    g.config = {};
++    g.chunks = {};
++    g.arrays = {};
++    g.pointers = {};
++    g.request = written && closed && g.frames ? RequestState::written : RequestState::failed;
+ }
+ 
+ } // namespace
+ 
++bool request(const std::string& path, unsigned frames, const std::string& source) {
++    auto& g = global();
++    std::lock_guard<std::mutex> lock(g.mutex);
++    if (watching || !g.renderer) return false;
++    g.config = {};
++    g.config.path = path;
++    g.config.source = source;
++    g.config.frames = std::max(1u, frames);
++    g.config.pictures = 4;
++    g.config.most_frames = g.config.frames + 600;
++    g.config.starts = {0};
++    g.recordings = 0;
++    g.done = false;
++    g.settle = 2;
++    g.request = RequestState::pending;
++    watching = true;
++    return true;
++}
++RequestState request_state() { return global().request.load(); }
++
+ struct DecoderTap {
+     DecoderTap(Decoder* d, MemoryReader& m, CommandSink& s, const Limits& l, EfbLayout e)
+         : decoder(d), inner_memory(m), inner_sink(s), limits(l), efb(e), memory_(*this), sink_(*this) {
+         for (unsigned a = 0; a < 256; ++a) observed[a] = s.observes_bp(std::uint8_t(a));
+     }
+     bool recording() const {
+-        return global().recording.load(std::memory_order_relaxed) &&
++        return enabled() && global().recording.load(std::memory_order_relaxed) &&
+                global().main.load(std::memory_order_relaxed) == this;
+     }
+ 
+@@ -498,6 +535,7 @@ struct DecoderTap {
+ };
+ 
+ DecoderTap* attach(Decoder* decoder, MemoryReader& memory, CommandSink& sink, const Limits& limits, EfbLayout efb) {
++    global(); // reads the environment
+     return new DecoderTap(decoder, memory, sink, limits, efb);
+ }
+ void detach(DecoderTap* tap) {
+@@ -514,12 +552,7 @@ void detach(DecoderTap* tap) {
+ MemoryReader& memory(DecoderTap& tap) { return tap.memory_; }
+ CommandSink& sink(DecoderTap& tap) { return tap.sink_; }
+ 
+-DecoderCall::DecoderCall(DecoderTap* tap, const Decoder& decoder, Op op, ByteView bytes, std::uint32_t argument)
+-    : tap_(tap), decoder_(decoder) {
+-    if (!tap_ || !enabled()) {
+-        tap_ = nullptr;
+-        return;
+-    }
++void DecoderCall::begin(Op op, ByteView bytes, std::uint32_t argument) {
+     begin_unit();
+     if (tap_->api_depth++ || !unit.active || !tap_->recording()) return;
+     auto& g = global();
+@@ -529,7 +562,7 @@ DecoderCall::DecoderCall(DecoderTap* tap, const Decoder& decoder, Op op, ByteVie
+             if (unit.depth != 1) return;
+             Writer w(unit.events);
+             w.op(Op::state);
+-            TraceAccess::save(decoder, w);
++            TraceAccess::save(decoder_, w);
+             g.state_written = true;
+         }
+     }
+@@ -553,8 +586,7 @@ DecoderCall::DecoderCall(DecoderTap* tap, const Decoder& decoder, Op op, ByteVie
+     default: break;
+     }
+ }
+-DecoderCall::~DecoderCall() {
+-    if (!tap_) return;
++void DecoderCall::end() {
+     if (recorded_) {
+         Writer w(unit.events);
+         w.op(Op::call_end);
+@@ -590,14 +622,12 @@ void Encoder::target(const void* data, std::size_t size, std::uint32_t address)
+ }
+ 
+ void renderer_created(const GlesRenderer* renderer, const GlesLimits& limits) {
+-    if (!enabled()) return;
+     auto& g = global();
+     std::lock_guard<std::mutex> lock(g.mutex);
+     g.renderer = renderer;
+     g.limits = limits;
+ }
+ void renderer_destroyed(const GlesRenderer* renderer) {
+-    if (!enabled()) return;
+     auto& g = global();
+     std::lock_guard<std::mutex> lock(g.mutex);
+     if (g.renderer != renderer) return;
+@@ -605,8 +635,8 @@ void renderer_destroyed(const GlesRenderer* renderer) {
+     g.renderer = nullptr;
+ }
+ 
+-RendererCall::RendererCall(const GlesRenderer* renderer, Op op, const std::function<void(Encoder&)>& arguments) {
+-    if (!enabled() || renderer != global().renderer) return;
++void RendererCall::begin(const GlesRenderer* renderer, Op op, Arguments arguments) {
++    if (renderer != global().renderer) return;
+     auto& g = global();
+     entered_ = true;
+     outermost_ = renderer_depth++ == 0;
+@@ -624,20 +654,20 @@ RendererCall::RendererCall(const GlesRenderer* renderer, Op op, const std::funct
+     std::vector<std::uint8_t> encoded;
+     Writer w(encoded);
+     w.op(op);
+-    if (arguments) {
++    if (arguments.call) {
+         Encoder e(w);
+-        arguments(e);
++        arguments.call(arguments.object, e);
+     }
+     unit.events.insert(unit.events.end(), encoded.begin(), encoded.end());
+     recorded_ = true;
++    if (op == Op::copy_display) ++g.pictures;
+ }
+ void RendererCall::result(std::int32_t value) {
+     if (!recorded_) return;
+     Writer w(unit.events);
+     w.i32(value);
+ }
+-RendererCall::~RendererCall() {
+-    if (!entered_) return;
++void RendererCall::end() {
+     --renderer_depth;
+     end_unit();
+     if (!outermost_ || !boundary_) return;
+@@ -645,13 +675,15 @@ RendererCall::~RendererCall() {
+     std::lock_guard<std::mutex> lock(g.mutex);
+     ++g.boundaries;
+     if (g.recording.load()) {
+-        if (recorded_ && ++g.frames >= g.config.frames) {
++        if (recorded_ && ++g.frames >= g.config.frames &&
++            (g.pictures >= g.config.pictures || g.frames >= g.config.most_frames)) {
+             if (unit.depth) unit.finishes = true;
+             else finalize_locked("done");
+         }
+         return;
+     }
+     if (g.done || !g.main.load() || !g.renderer) return;
++    if (g.settle && --g.settle) return;
+     if (!g.config.trigger.empty()) {
+         // Creating it again starts another recording.
+         if (access(g.config.trigger.c_str(), F_OK) != 0) return;
+@@ -671,6 +703,11 @@ RendererCall::~RendererCall() {
+     if (!g.file) {
+         std::fprintf(stderr, "starlet: gx trace: cannot write %s\n", g.file_path.c_str());
+         g.done = true;
++        if (g.request.load() == RequestState::pending) {
++            watching = false;
++            g.config = {};
++            g.request = RequestState::failed;
++        }
+         return;
+     }
+     std::setvbuf(g.file, nullptr, _IOFBF, 4 << 20);
+@@ -693,6 +730,7 @@ RendererCall::~RendererCall() {
+     g.pointers.clear();
+     g.next_synthetic = synthetic_base;
+     g.frames = 0;
++    g.pictures = 0;
+     g.state_written = false;
+     g.recording.store(true, std::memory_order_release);
+     std::fprintf(stderr, "starlet: gx trace: recording %u frames from boundary %u\n", g.config.frames, g.boundaries);
+diff --git a/src/gx/trace/recorder.hpp b/src/gx/trace/recorder.hpp
+index df5daea..7ad46a8 100644
+--- a/src/gx/trace/recorder.hpp
++++ b/src/gx/trace/recorder.hpp
+@@ -4,7 +4,9 @@
+ 
+ #include "format.hpp"
+ 
+-#include <functional>
++#include <atomic>
++#include <memory>
++#include <type_traits>
+ 
+ namespace starlet::gx {
+ class GlesRenderer;
+@@ -12,6 +14,10 @@ class GlesRenderer;
+ 
+ namespace starlet::gx::trace {
+ 
++// Calls are watched: always with the environment's settings, otherwise from a request to the end of its recording.
++extern std::atomic<bool> watching;
++inline bool enabled() { return watching.load(std::memory_order_relaxed); }
++
+ struct DecoderTap;
+ DecoderTap* attach(Decoder*, MemoryReader&, CommandSink&, const Limits&, EfbLayout);
+ void detach(DecoderTap*);
+@@ -21,13 +27,20 @@ CommandSink& sink(DecoderTap&);
+ // Records a public decoder call unless it is nested in another one.
+ class DecoderCall {
+ public:
+-    DecoderCall(DecoderTap* tap, const Decoder& decoder, Op op, ByteView bytes = {}, std::uint32_t argument = 0);
+-    ~DecoderCall();
++    DecoderCall(DecoderTap* tap, const Decoder& decoder, Op op, ByteView bytes = {}, std::uint32_t argument = 0)
++        : tap_(enabled() ? tap : nullptr), decoder_(decoder) {
++        if (tap_) begin(op, bytes, argument);
++    }
++    ~DecoderCall() {
++        if (tap_) end();
++    }
+     void result(bool value) { result_ = value; }
+     DecoderCall(const DecoderCall&) = delete;
+     DecoderCall& operator=(const DecoderCall&) = delete;
+ 
+ private:
++    void begin(Op op, ByteView bytes, std::uint32_t argument);
++    void end();
+     DecoderTap* tap_;
+     const Decoder& decoder_;
+     bool recorded_ = false, result_ = false;
+@@ -47,11 +60,25 @@ public:
+ void renderer_created(const GlesRenderer*, const GlesLimits&);
+ void renderer_destroyed(const GlesRenderer*);
+ 
++// Writes a call's arguments. Refers to a function that outlives the constructor call, which costs no allocation.
++struct Arguments {
++    Arguments() = default;
++    template <class F, class = std::enable_if_t<!std::is_same_v<std::decay_t<F>, Arguments>>>
++    Arguments(const F& f)
++        : object(std::addressof(f)), call([](const void* o, Encoder& e) { (*static_cast<const F*>(o))(e); }) {}
++    const void* object = nullptr;
++    void (*call)(const void*, Encoder&) = nullptr;
++};
++
+ // Records a public renderer call unless it is nested in another one.
+ class RendererCall {
+ public:
+-    RendererCall(const GlesRenderer* renderer, Op op, const std::function<void(Encoder&)>& arguments = {});
+-    ~RendererCall();
++    RendererCall(const GlesRenderer* renderer, Op op, Arguments arguments = {}) {
++        if (enabled()) begin(renderer, op, arguments);
++    }
++    ~RendererCall() {
++        if (entered_) end();
++    }
+     void result(std::int32_t value);
+     std::int32_t returned(std::int32_t value) {
+         result(value);
+@@ -61,6 +88,8 @@ public:
+     RendererCall& operator=(const RendererCall&) = delete;
+ 
+ private:
++    void begin(const GlesRenderer* renderer, Op op, Arguments arguments);
++    void end();
+     bool entered_ = false, outermost_ = false, recorded_ = false, boundary_ = false;
+ };
+ 
 diff --git a/src/gx/vertex_stream.cpp b/src/gx/vertex_stream.cpp
 index b9d3252..9fcefc8 100644
 --- a/src/gx/vertex_stream.cpp
@@ -1454,13 +2122,77 @@ index 577593e..c0e5eb3 100644
          a_copy_destination_is_not_read();
          versions_advance_the_generation();
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..982465a 100644
+index 465317c..f535b73 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
-@@ -1909,6 +1909,41 @@ void resident_copy_chain() {
+@@ -1909,6 +1909,105 @@ void resident_copy_chain() {
      fake::map_pattern = false;
      fake::read_pattern_row = 0;
  }
++// Super Mario Sunshine opens its guide book with 70 of these a frame: copy and clear a tile, then draw the copy into it,
++// smaller, always through the same memory.
++void shredded_picture() {
++    Fixture f;
++    f.memory.bytes.resize(0x2000, 0xa5);
++    f.bp(0x8b, 63u | (63u << 10) | (4u << 20));
++    const auto place = [&](float left, float top, float right, float bottom) {
++        const float corners[4][2] = {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
++        for (unsigned i = 0; i < 4; ++i)
++            for (unsigned c = 0; c < 2; ++c) {
++                std::uint32_t bits;
++                std::memcpy(&bits, &corners[i][c], 4);
++                for (unsigned b = 0; b < 4; ++b) f.vertices[i * 32 + c * 4 + b] = bits >> (24 - b * 8);
++            }
++    };
++    // past: how far each draw reaches out of its tile.
++    const auto frame = [&](GlesRenderer& renderer, std::uint8_t* bytes, float past, bool filtered, bool clamp = true) {
++        place(0, 0, 640, 456);
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        for (int y = 0; y < 448; y += 64)
++            for (int x = 0; x < 640; x += 64) {
++                TextureCopy p;
++                p.x = x;
++                p.y = y;
++                p.width = p.height = 64;
++                p.format = 4;
++                p.stride = 512;
++                if (filtered) p.filter = {16, 32, 16};
++                p.clamp_top = p.clamp_bottom = clamp;
++                EfbClear clear;
++                clear.rectangle = {x, 456 - y - 64, 64, 64};
++                clear.color_write = true;
++                p.clear = clear;
++                renderer.copy_texture_resident(p, bytes, 0x2000, 0x8000);
++                place(float(x), float(y), float(x + 64) + past, float(y + 64));
++                renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++            }
++        renderer.present(640, 480);
++        renderer.wait_until_idle();
++    };
++    alignas(32) std::array<std::uint8_t, 0x2000> bytes{};
++    GlesLimits limits;
++    limits.direct.shading = DirectShading::fast;
++    limits.direct.stamp_resident_copies = true;
++    GlesRenderer renderer(limits);
++    frame(renderer, bytes.data(), 0, false); // The first clear sets the EFB's format.
++    for (const bool filtered : {false, true}) {
++        if (filtered) frame(renderer, bytes.data(), 0, true);
++        const auto early = renderer.stats().early_copies, segments = renderer.stats().direct.segments;
++        const auto draws = fake::draws;
++        frame(renderer, bytes.data(), 0, filtered);
++        check(renderer.stats().early_copies == early + 69 && renderer.stats().direct.segments == segments + 2,
++              "tiles that each draw only into themselves are one pass after the picture's");
++        check(fake::draws >= draws + 71, "and every tile is still drawn");
++    }
++    auto early = renderer.stats().early_copies;
++    frame(renderer, bytes.data(), 0, true, false);
++    check(renderer.stats().early_copies == early + 63,
++          "a filter that reads the row above, already drawn over, waits for that row once per row of tiles");
++    early = renderer.stats().early_copies;
++    frame(renderer, bytes.data(), 2, false);
++    check(renderer.stats().early_copies == early + 6,
++          "a draw that reaches into the next tile keeps that tile's copy behind it, except from one row to the next");
++}
 +// A game that moves its copy target a little, as Mario Kart: Double Dash!! does from race to race, and puts something
 +// small where the earlier copy still sticks out: between the stamps, so that every stamp holds.
 +void reused_resident_copies() {
@@ -1499,7 +2231,7 @@ index 465317c..982465a 100644
  void dma_over_resident_copies() {
      Fixture f;
      f.memory.bytes.resize(512, 0xa5);
-@@ -3591,6 +3626,51 @@ void direct_batched_vertex_fog() {
+@@ -3591,6 +3690,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -1551,15 +2283,16 @@ index 465317c..982465a 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5226,6 +5306,7 @@ int main() {
+@@ -5226,6 +5370,8 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
 +        reused_resident_copies();
++        shredded_picture();
          resident_copy_chain();
          dma_over_resident_copies();
          stamped_resident_copies();
-@@ -5263,6 +5344,8 @@ int main() {
+@@ -5263,6 +5409,8 @@ int main() {
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();

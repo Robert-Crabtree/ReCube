@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.." || exit 1
 E="${ENGINE:-../gekko-recomp}"; S="$1"; Z="$E/third_party/starlet"; mkdir -p "$S/include/SDL2"
 # Debian keeps the machine-specific half of SDL's headers beside each architecture.
 ln -sf "$(find /usr/include -name _real_SDL_config.h | head -n 1)" "$S/include/SDL2/_real_SDL_config.h"
-I="-I/usr/include/SDL2 -I/usr/include/x86_64-linux-gnu -I$S/include -I$E/runtime/include -I$Z/include -I$Z/third_party/zstd/lib"
+I="-I$E/frontend/include -I/usr/include/SDL2 -I/usr/include/x86_64-linux-gnu -I$S/include -I$E/runtime/include -I$Z/include -I$Z/third_party/zstd/lib"
 for d in $(find "$Z" -maxdepth 4 -type d -name include); do I="$I -I$d"; done
 CXX="clang++ -std=c++20 -Wall -Wextra -g -O1 -fsanitize=undefined -fsanitize-trap=undefined"
 SDL="-l:libSDL2-2.0.so.0 -lpthread"
@@ -12,9 +12,9 @@ SDL="-l:libSDL2-2.0.so.0 -lpthread"
     clang -O2 -DZSTD_DISABLE_ASM=1 -c "$f" -o "$S/z-$(basename "$f" .c).o" || exit 1; done; ld -r -o "$S/zstd.o" "$S"/z-*.o; }
 DISC="$Z/src/disc/image.cpp $Z/src/disc/compact.cpp $Z/src/disc/fst.cpp $Z/src/disc/sha1.cpp $S/zstd.o -l:libz.so.1"
 clang -shared -fPIC -o "$S/shim.so" tests/shim.c $I -ldl || exit 1
-$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp -o "$S/lstest" $SDL &
+$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp -o "$S/lstest" $SDL -l:libz.so.1 &
 A=$!; $CXX $I tests/library_test.cpp library.cpp $DISC -lpthread -o "$S/libtest" & B=$!
-$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp \
+$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp \
     $DISC -o "$S/hometest" $SDL -l:libGLESv2.so.2 & C=$!
 wait $A && wait $B && wait $C || exit 1
 rm -rf "$S/touch" "$S/keys" "$S/pad" "$S/conf" "$S/gc"

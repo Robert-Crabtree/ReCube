@@ -12,7 +12,7 @@ index ad423d9..1b1988f 100644
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..5be2c75 100644
+index a491a07..9eaea6e 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -24,7 +24,7 @@ index a491a07..5be2c75 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,9 +28,13 @@ struct GameInfo {
+@@ -26,18 +28,38 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
@@ -38,8 +38,10 @@ index a491a07..5be2c75 100644
      std::uint32_t retrace_wait = 0;
      // More tasks absorb slow frames and add input lag; 0 keeps Starlet's default.
      unsigned queued_tasks = 0;
-@@ -36,8 +42,16 @@ struct GameInfo {
+     // Swaps don't block the GL thread, but frames may show late when the GPU is behind.
      bool present_thread = false;
++    // Without the renderer's shortcuts (GlesDirectLimits::plain_draws): slow, to find out whether one is at fault.
++    bool plain_draws = false;
      // In the game's order. Translated at first launch with the executable instead of when the game links them.
      std::vector<ModulePlace> modules = {};
 +    // For a program that plays several games: this game's layout.list and programs.list. Empty takes the files of those
@@ -52,14 +54,28 @@ index a491a07..5be2c75 100644
 +bool translate_disc(const GameInfo&, const std::string& disc, const std::string& cache,
 +                    const std::function<void(double)>& progress, std::string& error);
 +
++// Any thread, while the game runs: writes screen.ppm, the next picture as the window shows it, and gx.trace, the drawing
++// commands and data of the next frames, into the directory. The picture may be written after recording() says written. Both hold game data. Needs a build with STARLET_GX_TRACE.
++enum class Recording { none, running, written, failed };
++bool record_frames(const std::string& directory, unsigned frames, const std::string& name);
++Recording recording();
++
  // argv: DISC SAVES SHADER_CACHE [options].
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..9f8f2c8 100644
+index c582959..fd3f5f5 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
-@@ -697,9 +697,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -12,6 +12,7 @@
+ #include <GLES3/gl31.h>
+ #include <starlet/disc/image.hpp>
+ #include <starlet/gx/gles/renderer.hpp>
++#include <starlet/gx/trace.hpp>
+ #include <starlet/host/audio_output.hpp>
+ #include <starlet/host/controllers.hpp>
+ #include <starlet/host/pad.hpp>
+@@ -697,9 +698,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -73,7 +89,7 @@ index c582959..9f8f2c8 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,9 +720,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,9 +721,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -85,7 +101,7 @@ index c582959..9f8f2c8 100644
      const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
-@@ -765,8 +766,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +767,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -95,7 +111,7 @@ index c582959..9f8f2c8 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +780,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +781,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -113,10 +129,39 @@ index c582959..9f8f2c8 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -800,6 +811,15 @@ void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscal
+@@ -798,8 +810,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+ // threads inherit the priority, so call it once the others exist.
+ void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
++// The next picture is read back on the GL thread, before it is swapped out.
++std::mutex capture_mutex;
++std::string capture_path;
++void capture_next(const std::string& path) {
++    std::lock_guard<std::mutex> lock(capture_mutex);
++    capture_path = path;
++}
++
  } // namespace
  
++#if defined(STARLET_GX_TRACE)
++bool record_frames(const std::string& directory, unsigned frames, const std::string& name) {
++    if (!sg::trace::request(directory + "/gx.trace", frames, name)) return false;
++    capture_next(directory + "/screen.ppm");
++    return true;
++}
++Recording recording() {
++    switch (sg::trace::request_state()) {
++    case sg::trace::RequestState::pending: return Recording::running;
++    case sg::trace::RequestState::written: return Recording::written;
++    case sg::trace::RequestState::failed: return Recording::failed;
++    default: return Recording::none;
++    }
++}
++#else
++bool record_frames(const std::string&, unsigned, const std::string&) { return false; }
++Recording recording() { return Recording::none; }
++#endif
++
 +#ifdef GCRT_WITH_GCBE
 +bool translate_disc(const GameInfo& game, const std::string& disc, const std::string& cache,
 +                    const std::function<void(double)>& progress, std::string& error) {
@@ -129,7 +174,7 @@ index c582959..9f8f2c8 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +900,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +928,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -137,7 +182,7 @@ index c582959..9f8f2c8 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,6 +920,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +948,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -145,8 +190,10 @@ index c582959..9f8f2c8 100644
      if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
      // Recompiled code writes guest RAM without telling the renderer.
-@@ -907,7 +929,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.direct.stamp_resident_copies = true;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
      limits.direct.snapshot_scale = 1;
++    limits.direct.plain_draws = limits.direct.verify_textures = game.plain_draws;
      limits.direct.program_cache = cache;
      limits.direct.program_lists = {cache + "/programs.list"};
 -    if (const std::string shipped = shipped_file("programs.list"); !shipped.empty())
@@ -154,8 +201,32 @@ index c582959..9f8f2c8 100644
 +        !shipped.empty())
          limits.direct.program_lists.push_back(shipped);
      static sg::GlesRenderer renderer(limits);
-     // Read back on the GL thread, before the image is swapped out.
-@@ -1030,6 +1053,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+-    // Read back on the GL thread, before the image is swapped out.
+-    static std::mutex capture_mutex;
+-    static std::string capture_path;
+     renderer.set_swap([&display, &game] {
+ #ifdef PORT_HAS_OVERLAY
+         overlay::init(game.title,
+@@ -935,7 +984,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+             glPixelStorei(GL_PACK_ALIGNMENT, 4);
+             glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+-            write_ppm(path, rgba, w, h);
++            write_ppm(path + ".part", rgba, w, h); // Complete once it has its name.
++            std::rename((path + ".part").c_str(), path.c_str());
+         }
+         SDL_GL_SwapWindow(display.window);
+     });
+@@ -945,7 +995,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
+     StarletOptions gx;
+     gx.efb_height = game.efb_height;
+-    gx.merge_primitives = true;
++    gx.merge_primitives = !game.plain_draws;
+     gx.skip_draws = no_draw;
+     gx.draw_rate = draw_rate;
+     if (draw_rate) log("GX: at most %u frames drawn per second\n", draw_rate);
+@@ -1030,13 +1080,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          }
          poll_quit();
          pads.update();
@@ -163,7 +234,15 @@ index c582959..9f8f2c8 100644
          if (game.retrace) game.retrace(field);
          gx_flush();
          if (!capture.empty() && field % capture_every == 0) {
-@@ -1135,6 +1159,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             char name[64];
+             std::snprintf(name, sizeof name, "/frame-%05llu.ppm", static_cast<unsigned long long>(field));
+-            std::lock_guard<std::mutex> lock(capture_mutex);
+-            capture_path = capture + name;
++            capture_next(capture + name);
+             ++stats.captures;
+         }
+         int dw = 0, dh = 0;
+@@ -1135,6 +1185,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);

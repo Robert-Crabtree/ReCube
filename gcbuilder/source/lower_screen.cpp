@@ -3,6 +3,7 @@
 #include "gcrt/gx_starlet.hpp"
 #include "gcrt/input.hpp"
 #include "panel.hpp"
+#include "report.hpp"
 
 #include <SDL.h>
 #ifndef SDL_VIDEO_DRIVER_KMSDRM
@@ -43,7 +44,9 @@ struct Setting {
     int value;
     bool per_game = false;
 };
-enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSettings };
+// The last ones are on the page "Picture looks wrong?".
+enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kMain, kSafe = kMain, kSettings };
+bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe; }
 Setting settings[kSettings] = {
     {"picture", "Picture", {"Sharp", "Faster"}, 0, true},
     {"speed_boost", "Speed boost", {"Off", "On"}, 1, true},
@@ -53,6 +56,7 @@ Setting settings[kSettings] = {
     {"cstick_position", "C-stick position", {"Left", "Middle", "Right"}, 2},
     {"cstick_size", "C-stick size", {"Small", "Medium", "Large"}, 1},
     {"cstick_sensitivity", "C-stick sensitivity", {"Low", "Normal", "High"}, 1},
+    {"safe_drawing", "Safe drawing", {"Off", "On"}, 0, true},
 };
 
 // ---- which key does what, per game. A key is a bit; a GameCube button holds the keys that press it.
@@ -233,7 +237,7 @@ public:
                 if (waiting_ >= 0) wait_for_key(key);
                 menu_buttons(pressed);
                 const bool tapped = touched && menu_touch();
-                if (waiting_ >= 0 || key) drawn_minute_ = 0; // counts down
+                if (waiting_ >= 0 || key || wrong_page_) drawn_minute_ = 0; // counts down, or a report goes on
                 const std::time_t minute = std::time(nullptr) / 60;
                 if (menu_open && (pressed || tapped || std::exchange(drawn_minute_, minute) != minute)) draw_menu();
             } else {
@@ -393,7 +397,11 @@ private:
     std::time_t drawn_minute_ = 0; // of the menu's clock; 0 draws it
 
     // The menu: the settings, then these
-    enum { kPad = kSettings, kHome, kQuit, kClose, kRows };
+    enum { kPad = kMain, kWrong, kHome, kQuit, kClose, kRows };
+    // The page "Picture looks wrong?"
+    enum { kWrongSafe, kWrongReport, kWrongBack, kWrongRows };
+    bool wrong_page_ = false;
+    int wrong_picked_ = 0;
     int picked_ = 0;
     int confirm_ = 0;            // kHome or kQuit while its question shows
     bool confirm_yes_ = false;   // the button picked there
@@ -406,7 +414,7 @@ private:
     int tap_ = -1;               // the finger being watched
     float tap_x_ = 0, tap_y_ = 0;
 
-    Box row(int n) const { return {canvas_.w / 2 - 440, 84 + n * 49, 880, 44}; }
+    Box row(int n) const { return {canvas_.w / 2 - 440, 80 + n * 46, 880, 42}; }
     Box answer(bool yes) const { return {canvas_.w / 2 + (yes ? -330 : 30), canvas_.h / 2 + 40, 300, 96}; }
 
     Box cell(int n) const {
@@ -453,10 +461,25 @@ private:
         else if (pressed & kOk) choose_cell(cell_picked_);
     }
 
+    Box wrong_row(int n) const { return {canvas_.w / 2 - 440, 96 + n * 72, 880, 60}; }
+    void choose_wrong(int n) {
+        wrong_picked_ = n;
+        if (n == kWrongSafe) step(kSafe, 1);
+        else if (n == kWrongReport) report::start(conf_dir() + "/..", game_id);
+        else wrong_page_ = false;
+    }
+    void wrong_buttons(unsigned pressed) {
+        if (pressed & kUp) wrong_picked_ = (wrong_picked_ + kWrongRows - 1) % kWrongRows;
+        if (pressed & kDown) wrong_picked_ = (wrong_picked_ + 1) % kWrongRows;
+        if (pressed & (kLeft | kRight) && wrong_picked_ == kWrongSafe) step(kSafe, 1);
+        if (pressed & kCancel) wrong_page_ = false;
+        else if (pressed & kOk) choose_wrong(wrong_picked_);
+    }
+
     void set_menu(bool open) {
         if (menu_open == open) return;
         stop_waiting();
-        controls_page_ = false;
+        controls_page_ = wrong_page_ = false;
         cstick = 0x8080;
         z_down = z_tapped = false;
         finger_ = tap_ = -1;
@@ -479,7 +502,8 @@ private:
     }
     void choose(int n) {
         picked_ = n;
-        if (n < kSettings) step(n, 1);
+        if (n < kMain) step(n, 1);
+        else if (n == kWrong) wrong_page_ = true, wrong_picked_ = kWrongReport;
         else if (n == kPad) controls_page_ = true, cell_picked_ = 0;
         else if (n == kClose) set_menu(false);
         else confirm_ = n, confirm_yes_ = false;
@@ -502,6 +526,10 @@ private:
             controls_buttons(pressed);
             return;
         }
+        if (wrong_page_) {
+            wrong_buttons(pressed);
+            return;
+        }
         if (confirm_) {
             if (pressed & (kLeft | kRight | kUp | kDown)) confirm_yes_ = !confirm_yes_;
             if (pressed & kCancel) finish_confirm(false);
@@ -510,7 +538,7 @@ private:
         }
         if (pressed & kUp) picked_ = (picked_ + kRows - 1) % kRows;
         if (pressed & kDown) picked_ = (picked_ + 1) % kRows;
-        if (picked_ < kSettings && pressed & (kLeft | kRight)) step(picked_, pressed & kLeft ? -1 : 1);
+        if (picked_ < kMain && pressed & (kLeft | kRight)) step(picked_, pressed & kLeft ? -1 : 1);
         if (pressed & kCancel) set_menu(false);
         else if (pressed & kOk) choose(picked_);
     }
@@ -541,6 +569,14 @@ private:
             for (int n = 0; n < kCells; ++n)
                 if (tapped(cell(n))) {
                     choose_cell(n);
+                    break;
+                }
+            return true;
+        }
+        if (wrong_page_) {
+            for (int n = 0; n < kWrongRows; ++n)
+                if (tapped(wrong_row(n))) {
+                    choose_wrong(n);
                     break;
                 }
             return true;
@@ -604,6 +640,45 @@ private:
         canvas_.text(canvas_.w / 2, canvas_.h - 36, "In these menus A always chooses and B goes back.", Font::small, kDim,
                      Align::centre);
     }
+    void draw_wrong() {
+        using Font = Canvas::Font;
+        using Align = Canvas::Align;
+        const int x = canvas_.w / 2;
+        canvas_.text(wrong_row(0).x + 8, 52, "Picture looks wrong?", Font::large, kText);
+        for (int n = 0; n < kWrongRows; ++n) {
+            const Box b = wrong_row(n);
+            canvas_.round_rect(b.x, b.y, b.w, b.h, 16, n == wrong_picked_ ? kPicked : kCard);
+            if (n == wrong_picked_) canvas_.round_rect(b.x, b.y, 12, b.h, 6, kStick);
+            const int y = b.y + b.h / 2;
+            canvas_.text(b.x + 32, y, n == kWrongSafe ? settings[kSafe].title : n == kWrongReport ? "Save a report" : "Back",
+                         Font::small, kText);
+            if (n != kWrongBack)
+                canvas_.text(b.x + b.w - 32, y, n == kWrongSafe ? choice(kSafe) : report_text(), Font::small, kStick, Align::right);
+        }
+        static constexpr const char* lines[] = {
+            "To save a report:", "1. In the game, get the wrong thing on the screen.",
+            "2. Open this page and choose Save a report.", "3. Wait for Saved. The file is in ports/gcbuilder.",
+            "It holds parts of the game: don't post it in public.", "",
+            "Safe drawing is the slow, plain way to draw. Does it", "make a wrong picture right? That is a useful clue."};
+        int y = wrong_row(kWrongRows).y + 40;
+        for (const char* line : lines) {
+            canvas_.text(x - 432, y, line, Font::small, y == wrong_row(kWrongRows).y + 40 ? kText : kDim);
+            y += 42;
+        }
+    }
+    static std::string report_text() {
+        switch (report::state()) {
+        case report::State::recording: return "Recording...";
+        case report::State::packing: return "Saving...";
+        case report::State::saved: return "Saved: " + report::name();
+        case report::State::failed: return "Could not be saved";
+        default: return "";
+        }
+    }
+    static std::string choice(int n) {
+        return settings[n].choices[std::size_t(settings[n].value)] +
+               std::string(at_next_start(n) && settings[n].value != running[n] ? " (from the next start)" : "");
+    }
     void draw_menu() {
         using Font = Canvas::Font;
         using Align = Canvas::Align;
@@ -612,6 +687,8 @@ private:
             draw_waiting();
         } else if (controls_page_) {
             draw_controls();
+        } else if (wrong_page_) {
+            draw_wrong();
         } else if (confirm_) {
             const int x = canvas_.w / 2, y = canvas_.h / 2;
             canvas_.text(x, y - 110, confirm_ == kQuit ? "Quit to BananaOS?" : "Return to ReCube?", Font::large, kText, Align::centre);
@@ -638,20 +715,16 @@ private:
                 canvas_.round_rect(b.x, b.y, b.w, b.h, 16, n == kQuit ? kRed : n == picked_ ? kPicked : kCard);
                 if (n == picked_) canvas_.round_rect(b.x, b.y, 12, b.h, 6, kStick);
                 const int y = b.y + b.h / 2;
-                canvas_.text(b.x + 32, y, n < kSettings ? settings[n].title
+                canvas_.text(b.x + 32, y, n < kMain    ? settings[n].title
                                           : n == kPad  ? "Controls"
+                                          : n == kWrong ? "Picture looks wrong?"
                                           : n == kHome ? "Return to ReCube"
                                           : n == kQuit ? "Quit to BananaOS"
                                                        : "Close",
                              Font::small, kText);
                 if (n == kPad)
                     canvas_.text(b.x + b.w - 32, y, controls_changed() ? "Changed" : "Normal", Font::small, kStick, Align::right);
-                if (n < kSettings)
-                    canvas_.text(b.x + b.w - 32, y,
-                                 settings[n].choices[std::size_t(settings[n].value)] +
-                                     std::string((n == kPicture || n == kBoost) && settings[n].value != running[n]
-                                                     ? " (from the next start)" : ""),
-                                 Font::small, kStick, Align::right);
+                if (n < kMain) canvas_.text(b.x + b.w - 32, y, choice(n), Font::small, kStick, Align::right);
             }
             canvas_.text(canvas_.w / 2, canvas_.h - 72, "Engine by HammyGameDev", Font::small, kDim, Align::centre);
             canvas_.text(canvas_.w / 2, canvas_.h - 36, "Recomp by Producdevity (gekko-recomp, Starlet)", Font::small,
@@ -677,10 +750,10 @@ Video load(const std::string& id) {
     game_id = id;
     load_settings();
     for (int n = 0; n < kSettings; ++n) running[n] = settings[n].value;
-    std::printf("Settings: picture %s, speed boost %s, frame skip %s\n",
+    std::printf("Settings: picture %s, speed boost %s, frame skip %s, safe drawing %s\n",
                 settings[kPicture].choices[std::size_t(running[kPicture])], running[kBoost] ? "on" : "off",
-                running[kSkip] ? "on" : "off");
-    return {running[kPicture] == 1, running[kBoost] == 1, running[kSkip] == 1};
+                running[kSkip] ? "on" : "off", running[kSafe] ? "on" : "off");
+    return {running[kPicture] == 1, running[kBoost] == 1, running[kSkip] == 1, running[kSafe] == 1};
 }
 
 void open(SDL_Window* window) {

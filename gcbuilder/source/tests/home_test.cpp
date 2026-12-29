@@ -1,11 +1,14 @@
 // The home screen with a stand-in for the translator.
 #include "../home.hpp"
 #include "../translate.hpp"
+#include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
 #include <cstdio>
 #include <unistd.h>
 const gcrt::GxStats& gcrt::gx_stats() { static GxStats s; return s; }
 void gcrt::set_draw_rate(unsigned) {}
+bool gcrt::record_frames(const std::string&, unsigned, const std::string&) { return false; }
+gcrt::Recording gcrt::recording() { return Recording::none; }
 bool translate(const std::string&, const std::string&, const std::string&, const std::function<void(double)>& p, std::string& error) {
     for (int i = 0; i < 20; ++i) p(i / 20.), usleep(60000);
     if (access("fail", F_OK) == 0) { error = "cannot find the game's functions"; return false; }

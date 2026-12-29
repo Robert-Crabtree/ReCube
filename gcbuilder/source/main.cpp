@@ -88,6 +88,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.render_divisor = video.half_size ? 2 : 1;
     game.draw_rate = video.skip_frames ? 30 : 0;
     game.present_thread = video.present_thread;
+    game.plain_draws = video.safe_drawing;
     game.layout = tuning(id, ".layout");
     game.program_list = tuning(id, ".programs");
     game.display_ready = [] {

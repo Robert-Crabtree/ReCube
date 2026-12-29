@@ -12,7 +12,7 @@ namespace lower_screen {
 bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
 // Reads the settings, those of one game included. Before the game starts.
 struct Video {
-    bool half_size, present_thread, skip_frames;
+    bool half_size, present_thread, skip_frames, safe_drawing;
 };
 Video load(const std::string& game_id);
 // Once the game's window is on its panel. Without a second panel all of this does nothing.
