@@ -12,9 +12,8 @@ struct Canvas {
     void rect(int x, int y, int rw, int rh, std::uint32_t colour);
     void round_rect(int x, int y, int rw, int rh, int radius, std::uint32_t colour);
     void disc(int cx, int cy, int radius, std::uint32_t colour);
-    // A curved strip over the circle of radius inner: thick in its middle, pointed at both ends. Angles in radians, from
-    // the right, upwards.
-    void sliver(int cx, int cy, float inner, float thick, float middle, float half, std::uint32_t colour);
+    // A strip of even thickness along the top of a circle, with round ends, half radians to each side.
+    void arch(int cx, int cy, float radius, float thick, float half, std::uint32_t colour);
     enum class Font { small, large };
     enum class Align { left, centre, right };
     // y is the text's vertical middle.

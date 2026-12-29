@@ -34,7 +34,7 @@ namespace {
 
 constexpr std::uint32_t kBack = 0x14151c, kCard = 0x22242e, kPicked = 0x3a3d4d, kText = 0xf2f2f5, kDim = 0x9a9ca8,
                         kRing = 0x2b2e3a, kEdge = 0x4a4e60, kStick = 0xf5c518, kStickDown = 0xffdc5a,
-                        kStickText = 0x4a3a00, kZ = 0x5557b8, kZDown = 0x8486e8, kRed = 0xb3362f, kGreen = 0x2f7d4f;
+                        kStickText = 0x4a3a00, kZ = 0x6f57c4, kZDown = 0x9d88f0, kRed = 0xb3362f, kGreen = 0x2f7d4f;
 
 // ---- settings, one "name=value" a line in conf/settings.ini
 struct Setting {
@@ -88,17 +88,17 @@ constexpr Control controls[] = {
 constexpr int kControls = int(std::size(controls)), kHalfL = 6, kHalfR = 8;
 std::atomic<unsigned> keys_of[kControls]; // the lower screen's thread changes them, the game's reads them
 std::atomic<bool> swap_stick{false};      // the D-pad is the stick, and the stick the D-pad
-enum { kZOff, kZOn, kZFlipped };
-std::atomic<int> touch_z{kZOn}; // a Z button on the touch screen
+enum { kZOff, kZRight, kZLeft };
+std::atomic<int> touch_z{kZRight}; // a Z button in a top corner of the touch screen
 bool controls_changed() {
-    bool differs = swap_stick || touch_z != kZOn;
+    bool differs = swap_stick || touch_z != kZRight;
     for (int n = 0; n < kControls; ++n) differs |= keys_of[n] != controls[n].normal;
     return differs;
 }
 void reset_controls() {
     for (int n = 0; n < kControls; ++n) keys_of[n] = controls[n].normal;
     swap_stick = false;
-    touch_z = kZOn;
+    touch_z = kZRight;
 }
 // The control gets this key alone. What had the key before gets the control's old keys, so that none is lost.
 void assign(int control, unsigned key) {
@@ -142,7 +142,7 @@ void load_settings() {
         if (const auto at = saved.find(game_id + "." + controls[n].key); at != saved.end())
             keys_of[n] = unsigned(at->second) & 0xffff;
     if (const auto at = saved.find(game_id + ".swap_stick"); at != saved.end()) swap_stick = at->second != 0;
-    if (const auto at = saved.find(game_id + ".touch_z"); at != saved.end()) touch_z = std::clamp(at->second, int(kZOff), int(kZFlipped));
+    if (const auto at = saved.find(game_id + ".touch_z"); at != saved.end()) touch_z = std::clamp(at->second, int(kZOff), int(kZLeft));
     for (Setting& s : settings)
         if (const auto at = saved.find(key_of(s)); at != saved.end())
             s.value = std::clamp(at->second, 0, int(s.choices.size()) - 1);
@@ -155,7 +155,7 @@ void save_settings() {
     }
     if (swap_stick) saved[game_id + ".swap_stick"] = 1;
     else saved.erase(game_id + ".swap_stick");
-    if (touch_z != kZOn) saved[game_id + ".touch_z"] = touch_z;
+    if (touch_z != kZRight) saved[game_id + ".touch_z"] = touch_z;
     else saved.erase(game_id + ".touch_z");
     const std::string dir = conf_dir(), path = dir + "/settings.ini", temp = path + ".tmp";
     mkdir(dir.c_str(), 0755);
@@ -274,25 +274,28 @@ private:
         panel_.show(canvas_, 0, 0, canvas_.w, canvas_.h);
         draw_status();
     }
-    // The Z button lies over the C-stick, as on the console's controller: right of the top, mirrored for a stick on the
-    // left. "Flipped" is the other way round.
-    static constexpr float kZThick = 34, kZHalf = .6f; // 34 degrees each way
-    float z_inner() const { return float(radius() + 20); }
-    float z_middle() const {
-        const bool left = (settings[kSide].value == 0) != (touch_z == kZFlipped);
-        return left ? 1.83f : 1.31f; // 105 or 75 degrees
+    // The Z button is an even arch in the top right or left corner. It does not move with the C-stick, but is in line with
+    // one on its side.
+    static constexpr float kZInner = 236, kZThick = 70, kZHalf = .46f, kZUp = 1.5708f;
+    static constexpr int kZX = 793, kZY = 363; // of 1024x768
+    int z_x() const { return (touch_z == kZLeft ? 1024 - kZX : kZX) * canvas_.w / 1024; }
+    int z_y() const { return kZY * canvas_.h / 768; }
+    float z_scale() const { return canvas_.h / 768.f; }
+    Box z_box() const {
+        const int reach = int((kZInner + kZThick) * z_scale()) + 8, wide = int(reach * std::sin(kZHalf + .2f));
+        const int left = std::max(z_x() - wide, 0), top = std::max(z_y() - reach, 0);
+        return {left, top, std::min(z_x() + wide, canvas_.w) - left, reach / 2};
     }
     bool on_z(const Finger& f) const {
         if (!touch_z) return false;
-        const float x = f.x * canvas_.w - centre_x(), y = centre_y() - f.y * canvas_.h, out = std::hypot(x, y) - z_inner();
-        return out > -8 && out < kZThick + 46 && std::abs(std::atan2(y, x) - z_middle()) < kZHalf + .1f;
+        const float x = f.x * canvas_.w - z_x(), y = z_y() - f.y * canvas_.h, out = std::hypot(x, y) / z_scale() - kZInner;
+        return out > -12 && out < kZThick + 40 && std::abs(std::atan2(y, x) - kZUp) < kZHalf + .2f;
     }
     void draw_z(bool down) {
-        const float r = z_inner() + kZThick / 2;
-        base_.sliver(centre_x(), centre_y(), z_inner() - 4, kZThick + 8, z_middle(), kZHalf + .04f, kEdge);
-        base_.sliver(centre_x(), centre_y(), z_inner(), kZThick, z_middle(), kZHalf, down ? kZDown : kZ);
-        base_.text(centre_x() + int(r * std::cos(z_middle())), centre_y() - int(r * std::sin(z_middle())), "Z",
-                   Canvas::Font::small, kText, Canvas::Align::centre);
+        const float k = z_scale(), r = (kZInner + kZThick / 2) * k;
+        base_.arch(z_x(), z_y(), r, (kZThick + 10) * k, kZHalf, kEdge);
+        base_.arch(z_x(), z_y(), r, kZThick * k, kZHalf, down ? kZDown : kZ);
+        base_.text(z_x(), z_y() - int(r), "Z", Canvas::Font::large, kText, Canvas::Align::centre);
     }
     void z_touch() {
         bool down = false;
@@ -304,13 +307,11 @@ private:
         }
         if (z_down.exchange(down) == down) return;
         draw_z(down);
-        const int reach = int(z_inner() + kZThick) + 6, top = std::max(centre_y() - reach, 0);
-        const int left = std::max(centre_x() - reach, 0), right = std::min(centre_x() + reach, canvas_.w);
-        for (int row = top; row < centre_y(); ++row)
-            std::copy_n(&base_.px[std::size_t(row) * canvas_.w + left], right - left,
-                        &canvas_.px[std::size_t(row) * canvas_.w + left]);
+        const Box b = z_box();
+        for (int row = b.y; row < b.y + b.h; ++row)
+            std::copy_n(&base_.px[std::size_t(row) * canvas_.w + b.x], b.w, &canvas_.px[std::size_t(row) * canvas_.w + b.x]);
         draw_stick(); // the knob may reach over it
-        panel_.show(canvas_, left, top, right - left, centre_y() - top);
+        panel_.show(canvas_, b.x, b.y, b.w, b.h);
     }
     // Redraws the knob's old place and its new one.
     void draw_stick() {
@@ -593,7 +594,7 @@ private:
             if (n <= kSwap)
                 canvas_.text(b.x + b.w - 24, y,
                              n < kControls  ? names_of(keys_of[n])
-                             : n == kTouchZ ? std::string(touch_z == kZOn ? "On" : touch_z == kZFlipped ? "Flipped" : "Off")
+                             : n == kTouchZ ? std::string(touch_z == kZRight ? "Right" : touch_z == kZLeft ? "Left" : "Off")
                                             : std::string(swap_stick ? "Swapped" : "Normal"),
                              Font::small, kStick, Align::right);
         }

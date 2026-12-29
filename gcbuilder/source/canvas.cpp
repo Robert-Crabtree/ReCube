@@ -60,15 +60,16 @@ int Canvas::text_width(std::string_view s, Font font) {
     return width;
 }
 
-void Canvas::sliver(int cx, int cy, float inner, float thick, float middle, float half, std::uint32_t colour) {
-    const int reach = int(inner + thick) + 2;
-    for (int y = -reach; y <= reach; ++y)
-        for (int x = -reach; x <= reach; ++x) {
-            const float along = (std::atan2(float(-y), float(x)) - middle) / half;
-            if (std::abs(along) >= 1) continue;
-            const float from = std::hypot(float(x), float(y)) - inner, width = thick * std::sqrt(1 - along * along);
-            const float cover = std::clamp(std::min(from, width - from) + .5f, 0.f, 1.f);
-            blend(cx + x, cy + y, colour, unsigned(std::lround(cover * 255)));
+void Canvas::arch(int cx, int cy, float radius, float thick, float half, std::uint32_t colour) {
+    const float end_x = radius * std::sin(half), end_y = radius * std::cos(half);
+    const int wide = int(end_x + thick / 2) + 2, top = int(radius + thick / 2) + 2, low = int(end_y - thick / 2) - 2;
+    for (int y = low; y <= top; ++y)
+        for (int x = 0; x <= wide; ++x) {
+            const bool within = float(x) * end_y <= float(y) * end_x; // else past the end, which is round
+            const float off = within ? std::abs(std::hypot(float(x), float(y)) - radius) : std::hypot(x - end_x, y - end_y);
+            const auto cover = unsigned(std::lround(std::clamp(thick / 2 - off + .5f, 0.f, 1.f) * 255));
+            blend(cx + x, cy - y, colour, cover);
+            if (x) blend(cx - x, cy - y, colour, cover);
         }
 }
 

@@ -45,7 +45,7 @@ int main() {
     check(p.cstick_x == 128 && p.cstick_y == 128 && p.stick_x == 200 && p.buttons == PAD_A, "left stick moves only the left stick; A passes");
     finger(3, 793, 384); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 128, "centre touch is neutral");
     finger(3, 1020, 384); p = read_pad(); check(p.cstick_x == 228 && p.cstick_y == 128, "right"); shot("2-right");
-    finger(3, 793, 100); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 228, "up is positive");
+    finger(3, 793, 200); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 228, "up is positive");
     finger(3, 793, 474); p = read_pad(); check(abs(p.cstick_x - 128) <= 1 && p.cstick_y == 61, "two thirds down");
     lift(3); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 128, "lifting centres it");
     tap(100, 100); check(read_pad().cstick_x == 128, "touch elsewhere does nothing");
@@ -88,17 +88,18 @@ int main() {
         p = with({R2}); check(!p.buttons && p.trigger_r == 140 && !p.trigger_l, "R2 is R halfway");
         p = with({R1, R2}); check(p.buttons == PAD_R && p.trigger_r == 255, "R on top of R halfway is the full press");
         check(with({A, X}).buttons == (PAD_A | PAD_X) && with({B, Y}).buttons == (PAD_B | PAD_Y), "A, B, X and Y are where they are printed");
-        finger(1, 861, 130); shot("z1-down"); finger(3, 1020, 384); p = pad(); check(p.buttons == PAD_Z && p.cstick_x == 228, "Z on the touch screen, with the C-stick held");
+        finger(1, 793, 92); shot("z1-down"); finger(3, 1020, 384); p = pad(); check(p.buttons == PAD_Z && p.cstick_x == 228, "Z on the touch screen, with the C-stick held");
         lift(1); p = pad(); check(!(p.buttons & PAD_Z) && p.cstick_x == 228, "lifting ends it"); lift(3); shot("z2-up");
-        tap(861, 130); check(pad().buttons == PAD_Z && !pad().buttons, "a tap between two reads still counts, once");
-        tap(650, 170); check(!pad().buttons, "beside it is no Z");
-        finger(1, 861, 130); check(pad().cstick_y == 128, "a finger on Z does not move the C-stick"); finger(3, 793, 384); finger(3, 861, 130); p = pad(); check(p.buttons == PAD_Z && p.cstick_y > 200, "a push of the C-stick may go over Z"); lift(1); check(!pad().buttons, "and does not press it"); lift(3);
-        open_controls(); cell(cTouchZ); shot("z4-row"); close(); shot("z5-flipped"); tap(650, 170); check(pad().buttons == PAD_Z, "flipped, Z is on the other side"); tap(936, 170); check(!pad().buttons, "and gone from the first");
-        key(BTN_Z); pad(); tap(500, row(5)); close(); shot("z6-left-flipped"); tap(298, 130); check(pad().buttons == PAD_Z, "C-stick on the left: flipped is right of the top");
-        open_controls(); cell(cTouchZ); cell(cTouchZ); close(); shot("z7-left"); tap(162, 130); check(pad().buttons == PAD_Z, "and normally left of it");
+        tap(793, 92); check(pad().buttons == PAD_Z && !pad().buttons, "a tap between two reads still counts, once");
+        tap(660, 130); check(pad().buttons == PAD_Z, "its left end counts"); tap(926, 130); check(pad().buttons == PAD_Z, "and its right one");
+        tap(540, 100); check(!pad().buttons, "beside it is no Z"); tap(231, 92); check(!pad().buttons, "nor is the other corner");
+        finger(1, 793, 92); check(pad().cstick_y == 128, "a finger on Z does not move the C-stick"); finger(3, 793, 384); finger(3, 793, 92); p = pad(); check(p.buttons == PAD_Z && p.cstick_y > 200, "a push of the C-stick may go over Z"); lift(1); check(!pad().buttons, "and does not press it"); lift(3);
+        open_controls(); cell(cTouchZ); shot("z4-row"); close(); shot("z5-left"); tap(231, 92); check(pad().buttons == PAD_Z, "Left: Z is in the left corner"); tap(793, 92); check(!pad().buttons, "and gone from the right one");
+        key(BTN_Z); pad(); tap(500, row(5)); close(); shot("z6-both-left"); tap(231, 92); check(pad().buttons == PAD_Z, "moving the C-stick leaves Z where it is");
+        open_controls(); cell(cTouchZ); cell(cTouchZ); close(); shot("z7-stick-left"); tap(793, 92); check(pad().buttons == PAD_Z, "Z on the right, the C-stick on the left");
         key(BTN_Z); pad(); tap(500, row(5)); tap(500, row(5)); close();
         open_controls(); shot("c1-normal"); cell(cTouchZ); cell(cTouchZ); cell(cHalf); shot("c2-wait"); push(L2); shot("c3-set"); close(); shot("z3-off");
-        tap(861, 130); check(!pad().buttons, "the touch Z can be turned off");
+        tap(793, 92); check(!pad().buttons, "the touch Z can be turned off");
         check(with({L2}).trigger_r == 140 && with({R2}).trigger_l == 140, "R halfway on L2; L halfway takes R2");
         open_controls(); cell(cTouchZ); cell(cZ); push(R2); close(); check(with({R2}).buttons == PAD_Z && !with({R2}).trigger_l, "Z on a key");
         // With the pad's own buttons: to B, A chooses it, X becomes its key; the two trade places. The X that was captured does nothing else.
