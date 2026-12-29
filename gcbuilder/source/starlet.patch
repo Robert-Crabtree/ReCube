@@ -1236,7 +1236,7 @@ index f99a43f..a639b0b 100644
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..190b969 100644
+index 25c4e8f..d98c586 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
@@ -1489,7 +1489,36 @@ index 25c4e8f..190b969 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4553,6 +4702,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4351,7 +4500,7 @@ struct GlesDirect::Impl {
+         std::array<GLuint, 8> bound{}, bound_samplers{};
+         std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
+         bool fresh = true;
+-        bool raster_current = false, lower_current = false;
++        bool raster_current = false, lower_current = false, drew_instances = false;
+         std::uint8_t texture_current = 0;
+         const Record* last_issued = nullptr;
+         const auto issue = [&](const Record& r, bool lower) {
+@@ -4391,12 +4540,19 @@ struct GlesDirect::Impl {
+                 glUseProgram(r.program->name);
+                 program = r.program;
+             }
++            const bool instanced = r.resident && r.instances;
+             const auto vertex_array =
+                 r.resident ? geometry_vao(r.geometry.buffer, r.geometry.format, r.geometry.split) : vao;
+             if (bound_vao != vertex_array) {
+                 glBindVertexArray(vertex_array);
+                 bound_vao = vertex_array;
++            } else if (instanced || drew_instances) {
++                // Mesa's Panfrost (seen in 25.0.7, no longer in 26.2.4) describes the attributes again only when the
++                // vertex array or the shader changes, although an instanced draw's vertex count is part of it.
++                glBindVertexArray(0);
++                glBindVertexArray(vertex_array);
+             }
++            drew_instances = instanced;
+             if (r.resident && r.geometry.split) {
+                 glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
+                 glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
+@@ -4553,6 +4709,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }

@@ -27,7 +27,7 @@ ReCube is early. These games are known to run on the handheld:
 |---|---|
 | Animal Crossing | Boots and shows the picture; not played far |
 | Mario Kart: Double Dash!! | Mostly 55-60 fps in races |
-| Super Mario Sunshine | Mostly 30 fps, its full speed; palm trees and some models in Delfino Plaza look wrong |
+| Super Mario Sunshine | Mostly 30 fps, its full speed; about 22-25 fps in busy parts of Delfino Plaza |
 
 Other games are untested, and many may not work yet.
 
