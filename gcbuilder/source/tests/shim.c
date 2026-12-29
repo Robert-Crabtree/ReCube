@@ -1,0 +1,106 @@
+// LD_PRELOAD: a KMSDRM window, two DSI panels and input devices that do not exist. The lower panel's pixels go to
+// $SHIM/panel, touch comes from the FIFO $SHIM/touch, keys from $SHIM/keys. With a FIFO $SHIM/pad there is a pad with the
+// RG DS Plus's buttons, which takes pairs of bytes: the button's number, 1 or 0.
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#define SDL_VIDEO_DRIVER_KMSDRM 1
+#include <SDL.h>
+#include <SDL_syswm.h>
+enum { DRM = 900 };
+static int panel_fd = -1, touch_fd = -1, keys_fd = -1;
+static const char* at(const char* name) { static char p[2][512]; static int n; n ^= 1; snprintf(p[n], 512, "%s/%s", getenv("SHIM"), name); return p[n]; }
+SDL_bool SDL_GetWindowWMInfo(SDL_Window* w, SDL_SysWMinfo* i) { (void)w; i->subsystem = SDL_SYSWM_KMSDRM; i->info.kmsdrm.drm_fd = DRM; return SDL_TRUE; }
+static int open_any(const char* p, int flags, int mode) {
+	static int (*real)(const char*, int, ...);
+	if (!real) real = dlsym(RTLD_NEXT, "open64");
+	if (!strncmp(p, "/dev/input/event", 16)) {
+		int n = atoi(p + 16);
+		if (n == 0) return touch_fd = real(at("touch"), O_RDWR | O_NONBLOCK);
+		if (n == 1) return keys_fd = real(at("keys"), O_RDWR | O_NONBLOCK);
+		errno = ENOENT; return -1;
+	}
+	return real(p, flags, mode);
+}
+int open(const char* p, int f, ...) { va_list a; va_start(a, f); int m = va_arg(a, int); va_end(a); return open_any(p, f, m); }
+int open64(const char* p, int f, ...) { va_list a; va_start(a, f); int m = va_arg(a, int); va_end(a); return open_any(p, f, m); }
+// The processor's temperature is $SHIM/temp.
+#undef fopen
+#undef fopen64
+FILE* fopen64(const char* p, const char* m) {
+	static FILE* (*real)(const char*, const char*);
+	if (!real) real = dlsym(RTLD_NEXT, "fopen64");
+	return real(strcmp(p, "/sys/class/thermal/thermal_zone0/temp") ? p : at("temp"), m);
+}
+FILE* fopen(const char* p, const char* m) { return fopen64(p, m); }
+#define PTR(x) ((uint32_t*)(uintptr_t)(x))
+static int drm(unsigned long r, void* a) {
+	switch (r) {
+	case DRM_IOCTL_MODE_GETRESOURCES: { struct drm_mode_card_res* c = a;
+		if (c->connector_id_ptr) { PTR(c->connector_id_ptr)[0] = 50; PTR(c->connector_id_ptr)[1] = 51; }
+		if (c->crtc_id_ptr) { PTR(c->crtc_id_ptr)[0] = 70; PTR(c->crtc_id_ptr)[1] = 71; }
+		c->count_connectors = c->count_crtcs = 2; return 0; }
+	case DRM_IOCTL_MODE_GETCONNECTOR: { struct drm_mode_get_connector* c = a;
+		if (c->count_modes && c->modes_ptr) { struct drm_mode_modeinfo* m = (void*)(uintptr_t)c->modes_ptr; memset(m, 0, sizeof *m); m->hdisplay = 1024; m->vdisplay = 768; m->type = DRM_MODE_TYPE_PREFERRED; }
+		if (c->count_encoders && c->encoders_ptr) PTR(c->encoders_ptr)[0] = c->connector_id + 10;
+		c->count_modes = c->count_encoders = 1; c->connection = 1; c->connector_type = DRM_MODE_CONNECTOR_DSI;
+		c->connector_type_id = c->connector_id - 49; c->encoder_id = c->connector_id == 51 ? 61 : 0; return 0; }
+	case DRM_IOCTL_MODE_GETENCODER: { struct drm_mode_get_encoder* e = a; e->crtc_id = e->encoder_id == 61 ? 70 : 0; e->possible_crtcs = 3; return 0; }
+	case DRM_IOCTL_MODE_CREATE_DUMB: { struct drm_mode_create_dumb* d = a; d->pitch = d->width * 4 + 256; d->size = (uint64_t)d->pitch * d->height; d->handle = 5;
+		panel_fd = open_any(at("panel"), O_RDWR | O_CREAT | O_TRUNC, 0644); return ftruncate(panel_fd, d->size); }
+	case DRM_IOCTL_MODE_ADDFB: ((struct drm_mode_fb_cmd*)a)->fb_id = 9; return 0;
+	case DRM_IOCTL_MODE_MAP_DUMB: ((struct drm_mode_map_dumb*)a)->offset = 0; return 0;
+	case DRM_IOCTL_MODE_SETCRTC: { struct drm_mode_crtc* c = a; printf("shim: SETCRTC crtc %u connector %u fb %u %dx%d\n", c->crtc_id, *PTR(c->set_connectors_ptr), c->fb_id, c->mode.hdisplay, c->mode.vdisplay); return 0; }
+	}
+	errno = EINVAL; return -1;
+}
+int ioctl(int fd, unsigned long r, ...) {
+	static int (*real)(int, unsigned long, ...);
+	va_list v; va_start(v, r); void* a = va_arg(v, void*); va_end(v);
+	if (!real) real = dlsym(RTLD_NEXT, "ioctl");
+	if (fd == DRM) return drm(r, a);
+	if (fd < 0 || (fd != touch_fd && fd != keys_fd)) return real(fd, r, a);
+	unsigned char* b = a;
+	if (_IOC_NR(r) == 0x20 + EV_KEY && fd == keys_fd) b[BTN_Z / 8] |= 1 << BTN_Z % 8, b[BTN_MODE / 8] |= 1 << BTN_MODE % 8;
+	if (_IOC_NR(r) == 0x20 + EV_ABS && fd == touch_fd) b[ABS_MT_POSITION_X / 8] |= 3 << ABS_MT_POSITION_X % 8;
+	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_X) ((struct input_absinfo*)a)->maximum = 1023;
+	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_Y) ((struct input_absinfo*)a)->maximum = 767;
+	return 0;
+}
+void* mmap64(void* p, size_t n, int prot, int flags, int fd, off64_t o) {
+	static void* (*real)(void*, size_t, int, int, int, off64_t);
+	if (!real) real = dlsym(RTLD_NEXT, "mmap64");
+	return real(p, n, prot, flags, fd == DRM ? panel_fd : fd, o);
+}
+void* mmap(void* p, size_t n, int prot, int flags, int fd, off_t o) { return mmap64(p, n, prot, flags, fd, o); }
+int SDL_PollEvent(SDL_Event* e) {
+	static int (*real)(SDL_Event*);
+	static SDL_Joystick* pad;
+	static int fd = -2;
+	if (!real) real = dlsym(RTLD_NEXT, "SDL_PollEvent");
+	if (fd == -2 && SDL_WasInit(SDL_INIT_GAMECONTROLLER) && (fd = open_any(at("pad"), O_RDWR | O_NONBLOCK, 0)) >= 0) {
+		int n = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 4, 17, 0);
+		char id[64], map[1024];
+		const char* config = getenv("SDL_GAMECONTROLLERCONFIG"); /* the app's own, for the real pad */
+		const char* rest = config ? strchr(config, ',') : ",RG DS Plus,a:b1,x:b0,b:b2,y:b3,back:b8,start:b9,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,";
+		SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(n), id, sizeof id);
+		snprintf(map, sizeof map, "%s%s", id, rest);
+		SDL_GameControllerAddMapping(map);
+		pad = SDL_JoystickOpen(n);
+		printf("shim: pad %s, mapping from the %s\n", pad ? "on" : SDL_GetError(), config ? "app" : "test");
+	}
+	unsigned char b[2];
+	if (pad && read(fd, b, 2) == 2) SDL_JoystickSetVirtualButton(pad, b[0], b[1]);
+	return real(e);
+}

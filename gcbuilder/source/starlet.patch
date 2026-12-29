@@ -1,0 +1,1736 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7e84fc3..1f35223 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -59,6 +59,9 @@ if(STARLET_TESTS)
+     if(TARGET starlet_dvd)
+         add_subdirectory(tests/dvd)
+     endif()
++    if(TARGET starlet_pad)
++        add_subdirectory(tests/pad)
++    endif()
+     if(TARGET starlet_host)
+         add_subdirectory(tests/host)
+     endif()
+diff --git a/docs/Aurora-integration.md b/docs/Aurora-integration.md
+index 0ca0127..1ac9f85 100644
+--- a/docs/Aurora-integration.md
++++ b/docs/Aurora-integration.md
+@@ -224,10 +224,23 @@ Build with `-DSTARLET_OVERLAY_DIR=<sbc-port-overlay checkout>`.
+ 
+ ### Skipping frames
+ 
+-A port that runs two game ticks per presented frame calls `aurora_starlet_skip_frame()` after `aurora_begin_frame` in the first
+-tick. That frame is recorded but not drawn or presented. If it copies or reads the EFB, or fills a segment, it is drawn after all,
+-because later frames may need the result. The log's `[starlet] rates:` line counts ticks, presented and skipped frames per second,
+-and skipped frames that were drawn.
++A port that runs more game ticks than it presents frames calls `aurora_starlet_skip_frame()` after `aurora_begin_frame` in the
++tick to skip.
++
++**Without the decode thread** that frame is recorded but not drawn or presented. If it copies or reads the EFB, or fills a segment, it is
++drawn after all, because later frames may need the result.
++
++**With the decode thread** the port also calls `aurora_starlet_commands_complete()` in every tick, right before the frame's last
++`GXDrawDone`. A skipped frame then only keeps the GX state, palettes and textures up to date. Its draws and copies are dropped, under
++two conditions:
++
++- The last drawn frame made the same copies: address, size and format. Later frames then sample copies that are one frame older.
++- The frame has not drained before that call. A game may draw a picture once and copy it after a drain in the middle of the frame.
++
++Otherwise the frame costs as much as any other, so it is drawn and presented.
++
++The log's `[starlet] rates:` line counts ticks, presented and skipped frames per second, and skipped frames that were drawn.
++`lost_copies` counts dropped copies that no drawn frame had made. It must stay 0; otherwise the second call comes too early.
+ 
+ ### Menu options
+ 
+diff --git a/docs/GLES-renderer.md b/docs/GLES-renderer.md
+index 92cb966..7e4ddcc 100644
+--- a/docs/GLES-renderer.md
++++ b/docs/GLES-renderer.md
+@@ -239,6 +239,9 @@ indices and uniform blocks with one `glBufferData` each and replays the records,
+ - `batched_zero_alpha`: when blending with a source factor of source alpha cannot change the EFB for a failing fragment, the
+   alpha test writes alpha 0 instead of discarding.
+ - With fast shading, alpha tests that only ask for a minimum compare once, with `uGxTevAlphaMinimum` (`alpha_test_minimum`).
++- With fast shading, a draw is dropped when the TEV registers and constants alone keep its alpha below that minimum
++  (`alpha_test_always_fails`), unless it writes depth before the alpha test. Faded-out particles are such draws.
++- With fast shading, draws that write no color have no fog.
+ - `GlesDirectLimits::geometry_min_vertices` (default 8) is the smallest draw kept as resident geometry. Smaller ones stream.
+ 
+ ### Fog per vertex
+diff --git a/docs/SDK-services.md b/docs/SDK-services.md
+index f2a5e89..f24f5e0 100644
+--- a/docs/SDK-services.md
++++ b/docs/SDK-services.md
+@@ -56,7 +56,10 @@ The optional `starlet::ax_diagnostics` (`starlet/ax/diagnostics.hpp`) looks for
+ 
+ `PADRead` returns what the port published last with `pad::publish`, usually from `starlet::host::to_gamecube`. The values are already in
+ the console's range, about +-72 for the main stick, +-59 for the C-stick and 0-255 for triggers, with the dead zone applied, so `PADClamp` and
+-`PADClampCircle` do nothing. Rumble, calibration and sampling rate calls succeed without effect.
++`PADClampCircle` do nothing. Calibration and sampling rate calls succeed without effect.
++
++`PADControlMotor` and `PADControlAllMotors` call the port's `pad::set_motor_hook`, which usually passes the motor to
++`starlet::host::Controllers::motor`. Without a hook they do nothing.
+ 
+ ## ARAM
+ 
+diff --git a/include/starlet/disc/image.hpp b/include/starlet/disc/image.hpp
+index 45bed2d..07ec1bc 100644
+--- a/include/starlet/disc/image.hpp
++++ b/include/starlet/disc/image.hpp
+@@ -87,6 +87,9 @@ private:
+     std::unique_ptr<State> state_;
+ };
+ 
++// A CISO or GCZ image, or null when the file's first 4 bytes are neither's.
++std::unique_ptr<DiscImage> open_compact_image(const std::string& path, const std::uint8_t* magic);
++
+ // By magic word, otherwise by extension.
+ std::unique_ptr<DiscImage> open_disc_image(const std::string& path);
+ 
+diff --git a/include/starlet/gx/fast_shader.hpp b/include/starlet/gx/fast_shader.hpp
+index 894fe25..867720f 100644
+--- a/include/starlet/gx/fast_shader.hpp
++++ b/include/starlet/gx/fast_shader.hpp
+@@ -33,5 +33,7 @@ bool fast_alpha_test(const TevPipeline&);
+ // has a value depends on the pipeline alone; the shader then reads uGxTevAlphaMinimum, half a step below it, instead of
+ // uGxTevAlphaRef.
+ std::optional<unsigned> alpha_test_minimum(const TevPipeline&, const std::array<std::uint8_t, 2>& reference);
++// Whether no texture or raster color lets a fragment pass such an alpha test.
++bool alpha_test_always_fails(const TevPipeline&, const TevUniforms&);
+ 
+ } // namespace starlet::gx
+diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
+index f6f9c2c..fcf7240 100644
+--- a/include/starlet/gx/gles/direct.hpp
++++ b/include/starlet/gx/gles/direct.hpp
+@@ -70,6 +70,9 @@ struct GlesResidentCopy {
+     std::size_t capacity = 0;
+     // Nonzero when the destination is stamped; see GlesDirectLimits::stamp_resident_copies.
+     std::uint64_t stamp = 0;
++    // What a stamped copy's memory held once stamped. The stamps are only a sample, so a game that reuses the memory
++    // can miss them all.
++    std::shared_ptr<const std::vector<std::uint8_t>> marked;
+     // write_back is the sequence number of a written-back copy (GlesRenderer::write_back), which is not stamped.
+     // expected: the bytes its memory holds while the game leaves it alone, first the old ones, then the copy's own
+     // once they landed.
+@@ -92,6 +95,8 @@ struct GlesResidentCopy {
+     bool stamped(std::size_t block) const;
+     // Whether every stamp, or for a written-back copy every expected byte, outside the covered ranges still holds.
+     bool intact() const;
++    // intact(), and every byte outside the covered ranges still holds. Required before writing the memory.
++    bool untouched() const;
+     // Offsets from destination, as below.
+     bool covers(std::size_t begin, std::size_t end) const;
+     // True once the covered ranges span all bytes the copy writes.
+diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
+index ff982f0..c596f30 100644
+--- a/include/starlet/pad/pad.hpp
++++ b/include/starlet/pad/pad.hpp
+@@ -18,4 +18,7 @@ void publish(unsigned channel, const PadState&);
+ // Called by every PADRead first.
+ void set_read_hook(void (*hook)());
+ 
++// Called by PADControlMotor and PADControlAllMotors on the game's thread, also when the motor is already in that state.
++void set_motor_hook(void (*hook)(unsigned channel, bool on));
++
+ }
+diff --git a/include/starlet/sdk/pad.h b/include/starlet/sdk/pad.h
+index 61a0eb6..95e818a 100644
+--- a/include/starlet/sdk/pad.h
++++ b/include/starlet/sdk/pad.h
+@@ -20,6 +20,9 @@ static_assert(sizeof(PADStatus) == 12, "the SDK's PADStatus");
+ 
+ constexpr int PAD_CHANMAX = 4;
+ constexpr u32 PAD_CHAN0_BIT = 0x80000000;
++constexpr u32 PAD_MOTOR_STOP = 0;
++constexpr u32 PAD_MOTOR_RUMBLE = 1;
++constexpr u32 PAD_MOTOR_STOP_HARD = 2;
+ constexpr s8 PAD_ERR_NONE = 0;
+ constexpr s8 PAD_ERR_NO_CONTROLLER = -1;
+ 
+@@ -34,6 +37,7 @@ starlet::sdk::BOOL PADRecalibrate(starlet::sdk::u32 mask);
+ void PADClamp(starlet::sdk::PADStatus* status);
+ void PADClampCircle(starlet::sdk::PADStatus* status);
+ void PADControlMotor(starlet::sdk::s32 chan, starlet::sdk::u32 command);
++void PADControlAllMotors(const starlet::sdk::u32* commands);
+ void PADSetAnalogMode(starlet::sdk::u32 mode);
+ }
+ #endif
+diff --git a/integrations/aurora/aurora-hooks-upstream-3227d76.patch b/integrations/aurora/aurora-hooks-upstream-3227d76.patch
+index 52d0cfb..22a807e 100644
+--- a/integrations/aurora/aurora-hooks-upstream-3227d76.patch
++++ b/integrations/aurora/aurora-hooks-upstream-3227d76.patch
+@@ -1323,3 +1323,41 @@ index f8ca1e3..3173aa3 100644
+ -- 
+ 2.54.0 (Apple Git-157)
+ 
++From 82ae5ebf0131ea61b9afa4da0b5ad621439152a1 Mon Sep 17 00:00:00 2001
++From: Producdevity <y.gherbi.dev@gmail.com>
++Date: Tue, 29 Dec 2026 00:26:31 +0100
++Subject: [PATCH 12/12] Report the size and format of EFB copies to the Starlet
++ bridge
++
++---
++ lib/dolphin/gx/GXFrameBuffer.cpp             | 1 +
++ lib/starlet_stub/starlet_backend/backend.hpp | 1 +
++ 2 files changed, 2 insertions(+)
++
++diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
++index 83dde05..e24b33f 100644
++--- a/lib/dolphin/gx/GXFrameBuffer.cpp
+++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
++@@ -165,6 +165,7 @@ void GXSetTexCopySrc(u16 left, u16 top, u16 wd, u16 ht) {
++ void GXSetDispCopyDst(u16 wd, u16 ht) {}
++ 
++ void GXSetTexCopyDst(u16 wd, u16 ht, GXTexFmt fmt, GXBool mipmap) {
+++  aurora::starlet_backend::use_copy_format(wd, ht, fmt, mipmap != GX_FALSE);
++   GX_WRITE_AURORA(GX_AURORA_LOAD_COPY_DST);
++   GX_WRITE_U32(wd);
++   GX_WRITE_U32(ht);
++diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
++index 3173aa3..3e4618d 100644
++--- a/lib/starlet_stub/starlet_backend/backend.hpp
+++++ b/lib/starlet_stub/starlet_backend/backend.hpp
++@@ -23,6 +23,7 @@ inline const void* texture_data(const void* data, std::size_t) { return data; }
++ inline void use_array(unsigned, const void*, std::size_t) {}
++ inline void use_texture(unsigned, const void*, std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_palette(const void*, std::size_t) {}
+++inline void use_copy_format(std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_copy_destination(const void*) {}
++ inline void drop_copy_destination(const void*) {}
++ inline void note_pointer_write() {}
++-- 
++2.54.0 (Apple Git-157)
++
+diff --git a/integrations/aurora/aurora-hooks-upstream-5179721.patch b/integrations/aurora/aurora-hooks-upstream-5179721.patch
+index 00e2e30..87c3a3e 100644
+--- a/integrations/aurora/aurora-hooks-upstream-5179721.patch
++++ b/integrations/aurora/aurora-hooks-upstream-5179721.patch
+@@ -985,3 +985,41 @@ index b175604..31e67d7 100644
+ -- 
+ 2.54.0 (Apple Git-157)
+ 
++From 495f6ea7104d434499d7fb65ed2c800e19dae589 Mon Sep 17 00:00:00 2001
++From: Producdevity <y.gherbi.dev@gmail.com>
++Date: Tue, 29 Dec 2026 00:26:31 +0100
++Subject: [PATCH 8/8] Report the size and format of EFB copies to the Starlet
++ bridge
++
++---
++ lib/dolphin/gx/GXFrameBuffer.cpp             | 1 +
++ lib/starlet_stub/starlet_backend/backend.hpp | 1 +
++ 2 files changed, 2 insertions(+)
++
++diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
++index e78251d..b84bd32 100644
++--- a/lib/dolphin/gx/GXFrameBuffer.cpp
+++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
++@@ -153,6 +153,7 @@ void GXSetTexCopySrc(u16 left, u16 top, u16 wd, u16 ht) {
++ void GXSetDispCopyDst(u16 wd, u16 ht) {}
++ 
++ void GXSetTexCopyDst(u16 wd, u16 ht, GXTexFmt fmt, GXBool mipmap) {
+++  aurora::starlet_backend::use_copy_format(wd, ht, fmt, mipmap != GX_FALSE);
++   GX_WRITE_AURORA(GX_AURORA_LOAD_COPY_DST);
++   GX_WRITE_U32(wd);
++   GX_WRITE_U32(ht);
++diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
++index 31e67d7..f5b1816 100644
++--- a/lib/starlet_stub/starlet_backend/backend.hpp
+++++ b/lib/starlet_stub/starlet_backend/backend.hpp
++@@ -21,6 +21,7 @@ inline const void* texture_data(const void* data, std::size_t) { return data; }
++ inline void use_array(unsigned, const void*, std::size_t) {}
++ inline void use_texture(unsigned, const void*, std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_palette(const void*, std::size_t) {}
+++inline void use_copy_format(std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_copy_destination(const void*) {}
++ inline void drop_copy_destination(const void*) {}
++ inline void note_display_list(const void*, std::size_t) {}
++-- 
++2.54.0 (Apple Git-157)
++
+diff --git a/integrations/aurora/aurora-hooks-upstream.patch b/integrations/aurora/aurora-hooks-upstream.patch
+index f41685c..b12fd70 100644
+--- a/integrations/aurora/aurora-hooks-upstream.patch
++++ b/integrations/aurora/aurora-hooks-upstream.patch
+@@ -931,3 +931,41 @@ index b175604..31e67d7 100644
+ -- 
+ 2.54.0 (Apple Git-157)
+ 
++From 6a88cda8408721d6d20a50d91fc8db4ece7e7d73 Mon Sep 17 00:00:00 2001
++From: Producdevity <y.gherbi.dev@gmail.com>
++Date: Tue, 29 Dec 2026 00:26:31 +0100
++Subject: [PATCH 8/8] Report the size and format of EFB copies to the Starlet
++ bridge
++
++---
++ lib/dolphin/gx/GXFrameBuffer.cpp             | 1 +
++ lib/starlet_stub/starlet_backend/backend.hpp | 1 +
++ 2 files changed, 2 insertions(+)
++
++diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
++index 1a7523d..a30d538 100644
++--- a/lib/dolphin/gx/GXFrameBuffer.cpp
+++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
++@@ -190,6 +190,7 @@ void GXSetTexCopySrc(u16 left, u16 top, u16 wd, u16 ht) {
++ void GXSetDispCopyDst(u16 wd, u16 ht) {}
++ 
++ void GXSetTexCopyDst(u16 wd, u16 ht, GXTexFmt fmt, GXBool mipmap) {
+++  aurora::starlet_backend::use_copy_format(wd, ht, fmt, mipmap != GX_FALSE);
++   GX_WRITE_AURORA(GX_AURORA_LOAD_COPY_DST);
++   GX_WRITE_U32(wd);
++   GX_WRITE_U32(ht);
++diff --git a/lib/starlet_stub/starlet_backend/backend.hpp b/lib/starlet_stub/starlet_backend/backend.hpp
++index 31e67d7..f5b1816 100644
++--- a/lib/starlet_stub/starlet_backend/backend.hpp
+++++ b/lib/starlet_stub/starlet_backend/backend.hpp
++@@ -21,6 +21,7 @@ inline const void* texture_data(const void* data, std::size_t) { return data; }
++ inline void use_array(unsigned, const void*, std::size_t) {}
++ inline void use_texture(unsigned, const void*, std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_palette(const void*, std::size_t) {}
+++inline void use_copy_format(std::uint32_t, std::uint32_t, std::uint32_t, bool) {}
++ inline void use_copy_destination(const void*) {}
++ inline void drop_copy_destination(const void*) {}
++ inline void note_display_list(const void*, std::size_t) {}
++-- 
++2.54.0 (Apple Git-157)
++
+diff --git a/integrations/aurora/starlet_backend/aurora_stream.cpp b/integrations/aurora/starlet_backend/aurora_stream.cpp
+index 988fedc..972f6b2 100644
+--- a/integrations/aurora/starlet_backend/aurora_stream.cpp
++++ b/integrations/aurora/starlet_backend/aurora_stream.cpp
+@@ -136,11 +136,15 @@ void AuroraStream::begin_offscreen(std::uint32_t width, std::uint32_t height) {
+     write_xf(0x101a, words, 6);
+     write_bp(0x20000000u | 342u << 12 | 342u);
+     write_bp(0x21000000u | (342u + width - 1) << 12 | (342u + height - 1));
+-    efb_.begin_offscreen();
++    if (!dropping_) {
++        efb_.begin_offscreen();
++    }
+ }
+ 
+ void AuroraStream::end_offscreen() {
+-    efb_.end_offscreen();
++    if (!dropping_) {
++        efb_.end_offscreen();
++    }
+     if (suspended_view_) {
+         write_xf(0x101a, suspended_view_->viewport.data(), 6);
+         write_bp(suspended_view_->scissor0);
+@@ -435,7 +439,11 @@ bool AuroraStream::aurora_command(std::size_t& pos) {
+         case commands::clear: clear_efb(payload); break;
+ #endif
+ #ifdef GX_AURORA_REQUEST_DEPTH_SNAPSHOT
+-        case commands::request_depth_snapshot: efb_.request_depth(); break;
++        case commands::request_depth_snapshot:
++            if (!dropping_) {
++                efb_.request_depth();
++            }
++            break;
+ #endif
+         default: fail("unknown Aurora command " + std::to_string(sub)); return false;
+         }
+@@ -633,6 +641,9 @@ void AuroraStream::set_copy_destination_format(std::uint32_t width, std::uint32_
+ }
+ 
+ void AuroraStream::copy_texture(std::uint32_t command) {
++    if (dropping_) {
++        return;
++    }
+     if (!copy_destination_set_) {
+         issues::report("EFB copy without a destination: copy dropped");
+         ++stats_.ignored;
+@@ -728,6 +739,9 @@ void AuroraStream::set_texture_image_pointer(const std::uint8_t* payload) {
+ }
+ 
+ void AuroraStream::clear_efb(const std::uint8_t* payload) {
++    if (dropping_) {
++        return;
++    }
+     const auto flags = payload[0];
+     const auto& state = decoder_.state();
+     const int height = state.efb().height, width = starlet::gx::EfbLayout::width;
+diff --git a/integrations/aurora/starlet_backend/aurora_stream.hpp b/integrations/aurora/starlet_backend/aurora_stream.hpp
+index 6e226fc..b7a2131 100644
+--- a/integrations/aurora/starlet_backend/aurora_stream.hpp
++++ b/integrations/aurora/starlet_backend/aurora_stream.hpp
+@@ -51,6 +51,8 @@ public:
+     void feed(const std::uint8_t* data, std::size_t size);
+     bool host_command(starlet::gx::ByteView input, std::size_t& consumed);
+     bool filter_bp(std::uint8_t address, std::uint32_t& value);
++    // Ignores copies, clears, offscreen passes and depth reads: the frame's draws are dropped.
++    void drop_efb_commands(bool drop) { dropping_ = drop; }
+     const StreamStats& stats() const { return stats_; }
+     // Set once the stream could not be followed; later buffers are skipped.
+     const std::string& failure() const { return failure_; }
+@@ -94,6 +96,7 @@ private:
+     // Aurora names a copy by any pointer, null included.
+     const void* copy_destination_ = nullptr;
+     bool copy_destination_set_ = false;
++    bool dropping_ = false;
+     struct TextureSlot {
+         std::array<std::uint8_t, 34> payload{};
+         std::array<std::uint32_t, 2> writes{}; // Image address, TLUT; zero when unused.
+diff --git a/integrations/aurora/starlet_backend/backend.cpp b/integrations/aurora/starlet_backend/backend.cpp
+index d922ee5..eedbc0d 100644
+--- a/integrations/aurora/starlet_backend/backend.cpp
++++ b/integrations/aurora/starlet_backend/backend.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "aurora_stream.hpp"
+ #include "direct_limits.hpp"
++#include "frame_dropper.hpp"
+ #include "host_memory.hpp"
+ #include "issues.hpp"
+ #include "memory_mirror.hpp"
+@@ -99,6 +100,9 @@ public:
+     DrawSink(starlet::gx::GlesRenderer& renderer, Failures& failures) : renderer_(renderer), failures_(failures) {}
+     bool draw(const starlet::gx::State& state, const starlet::gx::Draw& draw,
+               starlet::gx::MemoryReader& memory) override {
++        if (dropping) {
++            return true;
++        }
+         try {
+             renderer_.draw_direct(state, draw, memory, starlet::gx::TextureCmprModel::gx_candidate_v1);
+             ++draws;
+@@ -148,6 +152,7 @@ public:
+     }
+     AuroraStream* stream = nullptr;
+     std::uint64_t draws = 0;
++    bool dropping = false;
+ 
+ private:
+     starlet::gx::GlesRenderer& renderer_;
+@@ -264,7 +269,7 @@ struct MainReport {
+     std::string unreported;
+     bool pipelined = false;
+     std::chrono::steady_clock::duration compare{}, wait{};
+-    std::uint64_t compared_bytes = 0, copied_bytes = 0;
++    std::uint64_t compared_bytes = 0, copied_bytes = 0, lost_copies = 0;
+ };
+ 
+ struct Backend {
+@@ -300,9 +305,13 @@ struct Backend {
+         memory.set_snapshot_pool(texture_writes().pool(), TextureWrites::frames_bytes);
+     }
+ 
+-    void feed(const std::uint8_t* data, std::size_t size, bool begins_frame, bool skip) {
++    void feed(const std::uint8_t* data, std::size_t size, bool begins_frame, bool skip, bool drop = false) {
+         if (begins_frame) {
+-            clear_efb();
++            sink.dropping = drop;
++            stream.drop_efb_commands(drop);
++            if (!drop) {
++                clear_efb();
++            }
+             if (skip) {
+                 try {
+                     renderer->skip_frame();
+@@ -363,9 +372,10 @@ struct Backend {
+             (d.resident_hits - last_direct.resident_hits) / n, (d.materialized - last_direct.materialized) / n);
+         const auto shown = presented.load();
+         Log.info(
+-            "[starlet] rates: ticks={:.1f}/s presented={:.1f}/s skipped={:.1f}/s rendered_anyway={} dropped_records={}",
++            "[starlet] rates: ticks={:.1f}/s presented={:.1f}/s skipped={:.1f}/s rendered_anyway={} dropped_records={} "
++            "lost_copies={}",
+             n / seconds, (shown - last_presented) / seconds, (skipped_frames - last_skipped_frames) / seconds,
+-            r.skipped_frames_rendered, d.dropped_draws);
++            r.skipped_frames_rendered, d.dropped_draws, main.lost_copies);
+         last_presented = shown;
+         last_skipped_frames = skipped_frames;
+         Log.info("[starlet] stream per frame: aurora={:.0f} decoder_feeds={:.0f} drains={:.1f}",
+@@ -579,6 +589,7 @@ struct DecodePipeline {
+     // Swapped with Aurora's FIFO buffer at each drain, so malloc's.
+     std::uint8_t* spare_fifo = static_cast<std::uint8_t*>(std::malloc(fifo_capacity));
+     std::uint32_t spare_capacity = fifo_capacity;
++    FrameDropper dropper;
+     TaskThread thread{task_failed};
+ };
+ 
+@@ -644,12 +655,14 @@ void read_pointer_writes(DecodePipeline& p) {
+     p.pointer_writes.clear();
+ }
+ 
+-void hand_over(Backend& b, DecodePipeline& p) {
++void hand_over(Backend& b, DecodePipeline& p, bool draws) {
+     const auto start = std::chrono::steady_clock::now();
+     read_pointer_writes(p);
+-    p.mirror.compare([&b](const void* at, std::size_t bytes) {
+-        return b.memory.in_arena(at, bytes) ? std::optional(b.memory.stamp(at, bytes)) : std::nullopt;
+-    });
++    p.mirror.compare(
++        [&b](const void* at, std::size_t bytes) {
++            return b.memory.in_arena(at, bytes) ? std::optional(b.memory.stamp(at, bytes)) : std::nullopt;
++        },
++        draws);
+     const auto compared = std::chrono::steady_clock::now();
+     p.thread.wait_idle();
+     p.compare += compared - start;
+@@ -694,6 +707,7 @@ std::optional<MainReport> main_report(Backend& b) {
+     if (const auto& p = pipeline()) {
+         report.unreported += "; in mirrored textures: " + p->mirror.unreported.describe(4);
+         report.pipelined = true;
++        report.lost_copies = p->dropper.lost_copies();
+         report.compare = p->compare;
+         report.wait = p->wait;
+         report.compared_bytes = p->mirror.compared_bytes;
+@@ -739,6 +753,8 @@ void process(const std::uint8_t* data, std::size_t size) {
+         return;
+     }
+     std::vector<std::uint8_t> held;
++    const bool begins_frame = !b->frame_started;
++    bool skip = skip_requested.load(), drop = false;
+ #if STARLET_AURORA_UPSTREAM
+     if (auto& p = pipeline()) {
+         if (p->pointer_writes.empty() && p->held.size() + size <= p->most_held && registers_only(data, size)) {
+@@ -746,15 +762,19 @@ void process(const std::uint8_t* data, std::size_t size) {
+             return;
+         }
+         held.swap(p->held);
+-        hand_over(*b, *p);
++        drop = p->dropper.drain(begins_frame, skip);
++        if (begins_frame && skip && !drop) {
++            skip_requested = skip = false; // It costs a full frame, so show it.
++        }
++        hand_over(*b, *p, !drop);
+     }
+ #endif
+-    const bool begins_frame = !std::exchange(b->frame_started, true), skip = skip_requested.load();
++    b->frame_started = true;
+     run_after_feeds(*b, [=, held = std::move(held)] {
+         if (!held.empty()) {
+-            b->feed(held.data(), held.size(), begins_frame, skip);
++            b->feed(held.data(), held.size(), begins_frame, skip, drop);
+         }
+-        b->feed(data, size, begins_frame && held.empty(), skip);
++        b->feed(data, size, begins_frame && held.empty(), skip, drop);
+     });
+ #if STARLET_AURORA_UPSTREAM
+     if (auto& p = pipeline(); p && p->verify) {
+@@ -913,6 +933,9 @@ void end_frame() {
+             b->feed(held.data(), held.size(), begins_frame, skipped);
+         });
+     }
++    if (auto& p = pipeline()) {
++        p->dropper.end_frame();
++    }
+     const auto presentation = skipped ? Presentation{} : prepare_presentation();
+     auto& g = gl_context();
+     const bool overlapped = pipeline() && !skipped;
+@@ -1097,15 +1120,23 @@ void use_palette(const void* data, std::size_t size) {
+     }
+ }
+ 
++void use_copy_format(std::uint32_t width, std::uint32_t height, std::uint32_t format, bool mips) {
++    if (auto& p = pipeline()) {
++        p->dropper.copy_format(width, height, format, mips);
++    }
++}
++
+ void use_copy_destination(const void* data) {
+     if (auto& p = pipeline()) {
+         p->mirror.use_copy_destination(data);
++        p->dropper.copy(data);
+     }
+ }
+ 
+ void drop_copy_destination(const void* data) {
+     if (auto& p = pipeline()) {
+         p->mirror.drop_copy_destination(data);
++        p->dropper.destroy_copy(data);
+     }
+ }
+ 
+@@ -1154,6 +1185,14 @@ extern "C" void aurora_starlet_skip_frame(void) {
+     }
+ }
+ 
++extern "C" void aurora_starlet_commands_complete(void) {
++#if STARLET_AURORA_UPSTREAM
++    if (auto& p = aurora::starlet_backend::pipeline()) {
++        p->dropper.commands_complete();
++    }
++#endif
++}
++
+ extern "C" int aurora_starlet_overlay_option(const aurora_starlet_option* option) {
+     return option != nullptr && aurora::starlet_backend::overlay::add_option(*option) ? 1 : 0;
+ }
+diff --git a/integrations/aurora/starlet_backend/backend.hpp b/integrations/aurora/starlet_backend/backend.hpp
+index b245a71..5f0a297 100644
+--- a/integrations/aurora/starlet_backend/backend.hpp
++++ b/integrations/aurora/starlet_backend/backend.hpp
+@@ -53,6 +53,7 @@ void use_array(unsigned slot, const void* data, std::size_t size);
+ void use_texture(unsigned map, const void* data, std::uint32_t width, std::uint32_t height, std::uint32_t format,
+                  bool mips);
+ void use_palette(const void* data, std::size_t size);
++void use_copy_format(std::uint32_t width, std::uint32_t height, std::uint32_t format, bool mips);
+ void use_copy_destination(const void* data);
+ void drop_copy_destination(const void* data);
+ // Before GXCmd1u64 writes a pointer: J3D writes its array commands byte by byte.
+@@ -69,9 +70,14 @@ void aurora_starlet_note_write(const void* pointer, unsigned size);
+ // Any thread: Aurora filled this range from the disc or ARAM. Ignored without a decode thread.
+ void aurora_starlet_note_loaded(const void* pointer, unsigned size);
+ 
+-// Game thread, after aurora_begin_frame and before the frame's first draw. The frame is not presented. It is rendered
+-// only if it copies or reads the EFB or fills a segment, since later frames may sample the copy.
++// Game thread, after aurora_begin_frame and before the frame's first draw. The frame is not presented. Without
++// a decode thread it is rendered only if it copies or reads the EFB or fills a segment, since later frames may sample the
++// copy. With one, it needs aurora_starlet_commands_complete.
+ void aurora_starlet_skip_frame(void);
++// Game thread, right before the frame's last GXDrawDone: no draw or copy follows in this frame. With a decode thread, a
++// skipped frame that has not drained yet then drops its draws and copies, if the last drawn frame made the same copies.
++// Until the next drawn frame, loads of a copy read the older one. Any other frame is drawn and presented.
++void aurora_starlet_commands_complete(void);
+ 
+ enum { AURORA_STARLET_OPTION_TOGGLE = 0, AURORA_STARLET_OPTION_CHOICE = 1 };
+ // One row of the overlay menu. Strings are copied. The first option of a page creates it; add a page's options
+diff --git a/integrations/aurora/starlet_backend/frame_dropper.hpp b/integrations/aurora/starlet_backend/frame_dropper.hpp
+new file mode 100644
+index 0000000..aeae9af
+--- /dev/null
++++ b/integrations/aurora/starlet_backend/frame_dropper.hpp
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <cstdint>
++#include <set>
++#include <tuple>
++#include <utility>
++
++namespace aurora::starlet_backend {
++
++// Drops a skipped frame's draws and EFB copies if the last drawn frame made all of its copies too: later frames then
++// sample copies that are one frame older.
++class FrameDropper {
++public:
++    void copy_format(std::uint32_t width, std::uint32_t height, std::uint32_t format, bool mips) {
++        width_ = width;
++        height_ = height;
++        format_ = format;
++        mips_ = mips;
++    }
++    void copy(const void* destination) {
++        const Copy copy{destination, width_, height_, format_, mips_};
++        lost_copies_ += dropping_ && drawn_.count(copy) == 0;
++        frame_.insert(copy);
++    }
++    void destroy_copy(const void* destination) {
++        for (auto at = drawn_.lower_bound({destination, 0, 0, 0, false});
++             at != drawn_.end() && std::get<0>(*at) == destination;) {
++            at = drawn_.erase(at);
++        }
++    }
++    // The next drain is the frame's last one with draws or copies.
++    void commands_complete() { complete_ = true; }
++
++    // At each drain: whether to drop its draws. A frame that drained before its commands were complete is not dropped.
++    bool drain(bool begins_frame, bool skipped) {
++        if (begins_frame) {
++            dropping_ = skipped && complete_ && copies_drawn();
++        }
++        return dropping_;
++    }
++    void end_frame() {
++        if (!std::exchange(dropping_, false)) {
++            drawn_.swap(frame_);
++        }
++        frame_.clear();
++        complete_ = false;
++    }
++
++    // Dropped although no drawn frame had made them: must stay 0.
++    std::uint64_t lost_copies() const { return lost_copies_; }
++
++private:
++    using Copy = std::tuple<const void*, std::uint32_t, std::uint32_t, std::uint32_t, bool>;
++    bool copies_drawn() const {
++        for (const auto& copy : frame_) {
++            if (drawn_.count(copy) == 0) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    std::set<Copy> frame_, drawn_;
++    std::uint32_t width_ = 0, height_ = 0, format_ = 0;
++    bool mips_ = false, complete_ = false, dropping_ = false;
++    std::uint64_t lost_copies_ = 0;
++};
++
++} // namespace aurora::starlet_backend
+diff --git a/integrations/aurora/starlet_backend/memory_mirror.hpp b/integrations/aurora/starlet_backend/memory_mirror.hpp
+index 5def36d..cb045fa 100644
+--- a/integrations/aurora/starlet_backend/memory_mirror.hpp
++++ b/integrations/aurora/starlet_backend/memory_mirror.hpp
+@@ -29,7 +29,8 @@ public:
+     explicit MemoryMirror(Hash hash) : hash_(hash) {}
+ 
+     void use_array(unsigned slot, const void* data, std::size_t size) {
+-        bind(arrays_[slot % arrays_.size()], data, size, Kind::untracked);
++        // Indexed XF loads read the matrix and light arrays, draws the others.
++        bind(arrays_[slot % arrays_.size()], data, size, slot < 12 ? Kind::array : Kind::untracked);
+     }
+     void use_texture(unsigned map, const void* data, std::size_t size) {
+         // An EFB copy's destination only names the copy: Dusklight copies to address 1.
+@@ -42,7 +43,8 @@ public:
+     void drop_copy_destination(const void* data) { copy_destinations_.erase(data); }
+     bool copy_destination(const void* data) const { return copy_destinations_.count(data) != 0; }
+ 
+-    void compare(const Stamp& stamp);
++    // draws: false leaves out the arrays only draws read.
++    void compare(const Stamp& stamp, bool draws = true);
+     void commit();
+ 
+     struct Range {
+@@ -82,11 +84,12 @@ public:
+     starlet::gx::UnreportedWrites unreported;
+ 
+ private:
+-    enum class Kind : std::uint8_t { texture, untracked };
++    enum class Kind : std::uint8_t { texture, array, untracked };
+     static constexpr std::uint64_t check_period = 16, idle_drains = 1024;
+     struct Use {
+         std::size_t size;
+         Kind kind;
++        bool array_only;
+     };
+     struct Binding {
+         const void* data = nullptr;
+@@ -138,10 +141,12 @@ inline void MemoryMirror::use(const void* data, std::size_t size, Kind kind) {
+     if (!data || !size) {
+         return;
+     }
+-    const auto [at, added] = uses_.try_emplace(static_cast<const std::uint8_t*>(data), Use{size, kind});
++    const auto [at, added] =
++        uses_.try_emplace(static_cast<const std::uint8_t*>(data), Use{size, kind, kind == Kind::array});
+     if (!added) {
+         at->second.size = std::max(at->second.size, size);
+         at->second.kind = std::max(at->second.kind, kind);
++        at->second.array_only &= kind == Kind::array;
+     }
+ }
+ 
+@@ -170,14 +175,18 @@ inline void MemoryMirror::keep(const Binding& binding, const Stamp& stamp) {
+     }
+ }
+ 
+-inline void MemoryMirror::compare(const Stamp& stamp) {
+-    for (const auto& binding : replaced_) keep(binding, stamp);
+-    for (const auto& binding : arrays_) keep(binding, stamp);
++inline void MemoryMirror::compare(const Stamp& stamp, bool draws) {
++    for (const auto& binding : replaced_) {
++        if (draws || binding.kind != Kind::array) keep(binding, stamp);
++    }
++    for (const auto& binding : arrays_) {
++        if (draws || binding.kind != Kind::array) keep(binding, stamp);
++    }
+     for (const auto& binding : textures_) keep(binding, stamp);
+     replaced_.clear();
+     ++drain_;
+     for (const auto& [source, use] : uses_) {
+-        compare(source, use, stamp);
++        if (draws || !use.array_only) compare(source, use, stamp);
+     }
+     uses_.clear();
+ }
+diff --git a/src/disc/CMakeLists.txt b/src/disc/CMakeLists.txt
+index 10e37d4..b2dfc6a 100644
+--- a/src/disc/CMakeLists.txt
++++ b/src/disc/CMakeLists.txt
+@@ -10,8 +10,11 @@ target_compile_definitions(starlet_zstd PRIVATE ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_S
+ set_target_properties(starlet_zstd PROPERTIES C_STANDARD 99)
+ 
+ find_package(Threads REQUIRED)
++set(ZLIB_USE_STATIC_LIBS ON)
++find_package(ZLIB REQUIRED) # for GCZ
+ add_library(starlet_disc STATIC
+     image.cpp
++    compact.cpp
+     fst.cpp
+     sha1.cpp
+     install.cpp
+@@ -21,4 +24,4 @@ target_include_directories(starlet_disc PUBLIC "${PROJECT_SOURCE_DIR}/include")
+ target_compile_features(starlet_disc PUBLIC cxx_std_17)
+ target_compile_definitions(starlet_disc PRIVATE _FILE_OFFSET_BITS=64)
+ set_target_properties(starlet_disc PROPERTIES CXX_EXTENSIONS OFF)
+-target_link_libraries(starlet_disc PRIVATE starlet_zstd Threads::Threads)
++target_link_libraries(starlet_disc PRIVATE starlet_zstd ZLIB::ZLIB Threads::Threads)
+diff --git a/src/disc/compact.cpp b/src/disc/compact.cpp
+new file mode 100644
+index 0000000..f831af3
+--- /dev/null
++++ b/src/disc/compact.cpp
+@@ -0,0 +1,174 @@
++// CISO and GCZ images.
++#include "../bytes.hpp"
++#include "starlet/disc/image.hpp"
++
++#include <zlib.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++#include <fcntl.h>
++#include <mutex>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace starlet::disc {
++namespace {
++constexpr std::uint64_t gamecube_disc = 1459978240;
++
++std::uint32_t le32(const std::uint8_t* p) {
++    return p[0] | std::uint32_t{p[1]} << 8 | std::uint32_t{p[2]} << 16 | std::uint32_t{p[3]} << 24;
++}
++std::uint64_t le64(const std::uint8_t* p) { return le32(p) | std::uint64_t{le32(p + 4)} << 32; }
++
++class File {
++public:
++    explicit File(const std::string& path) : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
++        if (fd_ < 0) throw DiscError("cannot open " + path + ": " + std::strerror(errno));
++        struct stat info{};
++        if (!::fstat(fd_, &info)) size_ = static_cast<std::uint64_t>(info.st_size);
++    }
++    ~File() { ::close(fd_); }
++    File(const File&) = delete;
++    File& operator=(const File&) = delete;
++    std::uint64_t size() const { return size_; }
++    void read(std::uint64_t offset, std::uint8_t* output, std::size_t size) const {
++        while (size) {
++            const auto count = ::pread(fd_, output, size, static_cast<off_t>(offset));
++            if (count < 0 && errno == EINTR) continue;
++            if (count < 0) throw DiscError(std::string("cannot read the disc image: ") + std::strerror(errno));
++            if (count == 0) throw DiscError("the disc image is cut short");
++            output += count;
++            offset += static_cast<std::uint64_t>(count);
++            size -= static_cast<std::size_t>(count);
++        }
++    }
++
++private:
++    int fd_;
++    std::uint64_t size_ = 0;
++};
++
++// "CISO", the block size, then one byte a block: 1 is stored, in order; the others are zeros.
++class CisoImage final : public DiscImage {
++public:
++    explicit CisoImage(const std::string& path) : file_(path) {
++        std::vector<std::uint8_t> head(header);
++        file_.read(0, head.data(), head.size());
++        block_ = le32(head.data() + 4);
++        if (block_ < 0x800 || block_ > 0x8000000 || block_ % 0x800) throw DiscError("damaged CISO header");
++        std::uint32_t stored = 0;
++        for (std::size_t i = 8; i < head.size(); ++i) map_.push_back(head[i] == 1 ? stored++ : missing);
++        while (!map_.empty() && map_.back() == missing) map_.pop_back();
++        // A writer may cut the last block where the disc ends, at most.
++        if (!stored || header + std::uint64_t{stored - 1} * block_ >= file_.size())
++            throw DiscError("the disc image is cut short");
++        size_ = std::max(gamecube_disc, std::uint64_t{map_.size()} * block_);
++    }
++    std::uint64_t size() const noexcept override { return size_; }
++    void read(std::uint64_t offset, void* output, std::size_t size) override {
++        if (offset > size_ || size > size_ - offset) throw DiscError("read past the end of the disc image");
++        auto* out = static_cast<std::uint8_t*>(output);
++        while (size) {
++            const std::uint64_t n = offset / block_, in = offset % block_;
++            const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(size, block_ - in));
++            std::size_t have = 0;
++            if (n < map_.size() && map_[n] != missing) {
++                const std::uint64_t at = header + std::uint64_t{map_[n]} * block_ + in;
++                have = at < file_.size() ? static_cast<std::size_t>(std::min<std::uint64_t>(take, file_.size() - at)) : 0;
++                file_.read(at, out, have);
++            }
++            std::memset(out + have, 0, take - have);
++            out += take;
++            offset += take;
++            size -= take;
++        }
++    }
++
++private:
++    static constexpr std::uint64_t header = 0x8000;
++    static constexpr std::uint32_t missing = ~0u;
++    File file_;
++    std::uint32_t block_ = 0;
++    std::vector<std::uint32_t> map_;
++    std::uint64_t size_ = 0;
++};
++
++// Dolphin's older format: a 0x20-byte header, the blocks' offsets and Adler-32 sums, then zlib streams.
++class GczImage final : public DiscImage {
++public:
++    explicit GczImage(const std::string& path) : file_(path) {
++        std::uint8_t head[0x20];
++        file_.read(0, head, sizeof head);
++        stored_ = le64(head + 8);
++        size_ = le64(head + 16);
++        block_ = le32(head + 24);
++        const std::uint32_t count = le32(head + 28);
++        if (!block_ || block_ > 64u << 20 || std::uint64_t{count} * 12 > file_.size() ||
++            (size_ + block_ - 1) / block_ != count)
++            throw DiscError("damaged GCZ header");
++        data_ = sizeof head + std::uint64_t{count} * 12;
++        std::vector<std::uint8_t> table(std::size_t{count} * 12);
++        file_.read(sizeof head, table.data(), table.size());
++        for (std::uint32_t i = 0; i < count; ++i) {
++            offsets_.push_back(le64(&table[std::size_t{i} * 8]));
++            sums_.push_back(le32(&table[std::size_t{count} * 8 + std::size_t{i} * 4]));
++        }
++        if (data_ + stored_ > file_.size()) throw DiscError("the disc image is cut short");
++    }
++    std::uint64_t size() const noexcept override { return size_; }
++    void read(std::uint64_t offset, void* output, std::size_t size) override {
++        if (offset > size_ || size > size_ - offset) throw DiscError("read past the end of the disc image");
++        auto* out = static_cast<std::uint8_t*>(output);
++        const std::lock_guard<std::mutex> lock(mutex_);
++        while (size) {
++            const auto n = static_cast<std::size_t>(offset / block_), in = static_cast<std::size_t>(offset % block_);
++            const std::size_t take = std::min<std::size_t>(size, block_ - in);
++            load(n);
++            std::memcpy(out, &plain_[in], take);
++            out += take;
++            offset += take;
++            size -= take;
++        }
++    }
++
++private:
++    void load(std::size_t n) {
++        if (n == loaded_) return;
++        loaded_ = ~std::size_t{0};
++        constexpr std::uint64_t uncompressed = std::uint64_t{1} << 63;
++        const std::uint64_t from = offsets_[n] & ~uncompressed;
++        const std::uint64_t to = n + 1 < offsets_.size() ? offsets_[n + 1] & ~uncompressed : stored_;
++        if (to < from || to > stored_ || to - from > std::uint64_t{block_} * 2 + 1024) throw DiscError("damaged GCZ image");
++        packed_.resize(static_cast<std::size_t>(to - from));
++        file_.read(data_ + from, packed_.data(), packed_.size());
++        if (adler32(1, packed_.data(), static_cast<uInt>(packed_.size())) != sums_[n])
++            throw DiscError("damaged GCZ image");
++        plain_.assign(block_, 0);
++        if (offsets_[n] & uncompressed) {
++            std::copy_n(packed_.begin(), std::min<std::size_t>(packed_.size(), block_), plain_.begin());
++        } else {
++            uLongf length = block_;
++            if (uncompress(plain_.data(), &length, packed_.data(), static_cast<uLong>(packed_.size())) != Z_OK)
++                throw DiscError("damaged GCZ image");
++        }
++        loaded_ = n;
++    }
++    File file_;
++    std::uint64_t stored_ = 0, size_ = 0, data_ = 0;
++    std::uint32_t block_ = 0;
++    std::vector<std::uint64_t> offsets_;
++    std::vector<std::uint32_t> sums_;
++    std::mutex mutex_;
++    std::vector<std::uint8_t> packed_, plain_;
++    std::size_t loaded_ = ~std::size_t{0};
++};
++}
++
++std::unique_ptr<DiscImage> open_compact_image(const std::string& path, const std::uint8_t* magic) {
++    if (!std::memcmp(magic, "CISO", 4)) return std::make_unique<CisoImage>(path);
++    if (le32(magic) == 0xb10bc001) return std::make_unique<GczImage>(path);
++    return nullptr;
++}
++
++} // namespace starlet::disc
+diff --git a/src/disc/image.cpp b/src/disc/image.cpp
+index 604120b..f85ca10 100644
+--- a/src/disc/image.cpp
++++ b/src/disc/image.cpp
+@@ -497,6 +497,7 @@ std::unique_ptr<DiscImage> open_disc_image(const std::string& path) {
+         ::close(fd);
+     }
+     if (!std::memcmp(head, "WIA\x01", 4) || !std::memcmp(head, "RVZ\x01", 4)) return std::make_unique<WiaImage>(path);
++    if (auto compact = open_compact_image(path, head)) return compact;
+     if (be32(head + 0x1c) == gamecube_magic || be32(head + 0x18) == wii_magic) return std::make_unique<IsoImage>(path);
+     if (ends_with_lower(path, ".wia") || ends_with_lower(path, ".rvz")) return std::make_unique<WiaImage>(path);
+     if (ends_with_lower(path, ".iso") || ends_with_lower(path, ".gcm")) return std::make_unique<IsoImage>(path);
+diff --git a/src/gx/direct.cpp b/src/gx/direct.cpp
+index 777d9e9..a1c4191 100644
+--- a/src/gx/direct.cpp
++++ b/src/gx/direct.cpp
+@@ -66,9 +66,10 @@ std::uint8_t affine_coordinates(const State& state, const TransformPipeline& p)
+     }
+     return mask;
+ }
++// Fog changes only color.
+ std::uint8_t fast_fog(const State& state) {
+     const unsigned type = (state.bp(0xf1) >> 21) & 7;
+-    if (!type) return 0;
++    if (!type || !(state.bp(0x41) & 8)) return 0;
+     return static_cast<std::uint8_t>(type | ((state.bp(0xf1) >> 20) & 1) << 3 | ((state.bp(0xe8) >> 10) & 1) << 4);
+ }
+ }
+@@ -202,6 +203,7 @@ bool direct_program_state(const std::vector<std::uint32_t>& words, State& state,
+     bp(0x42, blend & 0x100u);
+     if (words[at++]) xf(post_identity_xf, identity, 12);
+     const auto fog = words[at++];
++    bp(0x41, 8);
+     bp(0xf1, ((fog & 7u) << 21) | (((fog >> 3) & 1u) << 20));
+     bp(0xe8, ((fog >> 4) & 1u) << 10);
+     // Any out-of-range value sets the same wide flag.
+@@ -397,8 +399,7 @@ DrawStatus plan_direct_raster(const State& state, const DirectProgram& program,
+     out.raster = plan.plan;
+     if (out.raster.early_depth != program.early_depth)
+         return reject(DrawError::unsupported_state, "early depth differs from program");
+-    const auto& fog = out.raster.fog;
+-    if (program.fast && (fog.type | fog.orthographic << 3 | fog.range << 4) != program.fog)
++    if (program.fast && fast_fog(state) != program.fog)
+         return reject(DrawError::unsupported_state, "fog differs from program");
+     if (program.fast) {
+         out.pixel_controls = {};
+diff --git a/src/gx/fast_shader.cpp b/src/gx/fast_shader.cpp
+index f99a43f..a639b0b 100644
+--- a/src/gx/fast_shader.cpp
++++ b/src/gx/fast_shader.cpp
+@@ -140,6 +140,50 @@ std::optional<unsigned> alpha_test_minimum(const TevPipeline& tev, const std::ar
+     return {};
+ }
+ 
++bool alpha_test_always_fails(const TevPipeline& tev, const TevUniforms& uniforms) {
++    const auto minimum = alpha_test_minimum(tev, uniforms.alpha_reference);
++    if (!minimum || !*minimum) return false;
++    struct Range {
++        float low, high;
++    };
++    const Range byte{0, 255};
++    const auto low8 = [&](Range v) { return v.low >= 0 && v.high <= 255 ? v : byte; };
++    std::array<Range, 4> registers;
++    for (unsigned i = 0; i < 4; ++i) registers[i] = {float(uniforms.registers[i][3]), float(uniforms.registers[i][3])};
++    for (unsigned i = 0; i < tev.stage_count; ++i) {
++        const auto& stage = tev.stages[i];
++        const auto& alpha = stage.alpha;
++        std::array<Range, 4> in;
++        for (unsigned k = 0; k < 4; ++k) {
++            const auto input = alpha.inputs[k];
++            if (code(input) < 4) in[k] = k < 3 ? low8(registers[code(input)]) : registers[code(input)];
++            else if (input == TevAlphaInput::zero) in[k] = {0, 0};
++            else if (input == TevAlphaInput::konst && stage.alpha_konst.kind != TevKonstKind::fraction) {
++                const float value = uniforms.konst[stage.alpha_konst.index][stage.alpha_konst.component];
++                in[k] = {value, value};
++            } else in[k] = byte;
++        }
++        Range out;
++        if (comparison(alpha.operation)) out = {in[3].low, in[3].high + in[2].high};
++        else {
++            const auto mix = [&](float a, float b, float c) { return a + (b - a) * c / 255; };
++            const auto low = std::min(mix(in[0].low, in[1].low, in[2].low), mix(in[0].low, in[1].low, in[2].high));
++            const auto high = std::max(mix(in[0].high, in[1].high, in[2].low), mix(in[0].high, in[1].high, in[2].high));
++            const float bias = alpha.bias == TevBias::zero ? 0.0f : alpha.bias == TevBias::add_half ? 128.0f : -128.0f;
++            const float scales[] = {1, 2, 4, 0.5f};
++            const float scale = scales[code(alpha.scale)];
++            const bool subtract = alpha.operation == TevOperation::subtract;
++            out = {(in[3].low + (subtract ? -high : low) + bias) * scale,
++                   (in[3].high + (subtract ? -low : high) + bias) * scale};
++        }
++        const float lowest = alpha.clamp ? 0.0f : -1024.0f, highest = alpha.clamp ? 255.0f : 1023.0f;
++        registers[code(alpha.destination)] = {std::clamp(out.low, lowest, highest),
++                                              std::clamp(out.high, lowest, highest)};
++    }
++    // A quarter step for the shader's rounding.
++    return low8(registers[code(tev.stages[tev.stage_count - 1].alpha.destination)]).high < float(*minimum) - 0.75f;
++}
++
+ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot& indirect, std::uint8_t maps,
+                                  bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
+                                  std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
+diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
+index 25c4e8f..8f08286 100644
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
+         return covers(block * 32, block * 32 + 32) || stamped(block);
+     });
+ }
++bool GlesResidentCopy::untouched() const {
++    return intact() && (!marked || each_owned([this](std::size_t from, std::size_t to) {
++               return std::memcmp(destination + from, marked->data() + from, to - from) == 0;
++           }));
++}
+ bool GlesResidentCopy::covers(std::size_t begin, std::size_t end) const {
+     for (const auto& r : covered)
+         if (r.first <= begin && end <= r.second) return true;
+@@ -264,7 +269,7 @@ struct GlesDirect::Impl {
+         Cached<std::array<float, 1>> fog_start;
+         Cached<std::array<std::uint32_t, 1>> z_bias;
+         std::uint64_t used = 0, segment = 0;
+-        bool batchable = false;
++        bool batchable = false, rejectable = false;
+         Program* batched = nullptr;
+         std::array<Program*, batched_options_mask + 1> variants{};
+         bool instanceable = false;
+@@ -646,6 +651,7 @@ struct GlesDirect::Impl {
+     // Copies that newer ones partly overlap, oldest first. No two copies own the same byte.
+     std::vector<GlesResidentCopy> shadowed;
+     static constexpr std::size_t max_shadowed = 8;
++    std::vector<std::shared_ptr<std::vector<std::uint8_t>>> mark_buffers;
+     std::uint64_t stamps = 0, serials = 0;
+     // The most bytes a copy spans, so only copies starting this close before an address can reach it.
+     std::size_t widest = 0;
+@@ -920,6 +926,11 @@ struct GlesDirect::Impl {
+         std::uint64_t bp = 0;
+         std::uint32_t word = 0;
+     } last_registers;
++    struct {
++        std::uint64_t bp = 0;
++        const Program* program = nullptr;
++        bool rejects = false;
++    } last_alpha;
+     struct {
+         bool valid = false;
+         std::uint64_t bp = 0, xf = 0, segment = 0;
+@@ -1290,6 +1301,7 @@ struct GlesDirect::Impl {
+             found = &create_program(hash, std::move(planned.program));
+             found->batchable = batchable(*found->plan);
+             found->instanceable = instanceable(*found->plan);
++            found->rejectable = rejectable(*found->plan);
+         } else ++stats.program_hits;
+         use(*found);
+         last_program = {true,
+@@ -1302,6 +1314,12 @@ struct GlesDirect::Impl {
+                         latch_components};
+         return *found;
+     }
++    // Whether TEV registers of zero can fail the alpha test for every texel. Draws of other programs are not checked.
++    static bool rejectable(const DirectProgram& p) {
++        TevUniforms zero;
++        zero.alpha_reference = {254, 254};
++        return p.fast && alpha_test_always_fails(p.tev, zero);
++    }
+     // Batched positions are in eye space, so the program may read no object-space input.
+     static bool batchable(const DirectProgram& p) {
+         return p.fast && !p.transform.latched_normal && !transform_reads_object_space(p.transform);
+@@ -1616,6 +1634,7 @@ struct GlesDirect::Impl {
+             });
+             programs.erase(oldest);
+             last_program.valid = false;
++            last_alpha.program = nullptr;
+         }
+     }
+     GLuint sampler(const TextureSampler& s) {
+@@ -2455,6 +2474,30 @@ struct GlesDirect::Impl {
+     void retire_shadowed(const GlesResidentCopy& c) {
+         retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
+     }
++    // Reuses the buffers that no copy holds any more.
++    std::shared_ptr<const std::vector<std::uint8_t>> marked_bytes(const GlesResidentCopy& c) {
++        std::shared_ptr<std::vector<std::uint8_t>> kept;
++        for (auto it = mark_buffers.begin(); it != mark_buffers.end();) {
++            if (it->use_count() > 1) {
++                ++it;
++            } else if (!kept && (*it)->size() == c.bytes) {
++                kept = *it++;
++            } else if (mark_buffers.size() > 64) {
++                it = mark_buffers.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        if (!kept) {
++            kept = std::make_shared<std::vector<std::uint8_t>>(c.bytes);
++            mark_buffers.push_back(kept);
++        }
++        c.each_owned([&](std::size_t from, std::size_t to) {
++            std::memcpy(kept->data() + from, c.destination + from, to - from);
++            return true;
++        });
++        return kept;
++    }
+     GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
+                                              std::size_t capacity, std::uint64_t write_back, bool landed) {
+         const auto bytes = texture_copy_bytes(p);
+@@ -2509,6 +2552,7 @@ struct GlesDirect::Impl {
+         } else if (limits.stamp_resident_copies) {
+             entry.stamp = ++stamps;
+             entry.write_stamps();
++            entry.marked = marked_bytes(entry);
+         }
+         invalidate_pointer(destination, bytes);
+         textures_changed();
+@@ -3423,6 +3467,15 @@ struct GlesDirect::Impl {
+         if (fast_alpha_test(records[0].program->plan->tev)) return {};
+         return tile;
+     }
++    bool rejects_every_fragment(const State& state, const Program& program) {
++        if (!program.rejectable) return false;
++        if (last_alpha.bp == state.bp_revision() && last_alpha.program == &program) return last_alpha.rejects;
++        const auto& plan = *program.plan;
++        const bool writes_depth_first = plan.early_depth && (state.bp(0x40) & 16);
++        last_alpha = {state.bp_revision(), &program,
++                      !writes_depth_first && alpha_test_always_fails(plan.tev, capture_tev_uniforms(state))};
++        return last_alpha.rejects;
++    }
+     static bool line_point(const Draw& draw) {
+         return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
+     }
+@@ -3670,6 +3723,12 @@ struct GlesDirect::Impl {
+             return;
+         }
+         auto& p = program(state, draw);
++        if (rejects_every_fragment(state, p)) {
++            ++stats.culled_draws;
++            Program* const batched = p.batchable ? batched_program(p, state, draw) : nullptr;
++            warm(batched ? *batched : p);
++            return;
++        }
+         if (line_point(draw)) {
+             if (!p.batchable || !draw_batched(p, state, draw, memory, cmpr))
+                 throw std::runtime_error(
+diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
+index 38f1868..597eb84 100644
+--- a/src/gx/gles/renderer.cpp
++++ b/src/gx/gles/renderer.cpp
+@@ -2621,10 +2621,12 @@ ivec4 pair(int x,int y){
+     }
+     void materialize(const GlesResidentCopy& c) {
+         // The game reused the memory.
+-        if (!c.intact()) {
++        const auto reused = [&c] {
++            if (c.untouched()) return false;
+             c.overwritten = true;
+-            return;
+-        }
++            return true;
++        };
++        if (reused()) return;
+         // Its bytes have landed in memory.
+         if (c.landed) return;
+         const auto width = c.plan.destination_width(), height = c.plan.destination_height();
+@@ -2638,7 +2640,8 @@ ivec4 pair(int x,int y){
+             glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+             glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+             gl_check("resident texture-copy materialization");
+-            c.store(pixels);
++            // The game ran on during the readback.
++            if (!reused()) c.store(pixels);
+             return;
+         }
+         const auto bytes = GLsizeiptr(width) * height * 4;
+@@ -2664,7 +2667,7 @@ ivec4 pair(int x,int y){
+         std::vector<std::uint8_t> pixels(mapped, mapped + bytes);
+         glUnmapBuffer(GL_COPY_READ_BUFFER);
+         glBindBuffer(GL_COPY_READ_BUFFER, 0);
+-        c.store(pixels);
++        if (!reused()) c.store(pixels);
+         gl_check("resident texture-copy materialization");
+     }
+     // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
+diff --git a/src/gx/vertex_stream.cpp b/src/gx/vertex_stream.cpp
+index b9d3252..9fcefc8 100644
+--- a/src/gx/vertex_stream.cpp
++++ b/src/gx/vertex_stream.cpp
+@@ -4,6 +4,7 @@
+ #include "words.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
+ #include <cstring>
+ #include <string>
+@@ -25,8 +26,15 @@ StreamEyeTransform::StreamEyeTransform(const float matrix[12]) {
+ #endif
+ }
+ void StreamEyeTransform::scalar(const float* m, const float* position, float* out) {
+-    for (unsigned k = 0; k < 3; ++k)
+-        out[k] = m[k * 4] * position[0] + m[k * 4 + 1] * position[1] + m[k * 4 + 2] * position[2] + m[k * 4 + 3];
++    for (unsigned k = 0; k < 3; ++k) {
++        const float* row = m + k * 4;
++#if defined(__aarch64__)
++        // apply() fuses, and an unoptimised build would not fuse a plain sum.
++        out[k] = std::fma(row[2], position[2], std::fma(row[0], position[0], row[1] * position[1])) + row[3];
++#else
++        out[k] = row[0] * position[0] + row[1] * position[1] + row[2] * position[2] + row[3];
++#endif
++    }
+ }
+ 
+ namespace {
+diff --git a/src/pad/pad.cpp b/src/pad/pad.cpp
+index 5d1e4e0..c5ef98f 100644
+--- a/src/pad/pad.cpp
++++ b/src/pad/pad.cpp
+@@ -14,10 +14,12 @@ std::mutex mutex;
+ PADStatus latest[PAD_CHANMAX];
+ bool connected[PAD_CHANMAX];
+ void (*read_hook)() = nullptr;
++void (*motor_hook)(unsigned channel, bool on) = nullptr;
+ 
+ }
+ 
+ void set_read_hook(void (*hook)()) { read_hook = hook; }
++void set_motor_hook(void (*hook)(unsigned channel, bool on)) { motor_hook = hook; }
+ 
+ void publish(unsigned channel, const PadState& state) {
+     if (channel >= PAD_CHANMAX) return;
+@@ -60,8 +62,14 @@ BOOL PADSync() { return TRUE; }
+ void PADSetAnalogMode(u32) {}
+ void PADSetSpec(u32) {}
+ void PADSetSamplingRate(u32) {}
+-void PADControlMotor(s32, u32) {}
+-void PADControlAllMotors(u32*) {}
++
++void PADControlMotor(s32 chan, u32 command) {
++    if (motor_hook && chan >= 0 && chan < PAD_CHANMAX) motor_hook(unsigned(chan), command == PAD_MOTOR_RUMBLE);
++}
++
++void PADControlAllMotors(const u32* commands) {
++    for (int i = 0; i < PAD_CHANMAX; ++i) PADControlMotor(i, commands[i]);
++}
+ 
+ u32 PADRead(PADStatus* status) {
+     if (read_hook) read_hook();
+diff --git a/tests/aurora/CMakeLists.txt b/tests/aurora/CMakeLists.txt
+index 8e85757..9d260eb 100644
+--- a/tests/aurora/CMakeLists.txt
++++ b/tests/aurora/CMakeLists.txt
+@@ -21,6 +21,12 @@ find_package(Threads REQUIRED)
+ target_link_libraries(starlet_aurora_memory_mirror_tests PRIVATE Threads::Threads)
+ add_test(NAME starlet_aurora_memory_mirror COMMAND starlet_aurora_memory_mirror_tests)
+ 
++add_executable(starlet_aurora_frame_dropper_tests frame_dropper_tests.cpp)
++target_compile_features(starlet_aurora_frame_dropper_tests PRIVATE cxx_std_17)
++target_include_directories(starlet_aurora_frame_dropper_tests PRIVATE
++                           "${PROJECT_SOURCE_DIR}/integrations/aurora/starlet_backend")
++add_test(NAME starlet_aurora_frame_dropper COMMAND starlet_aurora_frame_dropper_tests)
++
+ add_executable(starlet_aurora_task_thread_tests task_thread_tests.cpp)
+ target_compile_features(starlet_aurora_task_thread_tests PRIVATE cxx_std_17)
+ target_include_directories(starlet_aurora_task_thread_tests PRIVATE
+diff --git a/tests/aurora/frame_dropper_tests.cpp b/tests/aurora/frame_dropper_tests.cpp
+new file mode 100644
+index 0000000..4798f88
+--- /dev/null
++++ b/tests/aurora/frame_dropper_tests.cpp
+@@ -0,0 +1,109 @@
++#include "frame_dropper.hpp"
++
++#include <iostream>
++#include <stdexcept>
++
++using aurora::starlet_backend::FrameDropper;
++
++namespace {
++void check(bool value, const char* what) {
++    if (!value) throw std::runtime_error(what);
++}
++
++char shadow[1], picture[1];
++
++void copy(FrameDropper& d, const void* to, unsigned width = 64, unsigned format = 5, bool mips = false) {
++    d.copy_format(width, 64, format, mips);
++    d.copy(to);
++}
++
++void draw_frame_with_shadow(FrameDropper& d) {
++    copy(d, shadow);
++    d.commands_complete();
++    check(!d.drain(true, false), "a frame that is not skipped is drawn");
++    d.end_frame();
++}
++
++bool drops(FrameDropper& d) {
++    d.commands_complete();
++    const bool dropped = d.drain(true, true);
++    d.end_frame();
++    return dropped;
++}
++
++void drops_a_frame_that_repeats_its_copies() {
++    FrameDropper d;
++    draw_frame_with_shadow(d);
++    copy(d, shadow);
++    check(drops(d), "the same copy again");
++    copy(d, shadow);
++    check(drops(d), "a dropped frame leaves the drawn copies as they are");
++    check(drops(d), "no copy at all");
++    copy(d, shadow);
++    copy(d, picture);
++    check(!drops(d), "one copy is new");
++    check(d.lost_copies() == 0, "nothing lost");
++}
++
++void draws_a_frame_that_copies_after_a_drain() {
++    FrameDropper d;
++    draw_frame_with_shadow(d);
++    check(!d.drain(true, true), "more commands may follow the first drain");
++    copy(d, picture);
++    d.commands_complete();
++    check(!d.drain(false, true), "the whole frame is drawn");
++    d.end_frame();
++    check(d.lost_copies() == 0, "the picture is not lost");
++    copy(d, picture);
++    check(drops(d), "the skipped frame was drawn, so its copy counts");
++}
++
++void a_new_size_or_format_is_a_new_copy() {
++    FrameDropper d;
++    draw_frame_with_shadow(d);
++    copy(d, shadow, 320);
++    check(!drops(d), "size");
++    draw_frame_with_shadow(d);
++    copy(d, shadow, 64, 6);
++    check(!drops(d), "format");
++    draw_frame_with_shadow(d);
++    copy(d, shadow, 64, 5, true);
++    check(!drops(d), "mipmaps");
++}
++
++void a_destroyed_copy_is_made_again() {
++    FrameDropper d;
++    draw_frame_with_shadow(d);
++    d.destroy_copy(picture);
++    d.destroy_copy(shadow);
++    copy(d, shadow);
++    check(!drops(d), "the drawn copy is gone");
++}
++
++void counts_copies_after_the_last_drain() {
++    FrameDropper d;
++    draw_frame_with_shadow(d);
++    d.commands_complete();
++    check(d.drain(true, true), "nothing new so far");
++    copy(d, shadow);
++    check(d.lost_copies() == 0, "a repeated copy is not lost");
++    copy(d, picture);
++    check(d.drain(false, true), "the decision holds for the whole frame");
++    d.end_frame();
++    check(d.lost_copies() == 1, "a new one is");
++    check(!d.drain(true, true), "each frame says when its commands are complete");
++}
++} // namespace
++
++int main() {
++    try {
++        drops_a_frame_that_repeats_its_copies();
++        draws_a_frame_that_copies_after_a_drain();
++        a_new_size_or_format_is_a_new_copy();
++        a_destroyed_copy_is_made_again();
++        counts_copies_after_the_last_drain();
++    } catch (const std::exception& e) {
++        std::cerr << e.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/aurora/memory_mirror_tests.cpp b/tests/aurora/memory_mirror_tests.cpp
+index 577593e..c0e5eb3 100644
+--- a/tests/aurora/memory_mirror_tests.cpp
++++ b/tests/aurora/memory_mirror_tests.cpp
+@@ -271,6 +271,25 @@ void short_uses_alone_are_rarely_compared() {
+     check(m.mirror.compared_bytes - compared <= 6 * 1024, "and later uses follow the reports again");
+ }
+ 
++void a_drain_without_draws_leaves_out_vertex_arrays() {
++    Memory m;
++    const auto drain = [&m](bool draws) {
++        m.mirror.compare([&m](const void* data, std::size_t size) { return m.stamp(data, size); }, draws);
++        m.mirror.commit();
++    };
++    m.mirror.use_array(0, &m.bytes[0], 256);
++    m.mirror.use_array(12, &m.bytes[4096], 256);
++    m.texture(8192, 256);
++    drain(true);
++    for (const std::size_t at : {0, 4096, 8192}) m.write(at, 7);
++    drain(false);
++    check(!m.read(0, 256), "vertex arrays are left out");
++    check(m.read(4096, 256) && m.read(4096, 256)[0] == 7, "matrix arrays are read");
++    check(m.read(8192, 256) && m.read(8192, 256)[0] == 7, "textures are read");
++    drain(true);
++    check(m.read(0, 256) && m.read(0, 256)[0] == 7, "the next drain with draws reads the bound arrays");
++}
++
+ void a_binding_replaced_after_a_draw_is_compared() {
+     const std::function<void(Memory&, std::size_t)> binds[] = {
+         [](Memory& m, std::size_t at) { m.mirror.use_array(0, &m.bytes[at], 4096); },
+@@ -376,6 +395,7 @@ int main() {
+         short_uses_do_not_put_off_the_check_of_the_rest();
+         short_uses_alone_are_rarely_compared();
+         a_binding_replaced_after_a_draw_is_compared();
++        a_drain_without_draws_leaves_out_vertex_arrays();
+         memory_the_drain_does_not_name_is_not_found();
+         a_copy_destination_is_not_read();
+         versions_advance_the_generation();
+diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
+index 465317c..982465a 100644
+--- a/tests/gx/gles/renderer_tests.cpp
++++ b/tests/gx/gles/renderer_tests.cpp
+@@ -1909,6 +1909,41 @@ void resident_copy_chain() {
+     fake::map_pattern = false;
+     fake::read_pattern_row = 0;
+ }
++// A game that moves its copy target a little, as Mario Kart: Double Dash!! does from race to race, and puts something
++// small where the earlier copy still sticks out: between the stamps, so that every stamp holds.
++void reused_resident_copies() {
++    Fixture f;
++    f.memory.bytes.resize(0x1200, 0xa5);
++    TextureCopy i8;
++    i8.width = 64;
++    i8.height = 64;
++    i8.format = 1;
++    i8.luminance = true;
++    i8.stride = 256; // 0x1000 bytes
++    const std::uint32_t i8_8x4 = 0x100c07, rgba_32x36 = 31u | (35u << 10) | (6u << 20);
++    const auto lookup = [&](GlesRenderer& r, std::uint32_t image) {
++        f.bp(0x8b, image);
++        r.draw_direct(f.decoder.state(), f.command(), f.memory);
++        r.wait_until_idle();
++    };
++    fake::map_pattern = true;
++    for (const bool reused : {false, true}) {
++        GlesLimits limits;
++        limits.direct.stamp_resident_copies = true;
++        GlesRenderer renderer(limits);
++        lookup(renderer, i8_8x4);
++        alignas(32) std::array<std::uint8_t, 0x1200> bytes{};
++        renderer.copy_texture_resident(i8, bytes.data() + 64, bytes.size() - 64, 0x8000 + 64);
++        if (reused) std::fill(bytes.begin() + 0x1010, bytes.begin() + 0x1014, 0x11);
++        renderer.copy_texture_resident(i8, bytes.data(), bytes.size(), 0x8000);
++        const auto before = bytes;
++        lookup(renderer, rgba_32x36);
++        const bool kept = std::equal(bytes.begin() + 0x1000, bytes.end(), before.begin() + 0x1000);
++        check(kept == reused, reused ? "memory the game reused between two stamps stays the game's"
++                                     : "an earlier copy's surviving bytes land while the game leaves them alone");
++    }
++    fake::map_pattern = false;
++}
+ void dma_over_resident_copies() {
+     Fixture f;
+     f.memory.bytes.resize(512, 0xa5);
+@@ -3591,6 +3626,51 @@ void direct_batched_vertex_fog() {
+                                0, false, batched_vertex_fog),
+           "the variant needs fog");
+ }
++void direct_fog_without_color() {
++    GlesRenderer renderer(batching_limits());
++    Fixture f;
++    f.bp(0x43, 1); // An alpha EFB.
++    f.bp(0xf1, 2u << 21);
++    const auto fragment = [&] {
++        const auto sources = fake::shader_sources.size();
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        renderer.wait_until_idle();
++        return last_batched_fragment(sources);
++    };
++    check(fragment().find("uGxFogColor") != std::string::npos, "a draw that writes color has fog");
++    f.bp(0x41, 0xf4b9 & ~8u);
++    const auto alpha_only = fragment();
++    check(!alpha_only.empty() && alpha_only.find("uGxFogColor") == std::string::npos,
++          "a draw that writes only alpha has none");
++}
++void direct_rejected_draws() {
++    GlesRenderer renderer(batching_limits());
++    Fixture f;
++    const auto draw = [&] {
++        const auto before = renderer.stats().direct;
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        renderer.wait_until_idle();
++        const auto after = renderer.stats().direct;
++        return after.culled_draws - before.culled_draws == 1 && after.submissions == before.submissions;
++    };
++    f.bp(0xc1, 0x8ff90); // Alpha is that of TEV register 0.
++    f.bp(0xe2, 50u << 12);
++    f.bp(0xf3, 100 | (4u << 16) | (7u << 19)); // Alpha greater than 100.
++    f.bp(0x40, 0x17);                          // Depth tested and written.
++    check(draw(), "a draw whose every fragment fails the alpha test is not submitted");
++    f.bp(0x43, 0x40);
++    check(!draw(), "it is submitted when it writes depth before the alpha test");
++    f.bp(0x40, 0x07);
++    check(draw(), "and dropped when it then writes none");
++    f.bp(0xf3, 49 | (4u << 16) | (7u << 19));
++    check(!draw(), "a draw that can pass is submitted");
++    f.bp(0xf3, 100 | (4u << 16) | (7u << 19));
++    for (const unsigned alpha : {50u, 255u, 50u}) {
++        f.bp(0xe2, alpha << 12);
++        for (unsigned repeat = 0; repeat < 2; ++repeat)
++            check(draw() == (alpha == 50), "a TEV register write alone changes the answer");
++    }
++}
+ void direct_clip_culling() {
+     for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
+         GlesLimits limits;
+@@ -5226,6 +5306,7 @@ int main() {
+         resident_copy_extension();
+         strided_resident_copies();
+         composed_resident_copies();
++        reused_resident_copies();
+         resident_copy_chain();
+         dma_over_resident_copies();
+         stamped_resident_copies();
+@@ -5263,6 +5344,8 @@ int main() {
+         direct_alpha_minimum_uniform();
+         direct_batched_zero_alpha();
+         direct_batched_vertex_fog();
++        direct_fog_without_color();
++        direct_rejected_draws();
+         direct_clip_culling();
+         direct_guard_band_discard();
+         direct_indexed_clip_culling();
+diff --git a/tests/gx/tev_tests.cpp b/tests/gx/tev_tests.cpp
+index b0b9f0e..5f4c8d9 100644
+--- a/tests/gx/tev_tests.cpp
++++ b/tests/gx/tev_tests.cpp
+@@ -7,6 +7,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <random>
+ #include <stdexcept>
+ #include <type_traits>
+ 
+@@ -693,6 +694,47 @@ void alpha_test_minimums() {
+     require(found == (15 + 9) * 4,
+             "never, greater, greater or equal and always have a minimum unless they always pass");
+ }
++void alpha_tests_that_always_fail() {
++    std::mt19937 random(1);
++    const auto pick = [&](unsigned n) { return static_cast<unsigned>(random() % n); };
++    unsigned failing = 0;
++    for (unsigned n = 0; n < 4000; ++n) {
++        TevPipeline p;
++        TevUniforms u;
++        p.stage_count = static_cast<std::uint8_t>(1 + pick(3));
++        for (unsigned i = 0; i < p.stage_count; ++i) {
++            auto& stage = p.stages[i];
++            stage.texture_enabled = true;
++            stage.raster = TevRaster::color0;
++            for (auto& input : stage.alpha.inputs) input = static_cast<TevAlphaInput>(pick(8));
++            stage.alpha.operation = static_cast<TevOperation>(pick(2));
++            stage.alpha.bias = static_cast<TevBias>(pick(3));
++            stage.alpha.scale = static_cast<TevScale>(pick(4));
++            stage.alpha.clamp = pick(2);
++            stage.alpha.destination = static_cast<TevRegister>(pick(4));
++            stage.alpha_konst = {TevKonstKind::component, static_cast<std::uint8_t>(pick(4)),
++                                 static_cast<std::uint8_t>(pick(4))};
++        }
++        p.alpha_compare = {{TevCompare::greater_equal, TevCompare::always}};
++        u.alpha_reference = {{static_cast<std::uint8_t>(1 + pick(255)), 0}};
++        for (auto& r : u.registers)
++            r[3] = static_cast<std::int16_t>(pick(3) ? pick(2) * pick(256) : int(pick(2048)) - 1024);
++        for (auto& k : u.konst)
++            for (auto& c : k) c = static_cast<std::uint8_t>(pick(2) * pick(256));
++        if (!alpha_test_always_fails(p, u)) continue;
++        ++failing;
++        for (unsigned sample = 0; sample < 32; ++sample) {
++            TevInputs in;
++            in.texture_valid = 0xffff;
++            in.raster_valid = 3;
++            for (auto& t : in.texture) t[3] = static_cast<std::uint8_t>(sample < 4 ? (sample & 1) * 255 : pick(256));
++            for (auto& r : in.raster) r[3] = static_cast<std::uint8_t>(sample < 4 ? (sample >> 1) * 255 : pick(256));
++            const auto out = evaluate_tev(p, u, in, model);
++            require(out && !out.alpha_pass, "no texture or raster color passes a test that always fails");
++        }
++    }
++    require(failing > 200, "random pipelines include tests that always fail");
++}
+ void generated_shader_contract() {
+     for (const auto& c : shader_cases()) {
+         const auto a = generate_tev_shader(c.pipeline, model), b = generate_tev_shader(c.pipeline, model);
+@@ -718,6 +760,7 @@ int main(int argc, char** argv) {
+         alpha_tests_and_errors();
+         disabled_lookup_constant();
+         alpha_test_minimums();
++        alpha_tests_that_always_fail();
+         generated_shader_contract();
+         if (argc == 3 && std::string(argv[1]) == "--emit-shaders") emit_cases(argv[2]);
+         else require(argc == 1, "usage: starlet_gx_tev_tests [--emit-shaders directory]");
+diff --git a/tests/gx/vertex_stream_tests.cpp b/tests/gx/vertex_stream_tests.cpp
+index 7f86af5..2ec5f83 100644
+--- a/tests/gx/vertex_stream_tests.cpp
++++ b/tests/gx/vertex_stream_tests.cpp
+@@ -88,8 +88,14 @@ struct Fixture {
+ };
+ 
+ [[gnu::noinline]] void scalar_eye(const float* m, const float* p, float* out) {
+-    for (unsigned k = 0; k < 3; ++k)
+-        out[k] = m[k * 4] * p[0] + m[k * 4 + 1] * p[1] + m[k * 4 + 2] * p[2] + m[k * 4 + 3];
++    for (unsigned k = 0; k < 3; ++k) {
++        const float* row = m + k * 4;
++#if defined(__aarch64__)
++        out[k] = std::fma(row[2], p[2], std::fma(row[0], p[0], row[1] * p[1])) + row[3];
++#else
++        out[k] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
++#endif
++    }
+ }
+ void eye_transform_parity() {
+     std::mt19937 random(2345);
+diff --git a/tests/pad/CMakeLists.txt b/tests/pad/CMakeLists.txt
+new file mode 100644
+index 0000000..c8a1187
+--- /dev/null
++++ b/tests/pad/CMakeLists.txt
+@@ -0,0 +1,4 @@
++add_executable(starlet_pad_tests pad_tests.cpp)
++target_link_libraries(starlet_pad_tests PRIVATE starlet::pad)
++add_test(NAME starlet_pad COMMAND starlet_pad_tests)
++set_tests_properties(starlet_pad PROPERTIES TIMEOUT 20)
+diff --git a/tests/pad/pad_tests.cpp b/tests/pad/pad_tests.cpp
+new file mode 100644
+index 0000000..859b8a5
+--- /dev/null
++++ b/tests/pad/pad_tests.cpp
+@@ -0,0 +1,61 @@
++#include "starlet/pad/pad.hpp"
++#include "starlet/sdk/pad.h"
++
++#include <cstdio>
++#include <utility>
++#include <vector>
++
++using namespace starlet::sdk;
++
++namespace {
++
++using MotorCalls = std::vector<std::pair<unsigned, bool>>;
++
++int failures = 0;
++MotorCalls motor_calls;
++
++void check(bool ok, const char* what) {
++    if (ok) return;
++    std::fprintf(stderr, "FAIL: %s\n", what);
++    ++failures;
++}
++
++MotorCalls take_motor_calls() { return std::exchange(motor_calls, {}); }
++
++void published_state() {
++    PADInit();
++    starlet::pad::publish(0, {.connected = true, .buttons = 0x100, .stick_x = -72, .trigger_right = 255});
++    PADStatus status[PAD_CHANMAX];
++    check(PADRead(status) == PAD_CHAN0_BIT, "only the connected controller has a motor");
++    check(status[0].err == PAD_ERR_NONE && status[0].button == 0x100 && status[0].stickX == -72 &&
++              status[0].triggerRight == 255,
++          "PADRead returns the published state");
++    check(status[1].err == PAD_ERR_NO_CONTROLLER, "the other channels are empty");
++}
++
++void motor() {
++    PADControlMotor(0, PAD_MOTOR_RUMBLE);
++    starlet::pad::set_motor_hook([](unsigned channel, bool on) { motor_calls.emplace_back(channel, on); });
++
++    PADControlMotor(0, PAD_MOTOR_RUMBLE);
++    PADControlMotor(0, PAD_MOTOR_STOP);
++    PADControlMotor(3, PAD_MOTOR_STOP_HARD);
++    check(take_motor_calls() == MotorCalls{{0, true}, {0, false}, {3, false}}, "both stop commands stop the motor");
++
++    PADControlMotor(-1, PAD_MOTOR_RUMBLE);
++    PADControlMotor(PAD_CHANMAX, PAD_MOTOR_RUMBLE);
++    check(take_motor_calls().empty(), "a channel that does not exist is ignored");
++
++    const u32 commands[PAD_CHANMAX] = {PAD_MOTOR_STOP, PAD_MOTOR_RUMBLE, PAD_MOTOR_STOP_HARD, PAD_MOTOR_RUMBLE};
++    PADControlAllMotors(commands);
++    check(take_motor_calls() == MotorCalls{{0, false}, {1, true}, {2, false}, {3, true}},
++          "PADControlAllMotors sets every channel");
++}
++
++} // namespace
++
++int main() {
++    published_state();
++    motor();
++    return failures != 0;
++}

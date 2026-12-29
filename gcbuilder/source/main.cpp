@@ -1,0 +1,163 @@
+// GC Builder: the home screen, and the player for one recomp. Games run through gekko-recomp.
+#include "canvas.hpp"
+#include "gcrt/frontend.hpp"
+#include "gl_canvas.hpp"
+#include "home.hpp"
+#include "library.hpp"
+#include "lower_screen.hpp"
+#include "translate.hpp"
+
+#include <SDL.h>
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+// The engine takes A, B, X and Y from SDL's south, west, east and north buttons (a, x, b and y in a mapping). On the
+// RG DS Plus the button marked A is b1, B b0, X b2 and Y b3. Its axes a2 and a3 have no stick behind them and swing
+// with the real one, so they stay out; the C-stick is on the lower screen.
+void set_up_controller() {
+    setenv("SDL_GAMECONTROLLERCONFIG",
+           "190000004b4800000111000000010000,RG DS Plus,a:b1,x:b0,b:b2,y:b3,back:b8,start:b9,guide:b10,"
+           "leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,"
+           "dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,platform:Linux,",
+           1);
+    unsetenv("SDL_GAMECONTROLLERCONFIG_FILE");
+}
+
+// BananaOS keeps the time zone in its settings; its menu hands it on, but a start from elsewhere has none.
+void set_up_time_zone() {
+    if (std::getenv("TZ")) return;
+    FILE* f = std::fopen("/data/banana/settings.conf", "r");
+    if (!f) return;
+    char line[256], zone[200];
+    while (std::fgets(line, sizeof line, f))
+        if (std::sscanf(line, " timezone = %199s", zone) == 1) setenv("TZ", zone, 1);
+    std::fclose(f);
+}
+
+void show_credits() {
+    SDL_Window* window = SDL_GL_GetCurrentWindow();
+    int w = 0, h = 0;
+    SDL_GL_GetDrawableSize(window, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    Canvas c(w, h);
+    c.rect(0, 0, w, h, 0x0c0d12);
+    c.text(w / 2, h / 2 - 60, "Engine by HammyGameDev", Canvas::Font::large, 0xf2f2f5, Canvas::Align::centre);
+    c.text(w / 2, h / 2 + 20, "Recomp by Producdevity", Canvas::Font::large, 0xf2f2f5, Canvas::Align::centre);
+    c.text(w / 2, h / 2 + 80, "gekko-recomp, Starlet", Canvas::Font::small, 0x9a9ca8, Canvas::Align::centre);
+    GlCanvas screen(window);
+    Uint32 start = 0; // counted from the first picture
+    do {
+        screen.show(c);
+        if (!start) start = SDL_GetTicks();
+        SDL_PumpEvents();
+        SDL_Delay(30);
+    } while (SDL_GetTicks() - start < 3000);
+}
+
+// Select+Start, held for half a second, quits as the menu does.
+void quit_buttons() {
+    static int held = 0;
+    bool both = false;
+    for (int i = 0; i < SDL_NumJoysticks(); ++i)
+        if (SDL_GameController* c = SDL_GameControllerFromInstanceID(SDL_JoystickGetDeviceInstanceID(i)))
+            both |= SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK) &&
+                    SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START);
+    held = both ? held + 1 : 0;
+    if (held == 30) raise(SIGTERM);
+}
+
+// gcbuilder/games/ID.layout places the game's busiest code together, ID.programs lists its shaders. Both come from
+// gekko-recomp's tools, hold no part of the game, and are missing for most games.
+std::string tuning(const std::string& id, const char* kind) {
+    std::error_code ec;
+    const auto file = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path() / "games" / (id + kind);
+    return std::filesystem::exists(file, ec) ? file.string() : std::string();
+}
+
+gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) {
+    gcrt::GameInfo game{};
+    game.title = "GC Builder";
+    game.efb_height = 480;
+    game.render_divisor = video.half_size ? 2 : 1;
+    game.draw_rate = video.skip_frames ? 30 : 0;
+    game.present_thread = video.present_thread;
+    game.layout = tuning(id, ".layout");
+    game.program_list = tuning(id, ".programs");
+    game.display_ready = [] {
+        show_credits();
+        lower_screen::open(SDL_GL_GetCurrentWindow());
+    };
+    game.pad = lower_screen::pad;
+    game.retrace = [](std::uint64_t field) {
+        quit_buttons();
+        lower_screen::field(field);
+    };
+    return game;
+}
+
+// The launcher starts these by turns, each in a process of its own, so that a game leaves nothing behind.
+constexpr int kPlay = 10;
+
+std::string read_choice(const char* path) {
+    char folder[4096] = "";
+    if (FILE* f = std::fopen(path, "r")) {
+        folder[std::fread(folder, 1, sizeof folder - 1, f)] = 0;
+        std::fclose(f);
+    }
+    return folder;
+}
+
+// home LAST-EXIT-CODE CHOICE-FILE ROMS-GC...
+int run_home(int argc, char** argv) {
+    const char* message = argv[2] == std::string("0")
+                              ? ""
+                              : "The game stopped because of an error. The details are in gcbuilder/log.txt.";
+    std::string folder = read_choice(argv[3]);
+    if (home::run({argv + 4, argv + argc}, message, folder) != home::Result::play) return 0;
+    FILE* f = std::fopen(argv[3], "w");
+    if (!f) return 1;
+    std::fputs(folder.c_str(), f);
+    return std::fclose(f) ? 1 : kPlay;
+}
+
+// play CHOICE-FILE SAVES [the frontend's options]
+int run_play(int argc, char** argv) {
+    const std::string path = read_choice(argv[2]);
+    const std::size_t slash = path.rfind("/recomps/");
+    if (slash != std::string::npos)
+        for (const library::Recomp& r : library::find_recomps({path.substr(0, slash)}))
+            if (r.folder == path) {
+                std::printf("Playing: %s (%s)\n", r.name.c_str(), r.id.c_str());
+                std::string disc = r.disc, cache = r.folder;
+                std::vector<char*> args{argv[0], disc.data(), argv[3], cache.data()};
+                args.insert(args.end(), argv + 4, argv + argc);
+                return gcrt::run_frontend(game_info(r.id, lower_screen::load(r.id)), int(args.size()), args.data());
+            }
+    std::printf("No recomp at %s\n", path.c_str());
+    return 1;
+}
+
+}
+
+bool translate(const std::string& id, const std::string& disc, const std::string& folder,
+               const std::function<void(double)>& progress, std::string& error) {
+    return gcrt::translate_disc(game_info(id), disc, folder, progress, error);
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    set_up_controller();
+    set_up_time_zone();
+    const std::string mode = argc > 1 ? argv[1] : "";
+    if (mode == "home" && argc >= 5) return run_home(argc, argv);
+    if (mode == "play" && argc >= 4) return run_play(argc, argv);
+    std::printf("Start GC Builder.sh instead.\n");
+    return 2;
+}

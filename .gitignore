@@ -1,0 +1,24 @@
+# Never commit games or anything made from them.
+*.iso
+*.gcm
+*.ciso
+*.gcz
+*.rvz
+*.wia
+*.dol
+*.rel
+*.gcbe
+*.gcbe.modules/
+*.bnr
+*.sav
+*.gci
+recomps/
+
+# The app's own data and builds
+gcbuilder/gcbuilder
+gcbuilder/conf/
+gcbuilder/saves/
+gcbuilder/log.*
+build/
+__pycache__/
+*.zip

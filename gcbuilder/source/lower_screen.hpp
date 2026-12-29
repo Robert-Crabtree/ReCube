@@ -1,0 +1,24 @@
+// The lower screen: a touch C-stick, and the settings menu behind the Anbernic button.
+#pragma once
+#include "gcrt/devices.hpp"
+#include <cstdint>
+#include <string>
+
+class Panel;
+struct SDL_Window;
+
+namespace lower_screen {
+// Takes the panel SDL's window is not on. error says why not.
+bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
+// Reads the settings, those of one game included. Before the game starts.
+struct Video {
+    bool half_size, present_thread, skip_frames;
+};
+Video load(const std::string& game_id);
+// Once the game's window is on its panel. Without a second panel all of this does nothing.
+void open(SDL_Window* window);
+// Game thread, every field.
+void field(std::uint64_t field);
+// Game thread, every read of the controller: adds the C-stick, or keeps the game's input while the menu is open.
+void pad(gcrt::PadState& pad);
+}

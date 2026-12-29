@@ -1,0 +1,858 @@
+diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
+index ad423d9..1b1988f 100644
+--- a/backend/include/gcbe/blob.h
++++ b/backend/include/gcbe/blob.h
+@@ -7,7 +7,7 @@
+ #define GCBE_MAGIC 0x45424347u /* "GCBE" */
+ #define GCBE_VERSION 1u
+ /* Bump whenever generated code changes: images from another translator are translated again. */
+-#define GCBE_TRANSLATOR 48u
++#define GCBE_TRANSLATOR 49u
+ 
+ /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
+ enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
+diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
+index a491a07..5be2c75 100644
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -4,6 +4,8 @@
+ #include "gcrt/program.hpp"
+ 
+ #include <cstdint>
++#include <functional>
++#include <string>
+ #include <vector>
+ 
+ namespace gcrt {
+@@ -26,9 +28,13 @@ struct GameInfo {
+     void (*retrace)(std::uint64_t field) = nullptr;
+     // Game thread, at every read of the first controller.
+     void (*pad)(PadState&) = nullptr;
++    // Main thread with the window's GL context current, before the first picture.
++    void (*display_ready)() = nullptr;
+     // GL thread, with the overlay's lock held: sbc-port-overlay calls are allowed.
+     void (*overlay_ready)() = nullptr;
+     unsigned draw_rate = 0;
++    // 2 draws at half the width and height.
++    int render_divisor = 1;
+     std::uint32_t retrace_wait = 0;
+     // More tasks absorb slow frames and add input lag; 0 keeps Starlet's default.
+     unsigned queued_tasks = 0;
+@@ -36,8 +42,16 @@ struct GameInfo {
+     bool present_thread = false;
+     // In the game's order. Translated at first launch with the executable instead of when the game links them.
+     std::vector<ModulePlace> modules = {};
++    // For a program that plays several games: this game's layout.list and programs.list. Empty takes the files of those
++    // names beside the executable.
++    std::string layout = {}, program_list = {};
+ };
+ 
++// Translates the disc's executable to cache/<ID>.gcbe, as run_frontend would at the first launch. progress is called
++// on this thread, from 0 to 1. Needs a build with the translator.
++bool translate_disc(const GameInfo&, const std::string& disc, const std::string& cache,
++                    const std::function<void(double)>& progress, std::string& error);
++
+ // argv: DISC SAVES SHADER_CACHE [options].
+ int run_frontend(const GameInfo&, int argc, char** argv);
+ 
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+index c582959..9f8f2c8 100644
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -697,9 +697,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+     return modules;
+ }
+ 
+-// Uses cache/<ID>.gcbe if this translator made it from this disc's executable; otherwise translates now.
+-bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
+-                        const std::string& cache, Program& program, bool& translated, std::string& error) {
++// Leaves the file alone if this translator made it from this disc's executable. progress is called on this thread.
++bool make_translation(const GameInfo& game, const std::string& disc_path, const std::string& cache,
++                      const std::function<void(double)>& on_progress, std::string& path, bool& translated,
++                      std::string& error) {
+     const std::uint64_t opened = now_ns();
+     std::array<std::uint8_t, 0x440> header;
+     std::vector<std::uint8_t> dol;
+@@ -719,9 +720,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+     request.module_key = gcr::module_key(module_files);
+     if (game.symbols) request.symbols = game.symbols;
+     if (game.config) request.config = game.config;
+-    request.layout = shipped_file("layout.list");
++    request.layout = game.layout.empty() ? shipped_file("layout.list") : game.layout;
+     gcbe::source_sha1(dol, request, sha1);
+-    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
++    path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
+     const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
+     log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
+     gcbe::enable_module_translation(path + ".modules");
+@@ -765,8 +766,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+             finished = true;
+         });
+         while (!finished) {
+-            poll_quit();
+-            draw_progress(window, progress);
++            on_progress(progress);
+             SDL_Delay(16);
+         }
+         worker.join();
+@@ -780,6 +780,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+         log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
+             stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
+     }
++    return true;
++}
++
++bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
++                        const std::string& cache, Program& program, bool& translated, std::string& error) {
++    std::string path;
++    const auto draw = [&](double progress) {
++        poll_quit();
++        draw_progress(window, progress);
++    };
++    if (!make_translation(game, disc_path, cache, draw, path, translated, error)) return false;
+     char message[256];
+     gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
+     if (!loaded) {
+@@ -800,6 +811,15 @@ void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscal
+ 
+ } // namespace
+ 
++#ifdef GCRT_WITH_GCBE
++bool translate_disc(const GameInfo& game, const std::string& disc, const std::string& cache,
++                    const std::function<void(double)>& progress, std::string& error) {
++    std::string path;
++    bool translated = false;
++    return make_translation(game, disc, cache, progress, path, translated, error);
++}
++#endif
++
+ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     if (argc < 4) {
+         std::fprintf(stderr,
+@@ -880,6 +900,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     int width = 0, height = 0;
+     SDL_GL_GetDrawableSize(display.window, &width, &height);
+     log("Display: %dx%d\n", width, height);
++    if (game.display_ready) game.display_ready();
+     // Before the renderer takes the GL context to its submission thread.
+     Program program = game.program;
+     bool translated = false;
+@@ -899,6 +920,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+ 
+     sg::GlesLimits limits;
+     limits.efb.height = game.efb_height;
++    limits.render_divisor = game.render_divisor;
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
+     // Recompiled code writes guest RAM without telling the renderer.
+@@ -907,7 +929,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.direct.snapshot_scale = 1;
+     limits.direct.program_cache = cache;
+     limits.direct.program_lists = {cache + "/programs.list"};
+-    if (const std::string shipped = shipped_file("programs.list"); !shipped.empty())
++    if (const std::string shipped = game.program_list.empty() ? shipped_file("programs.list") : game.program_list;
++        !shipped.empty())
+         limits.direct.program_lists.push_back(shipped);
+     static sg::GlesRenderer renderer(limits);
+     // Read back on the GL thread, before the image is swapped out.
+@@ -1030,6 +1053,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         }
+         poll_quit();
+         pads.update();
++        if (field % 60 == 0) follow_console_clock();
+         if (game.retrace) game.retrace(field);
+         gx_flush();
+         if (!capture.empty() && field % capture_every == 0) {
+@@ -1135,6 +1159,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                     (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
+                     (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
+                     (sync.waited_peeks - last_sync.waited_peeks) / f);
++            // Not in the guest thread's time above, which counts only its own work.
++            log("waits: per frame %.2f ms standing still for %.1f picture reads or writes, longest %.1f ms\n",
++                (sync.wait_ns - last_sync.wait_ns) / 1e6 / f, (sync.waits - last_sync.waits) / f,
++                sync.longest_wait_ns / 1e6);
++            gx_reset_longest_wait();
+             last_sync = sync;
+             stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
+                      idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
+diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
+index 90d1a0f..8572da0 100644
+--- a/recompiler/a64_backend.cpp
++++ b/recompiler/a64_backend.cpp
+@@ -5154,9 +5154,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+         flush(flush_here());
+         a_.movx(0, xc_);
+         a_.mov32(1, pc);
+-        epilogue();
++        // It returns where an unknown rfi goes back to this function's caller.
++        if (leaf_) a_.ldstp(3, false, false, 3, a64::FP, a64::LR, a64::SP, -16);
+         load_import(kT0, I_RFI);
+-        a_.br(kT0);
++        a_.blr(kT0);
++        return_after_call(VSet{});
+         return;
+     case Op::tw:
+     case Op::twi: emit_trap(pc, i, op); return;
+diff --git a/recompiler/natives.hpp b/recompiler/natives.hpp
+index c7f5451..5f31bc4 100644
+--- a/recompiler/natives.hpp
++++ b/recompiler/natives.hpp
+@@ -171,7 +171,9 @@ inline bool native_at(const Image& image, std::uint32_t at, const Native& native
+     return code_hash(image, at, native.length, native.own_address, native.branches) == native.hash;
+ }
+ inline const Native* native_for(const Image& image, std::uint32_t start, std::uint32_t end) {
+-    const std::size_t n = (end - start) / 4;
++    std::size_t n = (end - start) / 4;
++    // Some compilers put a nop after rfi (RealMode, OSLoadContext).
++    if (n > 2 && image.read32(end - 4) == 0x60000000u && image.read32(end - 8) == 0x4C000064u) --n;
+     for (const auto& nat : natives()) {
+         if (nat.support || nat.hook || nat.entry || nat.length != n || !native_at(image, start, nat)) continue;
+         bool callees = true;
+diff --git a/runtime/include/gcrt/gx.hpp b/runtime/include/gcrt/gx.hpp
+index 84d8741..8f30cb0 100644
+--- a/runtime/include/gcrt/gx.hpp
++++ b/runtime/include/gcrt/gx.hpp
+@@ -58,8 +58,12 @@ public:
+ // forced: the GX thread waited for a token's readback; late: the token was delivered after 100 ms without it.
+ struct GxSyncStats {
+     std::uint64_t snapshot_tokens = 0, snapshot_peeks = 0, waited_peeks = 0, late_tokens = 0, forced_tokens = 0;
++    // The game stood still for these: EFB reads without a finished snapshot, and EFB writes.
++    std::uint64_t waits = 0, wait_ns = 0, longest_wait_ns = 0;
+ };
+ const GxSyncStats& gx_sync_stats();
++// Guest thread: starts the longest wait afresh.
++void gx_reset_longest_wait();
+ 
+ void gx_init(GxBackend*, bool threaded = false);
+ void gx_draw_done();
+diff --git a/runtime/include/gcrt/gx_starlet.hpp b/runtime/include/gcrt/gx_starlet.hpp
+index b14a8a0..d00fb06 100644
+--- a/runtime/include/gcrt/gx_starlet.hpp
++++ b/runtime/include/gcrt/gx_starlet.hpp
+@@ -64,12 +64,14 @@ struct StarletOptions {
+ 
+ GxBackend* starlet_backend(GxRenderer*, StarletOptions);
+ const GxStats& gx_stats();
++// Any thread, while the game runs: StarletOptions::draw_rate from the next display copy on; 0 draws every frame.
++void set_draw_rate(unsigned rate);
+ // Guest thread. With a draw rate, the answer also decides whether the frame up to the next display copy draws.
+ bool begin_draw_pass();
+ // Guest thread: the next draw pass runs whatever the draw rate, for a copy the game makes only once.
+ void request_draw_pass();
+ bool xfb_info(std::uint32_t address, int& width, int& height, std::size_t& stride);
+-// GX thread. With a draw rate, the last drawn XFB.
++// GX thread. The copied XFB that holds the address VI reads from, or with a draw rate the last drawn one.
+ std::uint32_t shown_xfb(std::uint32_t address);
+ 
+ } // namespace gcrt
+diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
+index 7602cc9..fd261ba 100644
+--- a/runtime/include/gcrt/runtime.hpp
++++ b/runtime/include/gcrt/runtime.hpp
+@@ -69,6 +69,11 @@ void advance_virtual_time(std::uint64_t to_ns);
+ void set_virtual_deadline(std::uint64_t when_ns);
+ std::uint64_t timebase();
+ void set_timebase(std::uint64_t);
++// The console's battery clock: local time in ns since 2000-01-01.
++std::uint64_t console_clock_ns();
++// Guest thread. Moves the time base forward after the host slept or its clock was set.
++void follow_console_clock();
++bool disc_busy();
+ std::uint64_t ns_to_ticks(std::uint64_t);
+ std::uint64_t ticks_to_ns(std::uint64_t);
+ // fn runs on the guest thread, at a safepoint at or after the given time.
+diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
+index f579155..b54a110 100644
+--- a/runtime/src/cpu.cpp
++++ b/runtime/src/cpu.cpp
+@@ -40,6 +40,8 @@ void log(const char* format, ...) {
+ namespace {
+ enum Spr : std::uint32_t {
+     SPR_DEC = 22,
++    SPR_SRR0 = 26,
++    SPR_SRR1 = 27,
+     SPR_TBL = 268,
+     SPR_TBU = 269,
+     SPR_TBL_WRITE = 284,
+@@ -57,6 +59,7 @@ constexpr std::uint32_t kDmaTrigger = 0x2, kDmaLoad = 0x10;
+ std::uint32_t sprs[1024];
+ std::uint64_t tb_offset = 0; // timebase = ticks(now) + offset
+ std::uint64_t dec_written_tb = 0;
++bool guest_set_clock = false;
+ std::uint32_t dec_value = 0xFFFFFFFFu;
+ bool dec_armed = false;
+ EventId dec_event = 0;
+@@ -113,6 +116,26 @@ std::uint64_t ticks_to_ns(std::uint64_t t) {
+ std::uint64_t timebase() { return ns_to_ticks(now_ns()) + tb_offset; }
+ void set_timebase(std::uint64_t value) { tb_offset = value - ns_to_ticks(now_ns()); }
+ 
++std::uint64_t console_clock_ns() {
++    timespec t;
++    clock_gettime(CLOCK_REALTIME, &t);
++    std::tm local{};
++    localtime_r(&t.tv_sec, &local);
++    const std::int64_t seconds = std::int64_t(t.tv_sec) + local.tm_gmtoff - 946684800;
++    return seconds < 0 ? 0 : std::uint64_t(seconds) * 1000000000ull + std::uint64_t(t.tv_nsec);
++}
++
++// The host's monotonic clock stands still while it sleeps. Never moves back, which would stall the game's alarms, nor
++// during a disc command, whose 10 s timeout would end.
++void follow_console_clock() {
++    if (virtual_time || guest_set_clock || disc_busy()) return;
++    const std::uint64_t now = timebase(), target = ns_to_ticks(console_clock_ns());
++    if (target < now + ns_to_ticks(2000000000ull)) return;
++    log("clock: moved forward %.0f s\n", double(ticks_to_ns(target - now)) / 1e9);
++    tb_offset += target - now;
++    dec_written_tb += target - now; // the decrementer keeps its count
++}
++
+ namespace {
+ std::atomic<gc_ctx*> attention_context{nullptr};
+ }
+@@ -183,7 +206,9 @@ void cpu_init(const Program& program) {
+     sprs[SPR_PVR] = 0x00083214;  // Gekko
+     sprs[SPR_HID0] = 0x0011C464; // as the IPL leaves it: caches and BHT enabled
+     sprs[SPR_HID2] = 0xE0000000; // LSQE, WPE, PSE
+-    set_timebase(0);
++    // The IPL starts the time base at the battery clock, and OSGetTime returns it.
++    guest_set_clock = false;
++    set_timebase(virtual_time ? 0 : ns_to_ticks(console_clock_ns()));
+     std::uint32_t lo = 0x80000000u, hi = 0x80000000u + kRamSize;
+     for (unsigned i = 0; i < program.count; ++i) {
+         lo = std::min(lo, program.functions[i].start);
+@@ -277,8 +302,14 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
+         c->gqr[0] = value;
+         return;
+     case SPR_DEC: write_dec(value); return;
+-    case SPR_TBL_WRITE: set_timebase((timebase() & 0xFFFFFFFF00000000ull) | value); return;
+-    case SPR_TBU_WRITE: set_timebase((timebase() & 0xFFFFFFFFull) | (std::uint64_t(value) << 32)); return;
++    case SPR_TBL_WRITE:
++        guest_set_clock = true;
++        set_timebase((timebase() & 0xFFFFFFFF00000000ull) | value);
++        return;
++    case SPR_TBU_WRITE:
++        guest_set_clock = true;
++        set_timebase((timebase() & 0xFFFFFFFFull) | (std::uint64_t(value) << 32));
++        return;
+     case SPR_DMAL:
+         sprs[SPR_DMAL] = value;
+         if (value & kDmaTrigger) locked_cache_dma();
+@@ -303,7 +334,30 @@ void gc_sc(gc_ctx*) {}
+ void hle_OSNotifyLink(gc_ctx*) { modules_changed(); }
+ void hle_OSNotifyUnlink(gc_ctx*) { modules_changed(); }
+ 
+-void gc_rfi(gc_ctx*, uint32_t pc) { fatal("rfi at %08x outside the replaced OS context code", pc); }
++// Only code that recompiler/natives.hpp doesn't know gets here.
++void gc_rfi(gc_ctx* c, uint32_t pc) {
++    constexpr std::uint32_t kTranslation = 0x30, kRfi = 0x4C000064u, kBlr = 0x4E800020u;
++    const std::uint32_t srr0 = sprs[SPR_SRR0], srr1 = sprs[SPR_SRR1];
++    std::uint32_t start = pc;
++    while (pc - start < 80 * 4 && start > 0x80000004u) {
++        const std::uint32_t before = read32(start - 4);
++        if (!before || before == kBlr || before == kRfi) break;
++        start -= 4;
++    }
++    // As natives.hpp hashes own_address code.
++    std::uint64_t hash = 1469598103934665603ull;
++    for (std::uint32_t a = start; a <= pc; a += 4) {
++        std::uint32_t word = read32(a);
++        if (word >> 26 == 14 || word >> 26 == 15) word &= 0xFFFF0000u;
++        for (int shift = 24; shift >= 0; shift -= 8) hash = (hash ^ ((word >> shift) & 0xFF)) * 1099511628211ull;
++    }
++    log("gcrt: unknown rfi at %08x: %u words from %08x, hash %016llx, srr0 %08x srr1 %08x lr %08x\n", pc,
++        (pc - start) / 4 + 1, start, static_cast<unsigned long long>(hash), srr0, srr1, c->lr);
++    // The SDK's RealMode calls a function at its physical address, with translation off, that sets up the BATs and
++    // returns to RealMode's caller. Guest addresses are not translated here.
++    if (srr0 >= 0x3000u && srr0 < 0x02000000u && !(srr1 & kTranslation)) return;
++    fatal("rfi at %08x outside the replaced OS context code", pc);
++}
+ 
+ void gc_trap(gc_ctx* c, uint32_t pc) { fatal("trap at %08x (lr %08x r3 %08x r4 %08x)", pc, c->lr, c->r[3], c->r[4]); }
+ 
+diff --git a/runtime/src/di.cpp b/runtime/src/di.cpp
+index 7e374ce..0915ea0 100644
+--- a/runtime/src/di.cpp
++++ b/runtime/src/di.cpp
+@@ -177,6 +177,8 @@ DiscInterface di;
+ 
+ } // namespace
+ 
++bool disc_busy() { return di.cr & 1; }
++
+ bool disc_read(std::uint64_t offset, void* destination, std::size_t size) {
+     if (!disc) return false;
+     try {
+diff --git a/runtime/src/exi.cpp b/runtime/src/exi.cpp
+index 9ebca1e..a16f3c2 100644
+--- a/runtime/src/exi.cpp
++++ b/runtime/src/exi.cpp
+@@ -90,12 +90,7 @@ struct IplChip final : ExiDevice {
+         }
+     }
+     std::uint32_t rtc() const {
+-        // Seconds since 2000-01-01, in local time as the console keeps it.
+-        std::time_t now = std::time(nullptr);
+-        std::tm local{};
+-        localtime_r(&now, &local);
+-        std::time_t local_seconds = now + local.tm_gmtoff;
+-        return static_cast<std::uint32_t>(local_seconds - 946684800);
++        return static_cast<std::uint32_t>(console_clock_ns() / 1000000000ull);
+     }
+     void write(const std::uint8_t* b, std::size_t n) override {
+         for (std::size_t i = 0; i < n; ++i) {
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+index 5988e2a..e795405 100644
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -40,6 +40,10 @@ std::atomic<std::uint64_t> peek_tokens[1024];
+ bool reads_efb(std::uint16_t token) {
+     return peek_tokens[token >> 6].load(std::memory_order_relaxed) >> (token & 63) & 1;
+ }
++// Snapshots in a row that a token's handler left unread. At the limit the token takes none until its handler reads the
++// EFB again, which then waits once (guest thread).
++constexpr std::uint8_t kUnreadLimit = 60;
++std::uint8_t unread_snapshots[0x10000];
+ // Per token, the EFB rectangle its handler read in its latest interrupt: bit 56 valid, then y1, x1, y0, x0 (10 bits
+ // each, inclusive) above the token. Snapshots read back that rectangle widened by kRegionMargin; reads outside it
+ // wait for the GX thread. GCRT_SNAPSHOT_FULL=1 reads back the whole EFB.
+@@ -229,8 +233,15 @@ struct PixelEngine final : Device {
+         read_y1 = std::max(read_y1, y);
+         learn_bounds(token, read_x0, read_y0, read_x1, read_y1);
+     }
++    // Sunshine tests the sun's depth only while the sun is on screen, and each snapshot ends the render pass.
+     void drop_snapshot() {
+         const int s = snapshot;
++        std::uint8_t& unread = unread_snapshots[token];
++        unread = read_x0 > read_x1 ? unread + 1 : 0;
++        if (unread == kUnreadLimit) {
++            unread = 0;
++            peek_tokens[token >> 6].fetch_and(~(1ull << (token & 63)), std::memory_order_relaxed);
++        }
+         snapshot = -1;
+         gx_post([s] { backend->release_snapshot(s); });
+     }
+@@ -360,6 +371,14 @@ struct Pipe final : GatherPipe {
+ Pipe pipe;
+ 
+ struct Efb final : EfbAccess {
++    static void wait_call(const std::function<void()>& task) {
++        const std::uint64_t start = now_ns();
++        gx_call(task);
++        const std::uint64_t ns = now_ns() - start;
++        ++sync_stats.waits;
++        sync_stats.wait_ns += ns;
++        sync_stats.longest_wait_ns = std::max(sync_stats.longest_wait_ns, ns);
++    }
+     std::uint32_t read32(std::uint32_t a) override {
+         static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
+         static unsigned reads = 0;
+@@ -374,16 +393,16 @@ struct Efb final : EfbAccess {
+                 ++sync_stats.snapshot_peeks;
+                 if (backend->peek_snapshot(s, depth, x, y, value)) return value;
+                 ++sync_stats.waited_peeks;
+-                gx_call([&] { value = backend->peek_snapshot_wait(s, depth, x, y); });
++                wait_call([&] { value = backend->peek_snapshot_wait(s, depth, x, y); });
+                 return value;
+             }
+             peek_tokens[pe.token >> 6].fetch_or(1ull << (pe.token & 63), std::memory_order_relaxed);
+         }
+-        gx_call([&] { value = backend->peek(depth, x, y); });
++        wait_call([&] { value = backend->peek(depth, x, y); });
+         return value;
+     }
+     void write32(std::uint32_t a, std::uint32_t v) override {
+-        if (backend) gx_call([&] { backend->poke(a & 0x00400000u, (a >> 2) & 0x3FF, (a >> 12) & 0x3FF, v); });
++        if (backend) wait_call([&] { backend->poke(a & 0x00400000u, (a >> 2) & 0x3FF, (a >> 12) & 0x3FF, v); });
+     }
+     void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
+ };
+@@ -594,5 +613,6 @@ void gx_token(std::uint16_t token, bool interrupt) {
+ }
+ 
+ const GxSyncStats& gx_sync_stats() { return sync_stats; }
++void gx_reset_longest_wait() { sync_stats.longest_wait_ns = 0; }
+ 
+ } // namespace gcrt
+diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
+index 68fd25f..310f598 100644
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -2,6 +2,7 @@
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -69,7 +70,7 @@ struct RamReader final : sg::MemoryReader {
+ 
+ // Never draws two frames in a row, which would keep a game that fell below 40 slow. A frame draws once 3/4 of the gap
+ // has passed.
+-std::uint64_t draw_gap_ns = 0;
++std::atomic<std::uint64_t> draw_gap_ns{0}; // set_draw_rate changes it on any thread
+ struct DrawRate {
+     bool drawing = true;
+     std::uint64_t drawn_at = 0;
+@@ -179,10 +180,11 @@ struct Sink final : sg::CommandSink {
+                 ++stats.drawn_frames;
+                 sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
+                 xfbs[destination] = {plan.width, plan.height, plan.stride};
+-                if (draw_gap_ns) last_drawn_xfb = destination;
++                last_drawn_xfb = draw_gap_ns ? destination : 0;
+                 if (renderer) renderer->display_copy(plan, destination);
+             }
+             if (draw_gap_ns) rate.next_frame();
++            else rate.drawing = true;
+         } else if (rate.drawing) {
+             ++stats.texture_copies;
+             // The SDK selects this pixel format only for depth copies.
+@@ -210,7 +212,7 @@ struct Backend final : GxBackend {
+     Backend(GxRenderer* renderer, StarletOptions given) : options(given) {
+         sink.renderer = renderer;
+         sink.skip_draws = options.skip_draws;
+-        draw_gap_ns = options.draw_rate ? 1000000000ull / options.draw_rate : 0;
++        set_draw_rate(options.draw_rate);
+     }
+     // The backend exists before boot() knows which console the disc is for.
+     void make_decoder() {
+@@ -218,7 +220,7 @@ struct Backend final : GxBackend {
+         limits.merge_primitives = options.merge_primitives;
+         limits.wii = wii();
+         for (unsigned a : {0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u}) limits.filtered_bp.set(a);
+-        if (draw_gap_ns) limits.filtered_bp.set(kDrawPassBp);
++        limits.filtered_bp.set(kDrawPassBp);
+         sg::EfbLayout layout;
+         layout.height = options.efb_height;
+         decoder = std::make_unique<sg::Decoder>(memory, sink, limits, layout);
+@@ -303,7 +305,15 @@ struct Backend final : GxBackend {
+ 
+ } // namespace
+ 
+-std::uint32_t shown_xfb(std::uint32_t address) { return last_drawn_xfb ? last_drawn_xfb : address; }
++std::uint32_t shown_xfb(std::uint32_t address) {
++    if (last_drawn_xfb) return last_drawn_xfb;
++    // After VIConfigurePan, VI starts inside the XFB: 6 lines and 32 bytes in for Animal Crossing.
++    for (auto it = xfbs.upper_bound(address); it != xfbs.begin();) {
++        --it;
++        if (address - it->first < it->second.stride * static_cast<std::size_t>(it->second.height)) return it->first;
++    }
++    return address;
++}
+ 
+ bool begin_draw_pass() {
+     if (!draw_gap_ns) return true;
+@@ -316,6 +326,8 @@ bool begin_draw_pass() {
+     return guest_rate.drawing;
+ }
+ 
++void set_draw_rate(unsigned rate) { draw_gap_ns = rate ? 1000000000ull / rate : 0; }
++
+ void request_draw_pass() { draw_requested = draw_gap_ns != 0; }
+ 
+ GxBackend* starlet_backend(GxRenderer* renderer, StarletOptions options) { return new Backend(renderer, options); }
+diff --git a/runtime/src/sampler.cpp b/runtime/src/sampler.cpp
+index 3729dd5..f47d959 100644
+--- a/runtime/src/sampler.cpp
++++ b/runtime/src/sampler.cpp
+@@ -274,6 +274,15 @@ void fault(int signal, siginfo_t* info, void* context) {
+         std::snprintf(line, sizeof line, "  last guest call: lr %08x r1 %08x r3 %08x r4 %08x r31 %08x\n", c->lr,
+                       c->r[1], c->r[3], c->r[4], c->r[31]);
+         write(2, line, std::strlen(line));
++        // What the registers point at, to tell overwritten objects from bad pointers.
++        for (unsigned r : {3u, 4u, 31u}) {
++            const std::uint32_t at = c->r[r] & ~3u;
++            if (at < 0x80000000u || at > 0x81800000u - 32) continue;
++            std::snprintf(line, sizeof line, "  r%u -> %08x %08x %08x %08x %08x %08x %08x %08x\n", r, read32(at),
++                          read32(at + 4), read32(at + 8), read32(at + 12), read32(at + 16), read32(at + 20),
++                          read32(at + 24), read32(at + 28));
++            write(2, line, std::strlen(line));
++        }
+     }
+     if (const char* d = std::getenv("GCRT_HEAP_DUMP")) {
+         if (gc_ctx* c = current_context()) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5f0d452..f72eb85 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -26,6 +26,18 @@ add_executable(gc-draw-rate-test draw_rate_run.cpp)
+ target_link_libraries(gc-draw-rate-test PRIVATE gcrt)
+ add_test(NAME draw_rate COMMAND gc-draw-rate-test)
+ 
++add_executable(gc-vi-pan-test vi_pan_run.cpp)
++target_link_libraries(gc-vi-pan-test PRIVATE gcrt)
++add_test(NAME vi_pan COMMAND gc-vi-pan-test)
++
++add_executable(gc-clock-test clock_run.cpp)
++target_link_libraries(gc-clock-test PRIVATE gcrt)
++add_test(NAME clock COMMAND gc-clock-test)
++
++add_executable(gc-rfi-test rfi_run.cpp ../recompiler/image.cpp ../recompiler/ppc.cpp)
++target_link_libraries(gc-rfi-test PRIVATE gcrt)
++add_test(NAME rfi COMMAND gc-rfi-test)
++
+ add_executable(gc-vi-slip-test vi_slip_run.cpp)
+ target_link_libraries(gc-vi-slip-test PRIVATE gcrt)
+ add_test(NAME vi_slip COMMAND gc-vi-slip-test)
+diff --git a/tests/clock_run.cpp b/tests/clock_run.cpp
+new file mode 100644
+index 0000000..6574f59
+--- /dev/null
++++ b/tests/clock_run.cpp
+@@ -0,0 +1,38 @@
++// OSGetTime is the console's battery clock, which is local time, and catches up after the host slept.
++#include "gcrt/runtime.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++
++namespace {
++unsigned failures = 0;
++void check(std::int64_t late, const char* what) {
++    const std::int64_t local = std::int64_t(std::time(nullptr)) - 5 * 3600 - 946684800;
++    const std::int64_t game = std::int64_t(gcrt::ticks_to_ns(gcrt::timebase()) / 1000000000u);
++    if (std::llabs(game - (local - late)) <= 1) return;
++    std::printf("FAIL %s: the game's clock is %lld s behind\n", what, static_cast<long long>(local - game));
++    ++failures;
++}
++void slip(std::int64_t seconds) {
++    const std::uint64_t ticks = gcrt::ns_to_ticks(std::uint64_t(std::llabs(seconds)) * 1000000000u);
++    gcrt::set_timebase(seconds > 0 ? gcrt::timebase() - ticks : gcrt::timebase() + ticks);
++}
++} // namespace
++
++int main() {
++    setenv("TZ", "EST5", 1);
++    if (!gcrt::memory_init()) return 1;
++    gcrt::cpu_init({});
++    check(0, "start");
++    slip(3600);
++    check(3600, "slip");
++    gcrt::follow_console_clock();
++    check(0, "after sleep");
++    slip(-3600);
++    gcrt::follow_console_clock();
++    check(-3600, "never back");
++    std::printf("%u failures\n", failures);
++    return failures != 0;
++}
+diff --git a/tests/draw_rate_run.cpp b/tests/draw_rate_run.cpp
+index 6390033..e0e0a31 100644
+--- a/tests/draw_rate_run.cpp
++++ b/tests/draw_rate_run.cpp
+@@ -100,6 +100,17 @@ int main() {
+     display_copy();
+     check(drawn() == 1, "a frame requested earlier draws");
+ 
++    gcrt::set_draw_rate(0);
++    display_copy();
++    drawn();
++    for (int i = 0; i < 5; ++i) display_copy();
++    check(drawn() == 5 && gcrt::begin_draw_pass() && gcrt::begin_draw_pass(), "switched off, every frame draws");
++    gcrt::set_draw_rate(1000000000);
++    display_copy();
++    drawn();
++    for (int i = 0; i < 8; ++i) display_copy();
++    check(drawn() == 4, "switched on, every second one");
++
+     options.draw_rate = 1;
+     const std::unique_ptr<gcrt::GxBackend> slow(gcrt::starlet_backend(nullptr, options));
+     check(!gcrt::begin_draw_pass() && !gcrt::begin_draw_pass(), "passes wait for the gap");
+diff --git a/tests/gx_sync_run.cpp b/tests/gx_sync_run.cpp
+index 15fc825..587b6cc 100644
+--- a/tests/gx_sync_run.cpp
++++ b/tests/gx_sync_run.cpp
+@@ -156,6 +156,28 @@ int main() {
+     check(s.snapshot_tokens == 3 && s.forced_tokens == 2 && s.late_tokens == 1 && s.snapshot_peeks == 3 &&
+               s.waited_peeks == 1,
+           "sync statistics");
++    check(s.waits > s.waited_peeks && s.wait_ns >= s.longest_wait_ns && s.longest_wait_ns, "waits for live reads are timed");
++
++    // A handler that stops reading the EFB stops costing a snapshot, until it reads again.
++    fake.ready = true;
++    const auto token = [](std::uint16_t value, bool read) {
++        on_gx([value] { gcrt::gx_token(value, true); });
++        check(run_until([] { return status() & kToken; }, 100), "token raised");
++        if (read) depth(3, 4);
++        gcrt::write16(kPeStatus, kToken | kEnable);
++        gcrt::gx_drain();
++        return fake.taken;
++    };
++    unsigned before = fake.taken;
++    for (int n = 0; n < 59; ++n) token(2, false);
++    token(2, true);
++    for (int n = 0; n < 60; ++n) token(2, false);
++    check(fake.taken == before + 120, "a handler that reads now and then keeps its snapshots");
++    check(token(2, false) == before + 120, "a handler that left 60 in a row unread gets none");
++    check(token(3, false) == before + 121, "other tokens keep theirs");
++    const unsigned live = fake.live;
++    token(2, true);
++    check(fake.live == live + 1 && token(2, true) == before + 122, "the handler's next read brings them back");
+ 
+     constexpr std::uint32_t base = 0x00100000u, end = 0x00110000u - 32;
+     gcrt::write32(0xCC00300Cu, base);
+diff --git a/tests/rfi_run.cpp b/tests/rfi_run.cpp
+new file mode 100644
+index 0000000..d4e116c
+--- /dev/null
++++ b/tests/rfi_run.cpp
+@@ -0,0 +1,60 @@
++// The SDK's RealMode: recognised with and without a nop after its rfi, and survived where it isn't recognised.
++#include "../recompiler/natives.hpp"
++#include "dol_writer.hpp"
++#include "gcrt/recomp.h"
++#include "gcrt/runtime.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace {
++constexpr std::uint32_t kText = 0x80003100u, kSrr0 = 26, kSrr1 = 27;
++unsigned failures = 0;
++void check(bool ok, const char* what) {
++    if (ok) return;
++    std::printf("FAIL %s\n", what);
++    ++failures;
++}
++bool is_nop(const dolw::Words& code) {
++    gcr::Image image;
++    std::string error;
++    if (!image.load_dol_bytes(dolw::image(kText, code, 0x80010000u, {0, 0, 0, 0}), error)) return false;
++    const auto* native = gcr::native_for(image, kText, kText + static_cast<std::uint32_t>(code.size()) * 4);
++    return native && !std::strcmp(native->name, "Nop");
++}
++bool returns(std::uint32_t srr0, std::uint32_t srr1) {
++    std::fflush(stdout);
++    const pid_t child = fork();
++    if (!child) {
++        gc_ctx c{};
++        c.mem = gc_mem;
++        gc_mtspr(&c, kSrr0, srr0);
++        gc_mtspr(&c, kSrr1, srr1);
++        gc_rfi(&c, kText + 20);
++        _exit(0);
++    }
++    int status = 1;
++    return waitpid(child, &status, 0) == child && status == 0;
++}
++} // namespace
++
++int main() {
++    // clrlwi r3; mtsrr0 r3; mfmsr r3; rlwinm r3; mtsrr1 r3; rfi
++    dolw::Words code = {0x546300BEu, 0x7C7A03A6u, 0x7C6000A6u, 0x54630732u, 0x7C7B03A6u, 0x4C000064u};
++    check(is_nop(code), "RealMode");
++    code.push_back(0x60000000u);
++    check(is_nop(code), "RealMode with a nop after its rfi");
++    code.back() = 0x4E800020u;
++    check(!is_nop(code), "other code after the rfi");
++
++    if (!gcrt::memory_init()) return 1;
++    gcrt::cpu_init({});
++    for (std::uint32_t k = 0; k < 6; ++k) gcrt::write32(kText + 4 * k, code[k]);
++    check(returns(0x0032FC00u, 0x00003002u), "an unknown RealMode returns to its caller");
++    check(!returns(0x80005000u, 0x00009032u), "an unknown context switch still stops");
++    check(!returns(0x00100001u, 0x00009032u), "an unknown context switch to a resume token still stops");
++    std::printf("%u failures\n", failures);
++    return failures != 0;
++}
+diff --git a/tests/vi_pan_run.cpp b/tests/vi_pan_run.cpp
+new file mode 100644
+index 0000000..91033b7
+--- /dev/null
++++ b/tests/vi_pan_run.cpp
+@@ -0,0 +1,91 @@
++// VI finds the copied XFB when VIConfigurePan makes it start inside one, as Animal Crossing does after its logo.
++#include "gcrt/devices.hpp"
++#include "gcrt/gx.hpp"
++#include "gcrt/gx_starlet.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/runtime.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++
++namespace {
++constexpr std::uint32_t kFirst = 0x00200000u, kStride = 1280, kSecond = kFirst + 480 * kStride;
++unsigned failures = 0;
++std::uint32_t vi_address = 0;
++
++void bp(std::uint32_t value) {
++    gcrt::write8(0xCC008000u, 0x61);
++    for (int shift = 24; shift >= 0; shift -= 8) gcrt::write8(0xCC008000u, value >> shift & 0xFF);
++}
++void display_copy(std::uint32_t xfb) {
++    bp(0x4B000000u | xfb >> 5);
++    bp(0x52004000u);
++}
++// setFbbRegs in the SDK's vi.c
++void vi_shows(std::uint32_t address) {
++    const bool shifted = address >= 0x01000000u;
++    if (shifted) address >>= 5;
++    gcrt::write16(0xCC00201Cu, (shifted ? 0x1000u : 0u) | address >> 16);
++    gcrt::write16(0xCC00201Eu, address & 0xFFFF);
++    vi_address = ~0u;
++    for (int i = 0; i < 4000 && vi_address == ~0u; ++i) {
++        gcrt::advance_virtual_time(gcrt::now_ns() + 10000); // a line takes 64 us
++        gcrt::run_due_events();
++    }
++}
++void check(std::uint32_t address, std::uint32_t expected, const char* what) {
++    vi_shows(address);
++    int width = 0, height = 0;
++    std::size_t stride = 0;
++    const std::uint32_t xfb = gcrt::shown_xfb(vi_address);
++    const bool known = gcrt::xfb_info(xfb, width, height, stride);
++    if (vi_address != address || known != (expected != 0) ||
++        (known && (xfb != expected || width != 640 || height != 480 || stride != kStride))) {
++        std::printf("FAIL %s: VI %08x shows %08x (%dx%d)\n", what, vi_address, xfb, width, height);
++        ++failures;
++    }
++}
++} // namespace
++
++int main() {
++    if (!gcrt::memory_init()) return 1;
++    gcrt::io_init();
++    gcrt::virtual_time = true;
++
++    const std::unique_ptr<gcrt::GxBackend> backend(gcrt::starlet_backend(nullptr, {}));
++    gcrt::gx_init(backend.get(), true);
++    gcrt::write32(0xCC00300Cu, 0x00100000u);
++    gcrt::write32(0xCC003010u, 0x00110000u - 32);
++    gcrt::write32(0xCC003014u, 0x00100000u);
++    const auto cp_pair = [](std::uint32_t lo, std::uint32_t value) {
++        gcrt::write16(0xCC000000u + lo, value & 0xFFFF);
++        gcrt::write16(0xCC000002u + lo, value >> 16);
++    };
++    cp_pair(0x20, 0x00100000u);
++    cp_pair(0x24, 0x00110000u - 32);
++    cp_pair(0x34, 0x00100000u);
++    cp_pair(0x38, 0x00100000u);
++    gcrt::write16(0xCC000002u, 0x11); // GP read and link enabled
++    for (std::uint32_t value :
++         {0x43000000u, 0x49000000u, 0x4A077E7Fu, 0x4D000028u, 0x4E000100u, 0x53595000u, 0x54000015u})
++        bp(value);
++    display_copy(kFirst);
++    display_copy(kSecond);
++    for (int i = 0; i < 32; ++i) gcrt::write8(0xCC008000u, 0);
++    gcrt::gx_drain();
++
++    gcrt::vi_init([](std::uint32_t framebuffer, std::uint64_t) { vi_address = framebuffer; });
++    gcrt::write16(0xCC002030u, 0x1001);
++    constexpr std::uint32_t kPan = 6 * kStride + 32; // VIConfigurePan(20, 6, 598, 464)
++    check(kFirst, kFirst, "first XFB");
++    check(kSecond, kSecond, "second XFB, which starts where the first ends");
++    check(kFirst + kPan, kFirst, "first XFB, panned");
++    check(kSecond + kPan, kSecond, "second XFB, panned");
++    check(kFirst - 32, 0, "below every XFB");
++    check(kSecond + 480 * kStride, 0, "past every XFB");
++
++    if (failures) return 1;
++    std::printf("vi pan: ok\n");
++    return 0;
++}
