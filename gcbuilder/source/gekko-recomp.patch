@@ -1,3 +1,423 @@
+diff --git a/README.md b/README.md
+index 38be026..c45f427 100644
+--- a/README.md
++++ b/README.md
+@@ -114,6 +114,9 @@ python3 -I tools/layout.py blocks.txt level1.txt level2.txt > layout.list
+ A new or changed file makes the device translate the game again at the next start. A file that does not fit
+ the game is left out, and the log says why. `gcbe --layout layout.list` reports the same as an error.
+ 
++With `GameInfo::learn_layout` the device makes a layout of its own while the game is played (`backend/hot_code.cpp`), for games without
++a `layout.list`. It covers the main executable, not REL modules.
++
+ ## Sources
+ 
+ - Instruction behaviour: the PowerPC architecture and the 750CL manual (paired singles and
+diff --git a/backend/hot_code.cpp b/backend/hot_code.cpp
+new file mode 100644
+index 0000000..2bfaddc
+--- /dev/null
++++ b/backend/hot_code.cpp
+@@ -0,0 +1,400 @@
++#include "gcbe/hot_code.hpp"
++
++#include "gcbe/blob.h"
++#include "gcrt/runtime.hpp"
++#include "gcrt/sampler.hpp"
++#include "program.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <csignal>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <link.h>
++#include <map>
++#include <string>
++#include <sys/syscall.h>
++#include <thread>
++#include <ucontext.h>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++namespace gcbe {
++namespace {
++
++using Counts = std::map<std::uint32_t, std::uint64_t>; // samples by branch target
++
++// Of 4 ms of processor time each, the shortest the kernel does at 250 Hz. Every renewal costs the player one more translation.
++constexpr std::uint64_t kFirst = 45000, kRenew = 6, kEnough = 1500000;
++constexpr long kPeriodNs = 4000000;
++
++struct MapEntry {
++    std::uint32_t offset, pc;
++};
++std::vector<MapEntry> code_map;
++std::vector<gc_func_entry> functions; // by guest address
++std::string base_path;
++std::uint64_t hash = 0;
++std::uintptr_t code = 0, code_end = 0;
++Counts counts;
++std::uint64_t total = 0;
++
++// A place is a function of the game's executable, a kernel call, or 256 bytes of anything else.
++constexpr std::uint64_t kFunction = 1ull << 62, kCall = 1ull << 63;
++
++// One for each sampled thread. The first is the guest's.
++constexpr std::uint32_t kRing = 8192;
++struct Thread {
++    const char* name = "";
++    timer_t timer{};
++    std::atomic<bool> running{false};
++    struct Sample {
++        std::uintptr_t pc;
++        std::uint64_t call; // the place of a kernel call, or 0
++    } ring[kRing];
++    std::atomic<std::uint32_t> written{0};
++    std::uint32_t read_up_to = 0;
++    std::unordered_map<std::uint64_t, std::uint64_t> seen; // in this minute, by place
++};
++constexpr std::size_t kThreads = 3;
++Thread threads[kThreads];
++std::atomic<std::size_t> others{0};
++bool learning = false;
++std::atomic<bool> saving{false};
++std::uint64_t saved_at = 0;
++
++void on_tick(int, siginfo_t* info, void* context) {
++    if (info->si_code != SI_TIMER || std::size_t(info->si_value.sival_int) >= kThreads) return;
++    Thread& t = threads[info->si_value.sival_int];
++    const std::uint32_t n = t.written.load(std::memory_order_relaxed);
++    const auto& regs = static_cast<ucontext_t*>(context)->uc_mcontext;
++    constexpr std::uint32_t kSvc = 0xD4000001;
++    std::uint64_t call = 0;
++    // Time in the kernel ends with the signal, right behind the instruction that called it.
++    if (regs.pc % 4096 >= 4 && *reinterpret_cast<const std::uint32_t*>(regs.pc - 4) == kSvc)
++        call = kCall | (regs.regs[8] == SYS_ioctl ? (regs.regs[1] & 0xFFFFFFFF) << 16 : 0) | (regs.regs[8] & 0xFFFF);
++    t.ring[n % kRing] = {regs.pc, call};
++    t.written.store(n + 1, std::memory_order_release);
++}
++
++// The calling thread, by its processor time.
++bool sample_thread(std::size_t index, const char* name) {
++    struct sigaction action {};
++    action.sa_sigaction = on_tick;
++    action.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
++    sigaction(SIGPROF, &action, nullptr);
++    sigevent event{};
++    event.sigev_notify = SIGEV_THREAD_ID;
++    event.sigev_signo = SIGPROF;
++    event.sigev_value.sival_int = static_cast<int>(index);
++#ifndef sigev_notify_thread_id
++#define sigev_notify_thread_id _sigev_un._tid
++#endif
++    event.sigev_notify_thread_id = static_cast<pid_t>(syscall(SYS_gettid));
++    Thread& t = threads[index];
++    t.name = name;
++    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &event, &t.timer) != 0) return false;
++    const itimerspec every{{0, kPeriodNs}, {0, kPeriodNs}};
++    if (timer_settime(t.timer, 0, &every, nullptr) != 0) {
++        timer_delete(t.timer);
++        return false;
++    }
++    return t.running = true;
++}
++
++bool read_counts(const std::string& path, std::uint64_t dol, Counts& into, std::uint64_t& sum) {
++    std::ifstream file(path);
++    std::string word;
++    std::uint64_t made_for = 0, n = 0;
++    std::uint32_t pc = 0;
++    if (!(file >> word >> std::hex >> made_for) || word != "dol" || made_for != dol) return false;
++    while (file >> std::hex >> pc >> std::dec >> n) {
++        into[pc] += n;
++        sum += n;
++    }
++    return true;
++}
++
++bool replace_file(const std::string& path, const std::string& text) {
++    const std::string temp = path + ".tmp";
++    std::FILE* f = std::fopen(temp.c_str(), "w");
++    if (!f) return false;
++    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
++    return std::fclose(f) == 0 && ok && std::rename(temp.c_str(), path.c_str()) == 0;
++}
++
++std::string header(std::uint64_t dol) {
++    char line[32];
++    std::snprintf(line, sizeof line, "dol %llx", static_cast<unsigned long long>(dol));
++    return line;
++}
++
++const gc_func_entry* function_of(const std::vector<gc_func_entry>& list, std::uint32_t pc) {
++    auto it = std::upper_bound(list.begin(), list.end(), pc,
++                               [](std::uint32_t a, const gc_func_entry& f) { return a < f.start; });
++    return it == list.begin() || pc >= std::prev(it)->end ? nullptr : &*std::prev(it);
++}
++
++// The first entry says which translation the others describe.
++std::vector<MapEntry> read_map(const std::string& path) {
++    std::ifstream file(path, std::ios::binary);
++    const std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
++    std::vector<MapEntry> map(bytes.size() / sizeof(MapEntry));
++    std::copy_n(bytes.data(), map.size() * sizeof(MapEntry), reinterpret_cast<char*>(map.data()));
++    return map;
++}
++
++bool describes(const std::vector<MapEntry>& map, const gcbe_program* program) {
++    std::uintptr_t from = 0, to = 0;
++    gcbe_code_range(program, &from, &to);
++    const unsigned count = gcbe_function_count(program);
++    std::uint32_t sum = 2166136261u;
++    for (unsigned n = 0; n < count; ++n)
++        sum = (sum ^
++               static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(gcbe_functions(program)[n].func) - from)) *
++              16777619u;
++    return !map.empty() && map[0].offset == sum && map[0].pc == count;
++}
++
++bool read_functions(const std::string& path, std::uint64_t dol, std::vector<gc_func_entry>& list) {
++    std::ifstream file(path, std::ios::binary);
++    gcbe_header h{};
++    if (!file.read(reinterpret_cast<char*>(&h), sizeof h) || h.magic != GCBE_MAGIC || h.version != GCBE_VERSION ||
++        h.dol_hash != dol || h.function_count > 1u << 20)
++        return false;
++    std::vector<gcbe_function> table(h.function_count);
++    file.seekg(h.functions_offset);
++    if (!file.read(reinterpret_cast<char*>(table.data()), static_cast<std::streamsize>(table.size() * sizeof table[0])))
++        return false;
++    for (const gcbe_function& f : table) list.push_back({f.start, f.end, nullptr});
++    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
++    return true;
++}
++
++struct Library {
++    std::uintptr_t from, to, base;
++    std::string name;
++};
++
++std::vector<Library> libraries() {
++    std::vector<Library> list;
++    dl_iterate_phdr(
++        [](dl_phdr_info* info, std::size_t, void* into) {
++            const char* file = info->dlpi_name ? std::strrchr(info->dlpi_name, '/') : nullptr;
++            // The program itself comes first, without a name.
++            auto& out = *static_cast<std::vector<Library>*>(into);
++            const std::string name = out.empty() ? "app" : file ? file + 1 : "system";
++            for (int i = 0; i < info->dlpi_phnum; ++i) {
++                const auto& part = info->dlpi_phdr[i];
++                const std::uintptr_t from = info->dlpi_addr + part.p_vaddr;
++                if (part.p_type == PT_LOAD && part.p_flags & PF_X)
++                    out.push_back({from, from + part.p_memsz, info->dlpi_addr, name});
++            }
++            return 0;
++        },
++        &list);
++    return list;
++}
++
++void log_hottest(const Thread& t, const std::vector<Library>& list) {
++    std::uint64_t all = 0;
++    std::map<std::string, std::uint64_t> parts;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> order;
++    const auto library = [&](std::uintptr_t pc) {
++        return std::find_if(list.begin(), list.end(),
++                            [&](const Library& l) { return pc + 255 >= l.from && pc < l.to; });
++    };
++    for (const auto& [place, n] : t.seen) {
++        all += n;
++        order.push_back({n, place});
++        if (place & kCall) parts["kernel"] += n;
++        else if (place & kFunction) parts["game"] += n;
++        else if (const auto l = library(place); l != list.end()) parts[l->name] += n;
++        else parts["modules"] += n;
++    }
++    if (!all) return;
++    const std::size_t shown = std::min<std::size_t>(40, order.size());
++    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(shown), order.end(), std::greater<>());
++    std::string line;
++    const auto add = [&](const std::string& name, std::uint64_t n) {
++        char share[16];
++        std::snprintf(share, sizeof share, " %.1f%%", 100.0 * double(n) / double(all));
++        line += ' ' + name + share;
++    };
++    for (const auto& [name, n] : parts) add(name, n);
++    line += ';';
++    for (std::size_t i = 0; i < shown; ++i) {
++        const auto [n, place] = order[i];
++        char name[80];
++        const auto number = static_cast<unsigned>(place & 0xFFFF), request = static_cast<unsigned>(place >> 16);
++        if (place & kCall && number == SYS_ioctl) std::snprintf(name, sizeof name, "ioctl:%x", request);
++        else if (place & kCall) std::snprintf(name, sizeof name, "syscall:%u", number);
++        else if (place & kFunction) std::snprintf(name, sizeof name, "%x", static_cast<unsigned>(place));
++        else if (const auto l = library(place); l != list.end())
++            std::snprintf(name, sizeof name, "%.48s+%x", l->name.c_str(),
++                          static_cast<unsigned>(place - (l->base & ~std::uintptr_t{255})));
++        else std::snprintf(name, sizeof name, "%x", gcrt::guest_function(reinterpret_cast<void*>(place + 128)));
++        add(name, n);
++    }
++    gcrt::log("hot: %s thread, %llu samples:%s\n", t.name, static_cast<unsigned long long>(all), line.c_str());
++}
++
++// Of the translated code. 0 where the kernel does not say.
++unsigned long long huge_kb() {
++    std::ifstream maps("/proc/self/smaps");
++    std::string line;
++    unsigned long long from = 0, to = 0, kb = 0, sum = 0;
++    bool ours = false;
++    while (std::getline(maps, line)) {
++        if (std::sscanf(line.c_str(), "%llx-%llx ", &from, &to) == 2) ours = from >= code && to <= code_end;
++        else if (ours && std::sscanf(line.c_str(), "AnonHugePages: %llu", &kb) == 1) sum += kb;
++    }
++    return sum;
++}
++
++void collect_guest(std::uintptr_t pc) {
++    Thread& t = threads[0];
++    if (pc < code || pc >= code_end) {
++        ++t.seen[pc & ~std::uintptr_t{255}];
++        return;
++    }
++    auto at = std::upper_bound(code_map.begin(), code_map.end(), pc - code,
++                               [](std::uintptr_t a, const MapEntry& e) { return a < e.offset; });
++    if (at == code_map.begin()) return; // the code all functions share
++    const std::uint32_t guest = std::prev(at)->pc;
++    if (learning) {
++        ++counts[guest];
++        ++total;
++    }
++    if (const gc_func_entry* f = function_of(functions, guest)) ++t.seen[kFunction | f->start];
++}
++
++} // namespace
++
++void hot_code_start(const std::string& base, const gcbe_program* program) {
++    code_map = read_map(base + ".map");
++    if (threads[0].running || !describes(code_map, program)) return;
++    code_map.erase(code_map.begin());
++    base_path = base;
++    hash = gcbe_dol_hash(program);
++    counts.clear();
++    total = 0;
++    read_counts(base + ".hot", hash, counts, total);
++    learning = total < kEnough;
++    functions.assign(gcbe_functions(program), gcbe_functions(program) + gcbe_function_count(program));
++    std::sort(functions.begin(), functions.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
++    gcbe_code_range(program, &code, &code_end);
++    if (!sample_thread(0, "game")) return;
++    saved_at = gcrt::now_ns();
++    gcrt::log("hot code: %llu samples so far%s; %llu of %zu KB in huge pages\n", static_cast<unsigned long long>(total),
++              learning ? "" : ", enough", huge_kb(), (code_end - code) / 1024);
++}
++
++void profile_this_thread(const char* name) {
++    const std::size_t index = 1 + others.fetch_add(1);
++    if (index < kThreads) sample_thread(index, name);
++}
++
++void hot_code_collect() {
++    if (!threads[0].running) return;
++    for (Thread& t : threads) {
++        if (!t.running) continue;
++        const std::uint32_t end = t.written.load(std::memory_order_acquire);
++        if (end - t.read_up_to > kRing) t.read_up_to = end - kRing;
++        for (; t.read_up_to != end; ++t.read_up_to) {
++            const auto [pc, call] = t.ring[t.read_up_to % kRing];
++            if (call) ++t.seen[call];
++            else if (&t == threads) collect_guest(pc);
++            else ++t.seen[pc & ~std::uintptr_t{255}];
++        }
++    }
++    const std::uint64_t now = gcrt::now_ns();
++    if (now - saved_at < 60000000000ull || saving.exchange(true)) return;
++    saved_at = now;
++    const std::vector<Library> list = libraries();
++    for (Thread& t : threads) {
++        log_hottest(t, list);
++        t.seen.clear(); // so that each line tells of its own minute
++    }
++    if (!learning) {
++        saving = false;
++        return;
++    }
++    learning = total < kEnough;
++    std::thread([learned = std::vector<std::pair<std::uint32_t, std::uint64_t>>(counts.begin(), counts.end()),
++                 path = base_path + ".hot"] {
++        std::string text = header(hash) + "\n";
++        for (const auto& [pc, n] : learned) {
++            char line[40];
++            std::snprintf(line, sizeof line, "%x %llu\n", pc, static_cast<unsigned long long>(n));
++            text += line;
++        }
++        replace_file(path, text);
++        saving = false;
++    }).detach();
++}
++
++std::string hot_code_layout(const std::string& base, const std::vector<std::uint8_t>& dol) {
++    const std::uint64_t dol_hash = gcr::fnv1a(dol);
++    const std::string path = base + ".layout";
++    std::uint64_t used = 0;
++    {
++        std::ifstream old(path);
++        std::string word, samples;
++        std::uint64_t made_for = 0;
++        if (!(old >> word >> std::hex >> made_for >> samples >> std::dec >> used) || made_for != dol_hash) used = 0;
++    }
++    const std::string have = used ? path : std::string();
++    Counts learned;
++    std::uint64_t sum = 0;
++    if (!read_counts(base + ".hot", dol_hash, learned, sum)) return have;
++    if (sum < kFirst || (used && sum < used * kRenew && !(sum >= kEnough && used < kEnough))) return have;
++
++    std::vector<std::uint32_t> starts; // of every block
++    for (const MapEntry& e : read_map(base + ".map")) starts.push_back(e.pc);
++    if (!starts.empty()) starts.erase(starts.begin());
++    std::vector<gc_func_entry> list;
++    if (starts.empty() || !read_functions(base + ".gcbe", dol_hash, list)) return have;
++    std::sort(starts.begin(), starts.end());
++    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
++
++    // In the game's own order: measured on a race of Mario Kart: Double Dash!!, sorting by samples or by caller, as
++    // tools/layout.py can with exact counts, missed the instruction cache more often.
++    std::string text = header(dol_hash) + " samples " + std::to_string(sum) + "\n";
++    std::size_t placed = 0;
++    for (auto it = learned.begin(); it != learned.end();) {
++        const gc_func_entry* f = function_of(list, it->first);
++        if (!f) {
++            ++it;
++            continue;
++        }
++        while (it != learned.end() && it->first < f->end) ++it;
++        std::vector<std::pair<std::uint32_t, std::uint32_t>> unused;
++        for (auto b = std::lower_bound(starts.begin(), starts.end(), f->start); b != starts.end() && *b < f->end; ++b) {
++            const std::uint32_t to = std::next(b) == starts.end() ? f->end : std::min(*std::next(b), f->end);
++            if (*b == f->start || learned.count(*b)) continue;
++            if (!unused.empty() && unused.back().second == *b) unused.back().second = to;
++            else unused.push_back({*b, to});
++        }
++        char part[40];
++        std::snprintf(part, sizeof part, "%x", f->start);
++        text += part;
++        for (const auto& [from, to] : unused) {
++            std::snprintf(part, sizeof part, " %x-%x", from, to);
++            text += part;
++        }
++        text += '\n';
++        ++placed;
++    }
++    if (!replace_file(path, text)) return have;
++    gcrt::log("hot code: %zu functions placed together, from %llu samples\n", placed,
++              static_cast<unsigned long long>(sum));
++    return path;
++}
++
++} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
 index ad423d9..1b1988f 100644
 --- a/backend/include/gcbe/blob.h
@@ -11,8 +431,169 @@ index ad423d9..1b1988f 100644
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
+diff --git a/backend/include/gcbe/hot_code.hpp b/backend/include/gcbe/hot_code.hpp
+new file mode 100644
+index 0000000..e91df1e
+--- /dev/null
++++ b/backend/include/gcbe/hot_code.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "gcbe/loader.h"
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace gcbe {
++
++// Learns, while a game is played, where its translated code spends the processor's time, and makes a layout
++// (Layout in recompiler/a64_backend.hpp) of it. base.map comes with the translation (Options::map), base.hot keeps the
++// counts, base.layout is the result.
++
++// Guest thread: samples it by its processor time from now on. Does nothing without a base.map of this translation.
++void hot_code_start(const std::string& base, const gcbe_program*);
++// The calling thread too, for the log only.
++void profile_this_thread(const char* name);
++// Guest thread, now and then: counts the new samples. Once a minute they are written and the busiest places logged.
++void hot_code_collect();
++// Before a translation: base.layout, made or renewed when enough was learned since; empty when there is none yet.
++std::string hot_code_layout(const std::string& base, const std::vector<std::uint8_t>& dol);
++
++} // namespace gcbe
+diff --git a/backend/include/gcbe/loader.h b/backend/include/gcbe/loader.h
+index 5f69ed5..7fb181c 100644
+--- a/backend/include/gcbe/loader.h
++++ b/backend/include/gcbe/loader.h
+@@ -19,6 +19,8 @@ const gc_func_entry* gcbe_functions(const gcbe_program*);
+ /* Code of functions that lies apart from their entry point, for sampler_add_functions. */
+ unsigned gcbe_part_count(const gcbe_program*);
+ const gc_func_entry* gcbe_parts(const gcbe_program*);
++/* Where the code is in memory. */
++void gcbe_code_range(const gcbe_program*, uintptr_t* from, uintptr_t* to);
+ uint64_t gcbe_dol_hash(const gcbe_program*);
+ uint32_t gcbe_flags(const gcbe_program*);
+ void gcbe_dol_sha1(const gcbe_program*, uint8_t out[20]);
+diff --git a/backend/loader.cpp b/backend/loader.cpp
+index 6af3a75..e761104 100644
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -138,6 +138,7 @@ struct Region {
+     std::size_t size;
+     std::uint8_t* stubs;
+     std::size_t room, used;
++    std::size_t unit; // changing the protection of less would split a huge page
+     Region* next;
+ };
+ std::atomic<Region*> regions{nullptr}; // images are never unmapped
+@@ -206,7 +207,7 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
+     sys_icache_invalidate(stub, kStub);
+     sys_icache_invalidate(pc, 4);
+ #else
+-    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
++    const std::uintptr_t page = region->unit;
+     auto protect = [&](std::uint8_t* at, int protection) {
+         return mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(at) & ~(page - 1)), page,
+                         protection) == 0;
+@@ -233,12 +234,27 @@ bool on_fault(void* context) {
+     return patch_access(reinterpret_cast<std::uint8_t*>(pc), x);
+ }
+ 
++#ifndef __APPLE__
++// Translated code is a few MB run from end to end, more than the TLB reaches in small pages. Without a huge page free,
++// or on a kernel without them, the kernel gives small ones.
++constexpr std::size_t kHugePage = std::size_t{2} << 20;
++void* map_huge(std::size_t size) {
++    void* raw = mmap(nullptr, size + kHugePage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (raw == MAP_FAILED) return raw;
++    const auto from = reinterpret_cast<std::uintptr_t>(raw), at = (from + kHugePage - 1) & ~(kHugePage - 1);
++    if (at > from) munmap(raw, at - from);
++    if (const std::size_t rest = from + kHugePage - at) munmap(reinterpret_cast<void*>(at + size), rest);
++    madvise(reinterpret_cast<void*>(at), size, MADV_HUGEPAGE);
++    return reinterpret_cast<void*>(at);
++}
++#endif
++
+ std::size_t stub_room(std::size_t code_size) { return std::min(kStubs, code_size / 4); }
+ 
+-void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs) {
++void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs, std::size_t unit) {
+     gcrt::access_fault = on_fault;
+     gcrt::install_fault_handler();
+-    regions.store(new Region{code, size, stubs, stub_room(size), 0, regions.load(std::memory_order_relaxed)},
++    regions.store(new Region{code, size, stubs, stub_room(size), 0, unit, regions.load(std::memory_order_relaxed)},
+                   std::memory_order_release);
+ }
+ 
+@@ -356,13 +372,18 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+         }
+         imports.push_back(a);
+     }
+-    std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++    auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     const std::size_t code_pages = (h.code_size + page - 1) / page * page;
+-    const std::size_t mapped = code_pages + stub_room(h.code_size) * kStub;
++    std::size_t mapped = code_pages + stub_room(h.code_size) * kStub;
+ #ifdef __APPLE__
+     void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+ #else
+-    void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (mapped >= kHugePage / 2) {
++        mapped = (mapped + kHugePage - 1) & ~(kHugePage - 1);
++        page = kHugePage;
++    }
++    void* mem = page == kHugePage ? map_huge(mapped)
++                                  : mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+ #endif
+     if (mem == MAP_FAILED) {
+         fail(error, error_size, "cannot map memory for translated code");
+@@ -394,7 +415,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+     }
+     __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + h.code_size));
+ #endif
+-    watch_accesses(code, h.code_size, code + code_pages);
++    watch_accesses(code, h.code_size, code + code_pages, page);
+     auto* p = new gcbe_program;
+     p->code = code;
+     p->mapped = mapped;
+@@ -419,6 +440,10 @@ unsigned gcbe_function_count(const gcbe_program* p) { return static_cast<unsigne
+ const gc_func_entry* gcbe_functions(const gcbe_program* p) { return p->functions.data(); }
+ unsigned gcbe_part_count(const gcbe_program* p) { return static_cast<unsigned>(p->parts.size()); }
+ const gc_func_entry* gcbe_parts(const gcbe_program* p) { return p->parts.data(); }
++void gcbe_code_range(const gcbe_program* p, uintptr_t* from, uintptr_t* to) {
++    *from = reinterpret_cast<std::uintptr_t>(p->code);
++    *to = *from + p->mapped;
++}
+ uint64_t gcbe_dol_hash(const gcbe_program* p) { return p->dol_hash; }
+ uint32_t gcbe_flags(const gcbe_program* p) { return p->flags; }
+ void gcbe_dol_sha1(const gcbe_program* p, uint8_t out[20]) { std::memcpy(out, p->dol_sha1, 20); }
+diff --git a/cmake/gcbe.cmake b/cmake/gcbe.cmake
+index 9af98e2..0adb237 100644
+--- a/cmake/gcbe.cmake
++++ b/cmake/gcbe.cmake
+@@ -23,7 +23,8 @@ add_library(gcbe_loader STATIC ${gcbe_root}/backend/loader.cpp)
+ target_include_directories(gcbe_loader PUBLIC ${gcbe_root}/backend/include)
+ target_link_libraries(gcbe_loader PUBLIC gcrt ${CMAKE_DL_LIBS})
+ 
+-add_library(gcbe_modules STATIC ${gcbe_root}/backend/modules.cpp ${gcbe_root}/backend/module_linker.cpp)
++add_library(gcbe_modules STATIC ${gcbe_root}/backend/modules.cpp ${gcbe_root}/backend/module_linker.cpp
++    ${gcbe_root}/backend/hot_code.cpp)
+ target_link_libraries(gcbe_modules PUBLIC gcbe_loader gcbe_translator)
+ 
+ add_executable(gc-headless-gcbe ${gcbe_root}/tools/headless.cpp)
+@@ -132,6 +133,10 @@ if(GC_TESTS)
+     add_executable(gc-layout-fallback ${gcbe_root}/tests/layout_fallback_run.cpp)
+     target_link_libraries(gc-layout-fallback PRIVATE gcbe_translator)
+     add_test(NAME layout_fallback COMMAND gc-layout-fallback "${CMAKE_CURRENT_BINARY_DIR}/layout-fallback")
++    add_executable(gc-hot-code ${gcbe_root}/tests/hot_code_run.cpp)
++    target_link_libraries(gc-hot-code PRIVATE gcbe_modules)
++    set_target_properties(gc-hot-code PROPERTIES ENABLE_EXPORTS ON)
++    add_test(NAME hot_code COMMAND gc-hot-code "${CMAKE_CURRENT_BINARY_DIR}/hot-code")
+     find_package(Python3 COMPONENTS Interpreter)
+     if(Python3_FOUND)
+         add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..9eaea6e 100644
+index a491a07..5bf4956 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -24,7 +605,7 @@ index a491a07..9eaea6e 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,38 @@ struct GameInfo {
+@@ -26,18 +28,42 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
@@ -47,6 +628,10 @@ index a491a07..9eaea6e 100644
 +    // For a program that plays several games: this game's layout.list and programs.list. Empty takes the files of those
 +    // names beside the executable.
 +    std::string layout = {}, program_list = {};
++    // Learns a layout while the game is played (gcbe/hot_code.hpp), and logs the busiest functions. Without another
++    // layout a later start translates with it.
++    bool learn_layout = false;
++    unsigned draw_skip = 0; // StarletOptions::draw_skip
  };
  
 +// Translates the disc's executable to cache/<ID>.gcbe, as run_frontend would at the first launch. progress is called
@@ -64,10 +649,18 @@ index a491a07..9eaea6e 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..fd3f5f5 100644
+index c582959..96b4298 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
-@@ -12,6 +12,7 @@
+@@ -1,6 +1,7 @@
+ #include "gcrt/frontend.hpp"
+ 
+ #include "gcrt/bytes.hpp"
++#include "gcrt/counters.hpp"
+ #include "gcrt/devices.hpp"
+ #include "gcrt/gcrt.hpp"
+ #include "gcrt/gx_starlet.hpp"
+@@ -12,6 +13,7 @@
  #include <GLES3/gl31.h>
  #include <starlet/disc/image.hpp>
  #include <starlet/gx/gles/renderer.hpp>
@@ -75,7 +668,15 @@ index c582959..fd3f5f5 100644
  #include <starlet/host/audio_output.hpp>
  #include <starlet/host/controllers.hpp>
  #include <starlet/host/pad.hpp>
-@@ -697,9 +698,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -23,6 +25,7 @@
+ #include "../../tools/nav.hpp"
+ #include "a64_translate.hpp"
+ #include "gcbe/blob.h"
++#include "gcbe/hot_code.hpp"
+ #include "gcbe/loader.h"
+ #include "gcbe/modules.hpp"
+ #include "module_entries.hpp"
+@@ -697,9 +700,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -89,19 +690,27 @@ index c582959..fd3f5f5 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,9 +721,9 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +723,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
 -    request.layout = shipped_file("layout.list");
 +    request.layout = game.layout.empty() ? shipped_file("layout.list") : game.layout;
++    const std::string base = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6);
++    if (game.learn_layout) {
++        if (request.layout.empty()) request.layout = gcbe::hot_code_layout(base, dol);
++        request.options.map = base + ".map";
++    }
      gcbe::source_sha1(dol, request, sha1);
 -    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
-+    path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
-     const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
+-    const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
++    path = base + ".gcbe";
++    const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED) &&
++                        (request.options.map.empty() || access(request.options.map.c_str(), F_OK) == 0);
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
-@@ -765,8 +767,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+     if (!cached) {
+@@ -765,8 +775,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -111,12 +720,14 @@ index c582959..fd3f5f5 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +781,17 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +789,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
 +    return true;
 +}
++
++std::function<void()> learn_hot_code; // on the guest thread, once the game runs
 +
 +bool translated_program(SDL_Window* window, const GameInfo& game, const std::string& disc_path,
 +                        const std::string& cache, Program& program, bool& translated, std::string& error) {
@@ -129,7 +740,16 @@ index c582959..fd3f5f5 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -798,8 +810,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +809,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+         return false;
+     }
+     if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
++    if (game.learn_layout)
++        learn_hot_code = [loaded, base = path.substr(0, path.rfind('.'))] { gcbe::hot_code_start(base, loaded); };
+     program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
+     sampler_add_functions(program.functions, program.count);
+     sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
+@@ -798,8 +822,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  // threads inherit the priority, so call it once the others exist.
  void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
@@ -174,7 +794,7 @@ index c582959..fd3f5f5 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +928,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +940,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -182,7 +802,7 @@ index c582959..fd3f5f5 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +948,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +960,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -207,7 +827,7 @@ index c582959..fd3f5f5 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +984,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +996,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -217,7 +837,7 @@ index c582959..fd3f5f5 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,7 +995,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,23 +1007,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -225,12 +845,59 @@ index c582959..fd3f5f5 100644
 +    gx.merge_primitives = !game.plain_draws;
      gx.skip_draws = no_draw;
      gx.draw_rate = draw_rate;
++    gx.draw_skip = game.draw_skip;
      if (draw_rate) log("GX: at most %u frames drawn per second\n", draw_rate);
-@@ -1030,13 +1080,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     static TimedBackend backend(starlet_backend(&adapter, gx));
+     // GCRT_GX_INLINE=1 decodes on the guest thread, GCRT_GL_INLINE=1 makes the GL calls there or on the GX thread.
+     const bool gx_thread = !std::getenv("GCRT_GX_INLINE");
++    [[maybe_unused]] const bool learns = game.learn_layout && !profile;
+     const bool present_thread =
+         game.present_thread && !std::getenv("GCRT_GL_INLINE") && !std::getenv("GCRT_PRESENT_INLINE");
+     const SDL_GLContext presenter = present_thread ? display.presenter() : nullptr;
+-    auto submission = [&display, &game, presenter] {
++    auto submission = [&display, &game, presenter, learns] {
+         if (std::getenv("GCRT_GL_INLINE")) return;
+         if (presenter)
+             renderer.start_presentation([&display, presenter] { SDL_GL_MakeCurrent(display.window, presenter); },
+                                         [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
+         renderer.start_submission([] {},
+-                                  [&display, &game, presenter] {
++                                  [&display, &game, presenter, learns] {
+                                       if (presenter) display.bind_without_window();
+                                       else SDL_GL_MakeCurrent(display.window, display.gl);
+ #ifdef PORT_HAS_OVERLAY
+@@ -971,6 +1035,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                                           gl_pthread = pthread_self();
+                                           pthread_getcpuclockid(gl_pthread, &gl_clock);
+                                           gl_known = true;
++                                          counters_start("GL");
++#ifdef GCRT_WITH_GCBE
++                                          if (learns) gcbe::profile_this_thread("GL");
++#endif
+                                       }
+                                   },
+                                   [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
+@@ -1027,16 +1095,29 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         if (static bool raised = false; !raised) {
+             raised = true;
+             raise_guest_priority();
++            counters_start("game");
++            if (gx_thread) gx_post([] { counters_start("GX"); });
++#ifdef GCRT_WITH_GCBE
++            if (learns && learn_hot_code) {
++                learn_hot_code();
++                if (gx_thread) gx_post([] { gcbe::profile_this_thread("GX"); });
++            }
++#endif
          }
          poll_quit();
          pads.update();
-+        if (field % 60 == 0) follow_console_clock();
++        if (field % 60 == 0) {
++            follow_console_clock();
++#ifdef GCRT_WITH_GCBE
++            gcbe::hot_code_collect();
++#endif
++        }
          if (game.retrace) game.retrace(field);
          gx_flush();
          if (!capture.empty() && field % capture_every == 0) {
@@ -242,7 +909,7 @@ index c582959..fd3f5f5 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1135,6 +1185,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1216,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -251,14 +918,23 @@ index c582959..fd3f5f5 100644
 +                (sync.wait_ns - last_sync.wait_ns) / 1e6 / f, (sync.waits - last_sync.waits) / f,
 +                sync.longest_wait_ns / 1e6);
 +            gx_reset_longest_wait();
++            counters_log();
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
 diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
-index 90d1a0f..8572da0 100644
+index 90d1a0f..7b06cf8 100644
 --- a/recompiler/a64_backend.cpp
 +++ b/recompiler/a64_backend.cpp
-@@ -5154,9 +5154,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -234,6 +234,7 @@ struct FunctionCode {
+     std::map<std::string, std::vector<std::uint32_t>> loads;
+     std::uint32_t entry = 0;
+     std::vector<std::uint32_t> blocks;
++    std::vector<std::pair<std::size_t, std::uint32_t>> map; // word index, guest address
+     std::size_t spilled = 0, instructions = 0, invalid = 0, spin_loops = 0;
+ };
+ 
+@@ -5154,9 +5155,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          flush(flush_here());
          a_.movx(0, xc_);
          a_.mov32(1, pc);
@@ -272,6 +948,81 @@ index 90d1a0f..8572da0 100644
          return;
      case Op::tw:
      case Op::twi: emit_trap(pc, i, op); return;
+@@ -5677,6 +5680,10 @@ bool Compiler::finish() {
+             a_.emit(0);
+         }
+     }
++    out_.map.clear();
++    if (!opt_.map.empty())
++        for (const auto& [pc, label] : labels_)
++            if (const int at = label_pos_[static_cast<std::size_t>(label)]; at >= 0) out_.map.push_back({std::size_t(at), pc});
+     for (auto& fx : fixes_) {
+         int target = label_pos_[static_cast<std::size_t>(fx.label)];
+         if (target < 0) throw std::runtime_error("unbound label");
+@@ -6237,6 +6244,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+         import_index[kImportNames[i]] = i;
+         imports.push_back(kImportNames[i]);
+     }
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> map;
+     std::vector<gcbe_reloc> relocs;
+     for (auto off : adapters.hot_slots) relocs.push_back({off, I_HOT});
+     stats = Stats{};
+@@ -6268,6 +6276,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+             function_error(functions[n], e, error);
+             return false;
+         }
++        if (!options.map.empty()) {
++            map.push_back({offset[n], functions[n].start});
++            for (const auto& [word, pc] : fc.map) map.push_back({static_cast<std::uint32_t>(address(word)), pc});
++        }
+         for (auto word : fc.entries) {
+             if (!branch(word + 1, stubs[n].first) || !branch(word + 3, stubs[n].second)) return false;
+         }
+@@ -6314,6 +6326,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+             return false;
+         }
+     }
++    if (!options.map.empty()) {
++        std::sort(map.begin(), map.end());
++        // Tells which translation it belongs to.
++        std::uint32_t sum = 2166136261u;
++        for (const std::uint32_t o : offset) sum = (sum ^ o) * 16777619u;
++        map.insert(map.begin(), {sum, static_cast<std::uint32_t>(functions.size())});
++        std::ofstream list(options.map, std::ios::binary);
++        list.write(reinterpret_cast<const char*>(map.data()), static_cast<std::streamsize>(map.size() * sizeof map[0]));
++        if (!list.flush()) {
++            error = "cannot write " + options.map;
++            return false;
++        }
++    }
+     stats.functions = functions.size();
+ 
+     stats.code_bytes = code_size;
+diff --git a/recompiler/a64_backend.hpp b/recompiler/a64_backend.hpp
+index 7919ebb..b157333 100644
+--- a/recompiler/a64_backend.hpp
++++ b/recompiler/a64_backend.hpp
+@@ -33,6 +33,8 @@ struct Options {
+     // Writes every function's blocks to this file and makes each block store its address at gc_block_log,
+     // for tools/layout.py.
+     std::string blocks;
++    // Writes where the code of each branch target ended up, for gcbe::HotCode.
++    std::string map;
+ };
+ 
+ struct Stats {
+diff --git a/recompiler/gcbe_main.cpp b/recompiler/gcbe_main.cpp
+index 9047d89..cf02079 100644
+--- a/recompiler/gcbe_main.cpp
++++ b/recompiler/gcbe_main.cpp
+@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
+         else if (a == "--config") r.config = value();
+         else if (a == "--layout") r.layout = value();
+         else if (a == "--blocks") r.options.blocks = value();
++        else if (a == "--map") r.options.map = value();
+         else if (a == "--out") r.out = value();
+         else if (a == "--virtual-time") r.options.virtual_time = true;
+         else if (a == "--exact") r.exact = true;
 diff --git a/recompiler/natives.hpp b/recompiler/natives.hpp
 index c7f5451..5f31bc4 100644
 --- a/recompiler/natives.hpp
@@ -287,6 +1038,34 @@ index c7f5451..5f31bc4 100644
      for (const auto& nat : natives()) {
          if (nat.support || nat.hook || nat.entry || nat.length != n || !native_at(image, start, nat)) continue;
          bool callees = true;
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 336d40f..35919f4 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -25,6 +25,7 @@ add_library(gcrt STATIC
+     src/natives.cpp
+     src/os.cpp
+     src/sampler.cpp
++    src/counters.cpp
+     src/si.cpp
+     src/vi.cpp
+     src/wii/boot.cpp
+diff --git a/runtime/include/gcrt/counters.hpp b/runtime/include/gcrt/counters.hpp
+new file mode 100644
+index 0000000..fed805c
+--- /dev/null
++++ b/runtime/include/gcrt/counters.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++
++namespace gcrt {
++
++// The processor's own counters for the calling thread, on Linux where the kernel allows it.
++void counters_start(const char* name);
++// One log line for each such thread, on what it did since the last call; none without counters.
++void counters_log();
++
++} // namespace gcrt
 diff --git a/runtime/include/gcrt/gx.hpp b/runtime/include/gcrt/gx.hpp
 index 84d8741..8f30cb0 100644
 --- a/runtime/include/gcrt/gx.hpp
@@ -305,22 +1084,30 @@ index 84d8741..8f30cb0 100644
  void gx_init(GxBackend*, bool threaded = false);
  void gx_draw_done();
 diff --git a/runtime/include/gcrt/gx_starlet.hpp b/runtime/include/gcrt/gx_starlet.hpp
-index b14a8a0..d00fb06 100644
+index b14a8a0..b624f33 100644
 --- a/runtime/include/gcrt/gx_starlet.hpp
 +++ b/runtime/include/gcrt/gx_starlet.hpp
-@@ -64,12 +64,14 @@ struct StarletOptions {
+@@ -60,16 +60,21 @@ struct StarletOptions {
+     // Most frames drawn per second, never two in a row. Skipped frames make no copies, so texture copies and EFB peeks
+     // are one frame old.
+     unsigned draw_rate = 0;
++    // Skips one frame in this many, whatever the time; it replaces draw_rate. 0 skips none.
++    unsigned draw_skip = 0;
+ };
  
  GxBackend* starlet_backend(GxRenderer*, StarletOptions);
  const GxStats& gx_stats();
+-// Guest thread. With a draw rate, the answer also decides whether the frame up to the next display copy draws.
 +// Any thread, while the game runs: StarletOptions::draw_rate from the next display copy on; 0 draws every frame.
 +void set_draw_rate(unsigned rate);
- // Guest thread. With a draw rate, the answer also decides whether the frame up to the next display copy draws.
++void set_draw_skip(unsigned one_in); // likewise, StarletOptions::draw_skip
++// Guest thread. While frames are skipped, the answer also decides whether the frame up to the next display copy draws.
  bool begin_draw_pass();
  // Guest thread: the next draw pass runs whatever the draw rate, for a copy the game makes only once.
  void request_draw_pass();
  bool xfb_info(std::uint32_t address, int& width, int& height, std::size_t& stride);
 -// GX thread. With a draw rate, the last drawn XFB.
-+// GX thread. The copied XFB that holds the address VI reads from, or with a draw rate the last drawn one.
++// GX thread. The copied XFB that holds the address VI reads from, or while frames are skipped the last drawn one.
  std::uint32_t shown_xfb(std::uint32_t address);
  
  } // namespace gcrt
@@ -340,6 +1127,90 @@ index 7602cc9..fd261ba 100644
  std::uint64_t ns_to_ticks(std::uint64_t);
  std::uint64_t ticks_to_ns(std::uint64_t);
  // fn runs on the guest thread, at a safepoint at or after the given time.
+diff --git a/runtime/src/counters.cpp b/runtime/src/counters.cpp
+new file mode 100644
+index 0000000..fd4e813
+--- /dev/null
++++ b/runtime/src/counters.cpp
+@@ -0,0 +1,78 @@
++#include "gcrt/counters.hpp"
++
++#include "gcrt/runtime.hpp"
++
++#include <array>
++#include <cstring>
++#include <mutex>
++#include <vector>
++#ifdef __linux__
++#include <linux/perf_event.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++namespace gcrt {
++#ifdef __linux__
++namespace {
++// Event numbers of the Arm architecture's performance monitors (PMUv3).
++struct Event {
++    unsigned number;
++    int file = -1;
++    std::uint64_t last = 0;
++};
++enum { kCycles, kInstructions, kCodeMiss, kDataMiss, kCodeWalk, kDataWalk, kMemory, kNoCode, kNoData, kEvents };
++struct Counted {
++    const char* name;
++    std::array<Event, kEvents> events{{{0x11}, {0x08}, {0x01}, {0x03}, {0x35}, {0x34}, {0x37}, {0x23}, {0x24}}};
++};
++std::mutex mutex;
++std::vector<Counted> threads;
++
++// The chip counts fewer events at a time than these, so the kernel takes turns and the counts are scaled up.
++double since_last(Event& e) {
++    std::uint64_t value[3]{}; // count, time enabled, time running
++    if (e.file < 0 || read(e.file, value, sizeof value) != sizeof value || !value[2]) return 0;
++    const auto scaled = static_cast<std::uint64_t>(double(value[0]) * double(value[1]) / double(value[2]));
++    const std::uint64_t before = e.last;
++    e.last = scaled;
++    return scaled > before ? double(scaled - before) : 0;
++}
++} // namespace
++
++void counters_start([[maybe_unused]] const char* name) {
++#ifdef __aarch64__
++    Counted thread{name};
++    for (Event& e : thread.events) {
++        perf_event_attr attr;
++        std::memset(&attr, 0, sizeof attr);
++        attr.size = sizeof attr;
++        attr.type = PERF_TYPE_RAW;
++        attr.config = e.number;
++        attr.exclude_hv = 1;
++        attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
++        e.file = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC));
++    }
++    const std::lock_guard lock(mutex);
++    threads.push_back(thread);
++#endif
++}
++
++void counters_log() {
++    const std::lock_guard lock(mutex);
++    for (Counted& t : threads) {
++        std::array<double, kEvents> n;
++        for (std::size_t i = 0; i < kEvents; ++i) n[i] = since_last(t.events[i]);
++        if (n[kCycles] < 1 || n[kInstructions] < 1) continue;
++        const double k = n[kInstructions] / 1000;
++        log("cpu: %s thread %.2f cycles per instruction, waiting %.0f%% for code and %.0f%% for data; per 1000 instructions: "
++            "%.2f code and %.2f data cache misses, %.2f from memory, %.3f and %.3f page walks\n",
++            t.name, n[kCycles] / n[kInstructions], 100 * n[kNoCode] / n[kCycles], 100 * n[kNoData] / n[kCycles],
++            n[kCodeMiss] / k, n[kDataMiss] / k, n[kMemory] / k, n[kCodeWalk] / k, n[kDataWalk] / k);
++    }
++}
++#else
++void counters_start(const char*) {}
++void counters_log() {}
++#endif
++} // namespace gcrt
 diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
 index f579155..b54a110 100644
 --- a/runtime/src/cpu.cpp
@@ -553,7 +1424,7 @@ index 5988e2a..e795405 100644
  
  } // namespace gcrt
 diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
-index 68fd25f..310f598 100644
+index 68fd25f..a646e4a 100644
 --- a/runtime/src/gx_starlet.cpp
 +++ b/runtime/src/gx_starlet.cpp
 @@ -2,6 +2,7 @@
@@ -564,38 +1435,53 @@ index 68fd25f..310f598 100644
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
-@@ -69,7 +70,7 @@ struct RamReader final : sg::MemoryReader {
+@@ -69,12 +70,20 @@ struct RamReader final : sg::MemoryReader {
  
  // Never draws two frames in a row, which would keep a game that fell below 40 slow. A frame draws once 3/4 of the gap
  // has passed.
 -std::uint64_t draw_gap_ns = 0;
 +std::atomic<std::uint64_t> draw_gap_ns{0}; // set_draw_rate changes it on any thread
++std::atomic<unsigned> skip_one_in{0};      // set_draw_skip
++bool skips_frames() { return draw_gap_ns || skip_one_in; }
  struct DrawRate {
      bool drawing = true;
      std::uint64_t drawn_at = 0;
-@@ -179,10 +180,11 @@ struct Sink final : sg::CommandSink {
++    unsigned drawn_in_a_row = 0;
+     void next_frame() {
+         const std::uint64_t now = now_ns();
++        if (const unsigned one_in = skip_one_in) {
++            drawn_in_a_row = drawing ? drawn_in_a_row + 1 : 0;
++            set(drawn_in_a_row + 1 < one_in || !drawing, now);
++            return;
++        }
+         set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
+     }
+     void set(bool draw, std::uint64_t now) {
+@@ -179,10 +188,11 @@ struct Sink final : sg::CommandSink {
                  ++stats.drawn_frames;
                  sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
                  xfbs[destination] = {plan.width, plan.height, plan.stride};
 -                if (draw_gap_ns) last_drawn_xfb = destination;
-+                last_drawn_xfb = draw_gap_ns ? destination : 0;
++                last_drawn_xfb = skips_frames() ? destination : 0;
                  if (renderer) renderer->display_copy(plan, destination);
              }
-             if (draw_gap_ns) rate.next_frame();
+-            if (draw_gap_ns) rate.next_frame();
++            if (skips_frames()) rate.next_frame();
 +            else rate.drawing = true;
          } else if (rate.drawing) {
              ++stats.texture_copies;
              // The SDK selects this pixel format only for depth copies.
-@@ -210,7 +212,7 @@ struct Backend final : GxBackend {
+@@ -210,7 +220,8 @@ struct Backend final : GxBackend {
      Backend(GxRenderer* renderer, StarletOptions given) : options(given) {
          sink.renderer = renderer;
          sink.skip_draws = options.skip_draws;
 -        draw_gap_ns = options.draw_rate ? 1000000000ull / options.draw_rate : 0;
 +        set_draw_rate(options.draw_rate);
++        set_draw_skip(options.draw_skip);
      }
      // The backend exists before boot() knows which console the disc is for.
      void make_decoder() {
-@@ -218,7 +220,7 @@ struct Backend final : GxBackend {
+@@ -218,7 +229,7 @@ struct Backend final : GxBackend {
          limits.merge_primitives = options.merge_primitives;
          limits.wii = wii();
          for (unsigned a : {0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u}) limits.filtered_bp.set(a);
@@ -604,7 +1490,7 @@ index 68fd25f..310f598 100644
          sg::EfbLayout layout;
          layout.height = options.efb_height;
          decoder = std::make_unique<sg::Decoder>(memory, sink, limits, layout);
-@@ -303,7 +305,15 @@ struct Backend final : GxBackend {
+@@ -303,10 +314,18 @@ struct Backend final : GxBackend {
  
  } // namespace
  
@@ -620,16 +1506,24 @@ index 68fd25f..310f598 100644
 +}
  
  bool begin_draw_pass() {
-     if (!draw_gap_ns) return true;
-@@ -316,6 +326,8 @@ bool begin_draw_pass() {
+-    if (!draw_gap_ns) return true;
++    if (!skips_frames()) return true;
+     if (draw_requested) guest_rate.set(true, now_ns());
+     else guest_rate.next_frame();
+     draw_requested = false;
+@@ -316,7 +335,11 @@ bool begin_draw_pass() {
      return guest_rate.drawing;
  }
  
+-void request_draw_pass() { draw_requested = draw_gap_ns != 0; }
 +void set_draw_rate(unsigned rate) { draw_gap_ns = rate ? 1000000000ull / rate : 0; }
 +
- void request_draw_pass() { draw_requested = draw_gap_ns != 0; }
++void set_draw_skip(unsigned one_in) { skip_one_in = one_in < 2 ? 0 : one_in; }
++
++void request_draw_pass() { draw_requested = skips_frames(); }
  
  GxBackend* starlet_backend(GxRenderer* renderer, StarletOptions options) { return new Backend(renderer, options); }
+ const GxStats& gx_stats() { return stats; }
 diff --git a/runtime/src/sampler.cpp b/runtime/src/sampler.cpp
 index 3729dd5..f47d959 100644
 --- a/runtime/src/sampler.cpp
@@ -718,10 +1612,10 @@ index 0000000..6574f59
 +    return failures != 0;
 +}
 diff --git a/tests/draw_rate_run.cpp b/tests/draw_rate_run.cpp
-index 6390033..e0e0a31 100644
+index 6390033..799acd5 100644
 --- a/tests/draw_rate_run.cpp
 +++ b/tests/draw_rate_run.cpp
-@@ -100,6 +100,17 @@ int main() {
+@@ -100,6 +100,37 @@ int main() {
      display_copy();
      check(drawn() == 1, "a frame requested earlier draws");
  
@@ -735,6 +1629,26 @@ index 6390033..e0e0a31 100644
 +    drawn();
 +    for (int i = 0; i < 8; ++i) display_copy();
 +    check(drawn() == 4, "switched on, every second one");
++
++    gcrt::set_draw_rate(0);
++    for (const unsigned one_in : {2u, 3u, 5u}) {
++        gcrt::set_draw_skip(one_in);
++        display_copy();
++        drawn();
++        for (unsigned i = 0; i < 6 * one_in; ++i) display_copy();
++        check(drawn() == 6 * (one_in - 1), "one frame in so many is skipped");
++        unsigned skipped_in_a_row = 0;
++        for (unsigned i = 0; i < 6 * one_in; ++i) {
++            display_copy();
++            skipped_in_a_row = drawn() ? 0 : skipped_in_a_row + 1;
++            check(skipped_in_a_row < 2, "never two in a row");
++        }
++    }
++    gcrt::set_draw_skip(0);
++    display_copy();
++    drawn();
++    for (int i = 0; i < 5; ++i) display_copy();
++    check(drawn() == 5, "and none again");
 +
      options.draw_rate = 1;
      const std::unique_ptr<gcrt::GxBackend> slow(gcrt::starlet_backend(nullptr, options));
@@ -772,6 +1686,123 @@ index 15fc825..587b6cc 100644
  
      constexpr std::uint32_t base = 0x00100000u, end = 0x00110000u - 32;
      gcrt::write32(0xCC00300Cu, base);
+diff --git a/tests/hot_code_run.cpp b/tests/hot_code_run.cpp
+new file mode 100644
+index 0000000..df76097
+--- /dev/null
++++ b/tests/hot_code_run.cpp
+@@ -0,0 +1,111 @@
++// What a played game teaches becomes a layout that the translator takes.
++// Usage: gc-hot-code WORK_PREFIX
++#include "a64_translate.hpp"
++#include "dol_writer.hpp"
++#include "gcbe/blob.h"
++#include "gcbe/hot_code.hpp"
++#include "program.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <string>
++
++namespace {
++constexpr std::uint32_t kText = 0x80003100u, kBlr = 0x4E800020u;
++int failures = 0;
++
++void check(bool ok, const char* what) {
++    if (!ok) std::printf("FAIL %s\n", what), ++failures;
++}
++
++std::string contents(const std::string& path) {
++    std::ifstream file(path, std::ios::binary);
++    return {std::istreambuf_iterator<char>(file), {}};
++}
++
++std::uint32_t code_offset(const std::string& path, unsigned function) {
++    const std::string blob = contents(path);
++    gcbe_header h;
++    gcbe_function f;
++    if (blob.size() < sizeof h) return 0;
++    blob.copy(reinterpret_cast<char*>(&h), sizeof h);
++    blob.copy(reinterpret_cast<char*>(&f), sizeof f, h.functions_offset + function * sizeof f);
++    return f.code_offset;
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc != 2) return 2;
++    const std::string base = argv[1];
++    for (const char* kind : {".gcbe", ".map", ".hot", ".layout"}) std::remove((base + kind).c_str());
++    // Four functions of eight words: cmpwi r3,0; beq +16; three addi; addi; addi; blr
++    dolw::Words code;
++    for (int n = 0; n < 4; ++n)
++        for (std::uint32_t w :
++             {0x2C030000u, 0x41820010u, 0x38630001u, 0x38630001u, 0x38630001u, 0x38630002u, 0x38630002u, kBlr})
++            code.push_back(w);
++    gcbe::Request request;
++    request.dol_bytes = dolw::image(kText, code, 0x80800000u, dolw::Bytes(0x20));
++    request.symbols = base + ".symbols.txt";
++    {
++        std::ofstream symbols(request.symbols);
++        for (int n = 0; n < 4; ++n)
++            symbols << std::hex << "f" << n << " = .text:0x" << kText + 32 * n << "; // type:function size:0x20\n";
++    }
++    const std::vector<std::uint8_t> dol = request.dol_bytes;
++    request.out = base + ".gcbe";
++    request.options.map = base + ".map";
++    gcbe::Stats stats;
++    std::string error;
++    check(gcbe::hot_code_layout(base, dol).empty(), "nothing is known at first");
++    check(gcbe::translate_files(request, stats, {}, error), "translates, with a map");
++    check(code_offset(request.out, 0) < code_offset(request.out, 2), "in the game's order");
++    const std::uint32_t plain = code_offset(request.out, 1) - code_offset(request.out, 0);
++
++    const auto learn = [&](unsigned long long hash, unsigned samples) {
++        std::ofstream(base + ".hot") << std::hex << "dol " << hash << "\n"
++                                     << kText << std::dec << " 50\n"
++                                     << std::hex << kText + 32 << std::dec << " 100\n"
++                                     << std::hex << kText + 64 << ' ' << std::dec << samples / 2 << "\n"
++                                     << std::hex << kText + 64 + 20 << ' ' << std::dec << samples / 2 << "\n";
++    };
++    const std::uint64_t hash = gcr::fnv1a(dol);
++    learn(hash, 1000);
++    check(gcbe::hot_code_layout(base, dol).empty(), "too few samples");
++    learn(hash + 1, 100000);
++    check(gcbe::hot_code_layout(base, dol).empty(), "another version of the game");
++    learn(hash, 100000);
++    check(gcbe::hot_code_layout(base, dol) == base + ".layout", "a layout once enough is known");
++    const std::string made = contents(base + ".layout");
++    std::istringstream lines(made);
++    std::string line;
++    std::getline(lines, line);
++    std::ostringstream first;
++    first << std::hex << "dol " << hash << " samples " << std::dec << 100150;
++    check(line == first.str(), "it says what it was made from");
++    std::getline(lines, line);
++    check(line == "80003100 80003114-80003120", "a function whose second block did not run");
++    std::getline(lines, line);
++    check(line == "80003120 80003134-80003140", "another");
++    std::getline(lines, line);
++    check(line == "80003140", "one with both blocks");
++    check(!std::getline(lines, line), "and not the one that never ran");
++
++    learn(hash, 200000);
++    check(gcbe::hot_code_layout(base, dol) == base + ".layout" && contents(base + ".layout") == made,
++          "not renewed for a little more");
++    learn(hash, 700000);
++    check(gcbe::hot_code_layout(base, dol) == base + ".layout" && contents(base + ".layout") != made,
++          "but for much more");
++
++    request.layout = base + ".layout";
++    check(gcbe::translate_files(request, stats, {}, error), "the translator takes it");
++    check(code_offset(request.out, 1) - code_offset(request.out, 0) < plain, "without what did not run in between");
++    if (!error.empty()) std::printf("%s\n", error.c_str());
++    if (failures) return 1;
++    std::printf("hot code: ok\n");
++    return 0;
++}
 diff --git a/tests/rfi_run.cpp b/tests/rfi_run.cpp
 new file mode 100644
 index 0000000..d4e116c

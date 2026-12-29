@@ -17,8 +17,8 @@
 #include <unistd.h>
 using namespace gcrt;
 const GxStats& gcrt::gx_stats() { static GxStats s; s.display_copies += 60; s.drawn_frames += 30; return s; }
-static unsigned rate;
-void gcrt::set_draw_rate(unsigned r) { rate = r; }
+static unsigned skip;
+void gcrt::set_draw_skip(unsigned one_in) { skip = one_in; }
 // A recording that takes half a second.
 static std::string recording_to; static bool recording_works = true; static int polls;
 bool gcrt::record_frames(const std::string& d, unsigned, const std::string&) { if (!recording_works) return false; recording_to = d; polls = 0; return true; }
@@ -31,8 +31,10 @@ Recording gcrt::recording() {
 static int touch, keys, failures;
 static std::string dir;
 static volatile sig_atomic_t quits;
-static constexpr int row(int n) { return 80 + n * 46 + 21; }
-enum { kWrongY = row(9), kHomeY = row(10), kQuitY = row(11) };
+static constexpr int row(int n) { return 96 + n * 72 + 30; }
+enum { kFastY = row(0), kPadY = row(1), kWrongY = row(2), kHomeY = row(3), kQuitY = row(4), kCloseY = row(5) };
+enum { kSkipY = row(0), kFpsY = row(3), kTempY = row(4), kFastBackY = row(5) };                                   // Speed and picture
+enum { kButtonsY = row(0), kSwapY = row(1), kTouchZY = row(2), kSideY = row(3), kSizeY = row(4), kPadBackY = row(6) }; // Controls
 static bool marker() { char p[512]{}; (void)!readlink("/proc/self/exe", p, 500); std::string s(p); s = s.substr(0, s.rfind('/')) + "/conf/quit"; const bool is = !access(s.c_str(), F_OK); unlink(s.c_str()); return is; }
 static void ev(int fd, int type, int code, int value) { input_event e{}; e.type = type; e.code = code; e.value = value; (void)!write(fd, &e, sizeof e); }
 static void settle() { usleep(120000); }
@@ -49,7 +51,7 @@ int main() {
     mkfifo((dir + "/touch").c_str(), 0600); mkfifo((dir + "/keys").c_str(), 0600);
     touch = open((dir + "/touch").c_str(), O_RDWR); keys = open((dir + "/keys").c_str(), O_RDWR);
     signal(SIGTERM, [](int) { quits = quits + 1; });
-    { const auto v = lower_screen::load("GTST01"); check(!v.half_size && !v.skip_frames && v.present_thread, "full picture, every frame at first"); }
+    { const auto v = lower_screen::load("GTST01"); check(!v.half_size && !v.skip_one_in && v.present_thread, "full picture, every frame at first"); }
     lower_screen::open(nullptr); usleep(400000);
     shot("1-stick");
     PadState p = read_pad(PAD_A, 200);
@@ -62,10 +64,13 @@ int main() {
     tap(100, 100); check(read_pad().cstick_x == 128, "touch elsewhere does nothing");
     key(BTN_Z); shot("3-menu");
     p = read_pad(PAD_A | PAD_START, 255); check(!p.buttons && p.stick_x == 128 && p.connected, "menu open: the game gets nothing"); 
-    settle(); read_pad(); shot("4-size-or-side");
-    press(PAD_A); press(PAD_DOWN); press(PAD_A); press(PAD_DOWN); press(PAD_A); check(rate == 30, "frame skip works at once"); shot("4-video");
-    press(PAD_DOWN); press(PAD_DOWN); press(PAD_DOWN); press(PAD_DOWN); press(PAD_RIGHT); shot("5-large");
-    tap(500, row(3)); // show FPS
+    settle(); read_pad();
+    press(PAD_A); shot("4-fast"); check(!skip, "every picture at first"); press(PAD_A); check(skip == 2, "frame skip works at once"); shot("4-skip2");
+    for (unsigned n : {3u, 4u, 5u, 6u}) { press(PAD_RIGHT); check(skip == n, "one in more"); } shot("4-skip6");
+    press(PAD_RIGHT); check(!skip, "round to off"); press(PAD_LEFT); check(skip == 6, "and back"); press(PAD_LEFT); press(PAD_LEFT); press(PAD_LEFT); check(skip == 3, "1 in 3");
+    press(PAD_DOWN); press(PAD_A); press(PAD_DOWN); press(PAD_A); shot("4-video");
+    tap(500, kFpsY); shot("4-fps-row"); press(PAD_B); check(!read_pad(PAD_X).buttons, "B goes back a page, not to the game"); read_pad(); shot("4-back");
+    press(PAD_DOWN); press(PAD_A); shot("5-controls"); press(PAD_UP); press(PAD_UP); press(PAD_UP); press(PAD_RIGHT); shot("5-large"); press(PAD_DOWN); press(PAD_DOWN); shot("5-back-row"); press(PAD_A); shot("5-menu");
     press(PAD_B); check(read_pad(PAD_X).buttons == PAD_X, "B closes; buttons work again");
     {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); SDL_Init(SDL_INIT_GAMECONTROLLER);
@@ -89,9 +94,10 @@ int main() {
             p.buttons = b; press_triggers(p); lower_screen::pad(p); return p; };
         const auto with = [&](std::initializer_list<int> held) { set(held); const PadState p = pad(); set({}); return p; };
         const auto push = [&](int b) { set({b}); pad(); settle(); set({}); pad(); settle(); };
-        const auto cell = [](int n) { tap(1024 / 2 + (n < 9 ? -484 : 8) + 200, 84 + n % 9 * 58 + 26); };
-        enum { cA, cB, cX, cY, cStart, cL, cHalfL, cR, cHalf, cZ, cUp, cDown, cLeft, cRight, cTouchZ, cSwap, cReset, cBack };
-        const auto open_controls = [&] { key(BTN_Z); pad(); tap(500, row(8)); };
+        const auto cell = [](int n) { tap(1024 / 2 + (n < 8 ? -484 : 8) + 200, 96 + n % 8 * 62 + 27); };
+        enum { cA, cB, cX, cY, cStart, cL, cHalfL, cR, cHalf, cZ, cUp, cDown, cLeft, cRight, cReset, cBack };
+        const auto open_pad = [&] { key(BTN_Z); pad(); tap(500, kPadY); };
+        const auto open_controls = [&] { open_pad(); tap(500, kButtonsY); };
         const auto close = [&] { key(BTN_Z); pad(); pad(); };
         p = with({L1}); check(p.buttons == PAD_L && p.trigger_l == 255 && !p.trigger_r, "L1 is L");
         p = with({L2}); check(!p.buttons && p.trigger_l == 140 && !p.trigger_r, "L2 is L halfway");
@@ -105,16 +111,16 @@ int main() {
         tap(660, 130); check(pad().buttons == PAD_Z, "its left end counts"); tap(926, 130); check(pad().buttons == PAD_Z, "and its right one");
         tap(540, 100); check(!pad().buttons, "beside it is no Z"); tap(231, 92); check(!pad().buttons, "nor is the other corner");
         finger(1, 793, 92); check(pad().cstick_y == 128, "a finger on Z does not move the C-stick"); finger(3, 793, 384); finger(3, 793, 92); p = pad(); check(p.buttons == PAD_Z && p.cstick_y > 200, "a push of the C-stick may go over Z"); lift(1); check(!pad().buttons, "and does not press it"); lift(3);
-        open_controls(); cell(cTouchZ); shot("z4-row"); close(); shot("z5-left"); tap(231, 92); check(pad().buttons == PAD_Z, "Left: Z is in the left corner"); tap(793, 92); check(!pad().buttons, "and gone from the right one");
-        key(BTN_Z); pad(); tap(500, row(5)); close(); shot("z6-both-left"); tap(231, 92); check(pad().buttons == PAD_Z, "moving the C-stick leaves Z where it is");
-        open_controls(); cell(cTouchZ); cell(cTouchZ); close(); shot("z7-stick-left"); tap(793, 92); check(pad().buttons == PAD_Z, "Z on the right, the C-stick on the left");
-        key(BTN_Z); pad(); tap(500, row(5)); tap(500, row(5)); close();
-        open_controls(); shot("c1-normal"); cell(cTouchZ); cell(cTouchZ); cell(cHalf); shot("c2-wait"); push(L2); shot("c3-set"); close(); shot("z3-off");
+        open_pad(); tap(500, kTouchZY); shot("z4-row"); close(); shot("z5-left"); tap(231, 92); check(pad().buttons == PAD_Z, "Left: Z is in the left corner"); tap(793, 92); check(!pad().buttons, "and gone from the right one");
+        open_pad(); tap(500, kSideY); close(); shot("z6-both-left"); tap(231, 92); check(pad().buttons == PAD_Z, "moving the C-stick leaves Z where it is");
+        open_pad(); tap(500, kTouchZY); tap(500, kTouchZY); close(); shot("z7-stick-left"); tap(793, 92); check(pad().buttons == PAD_Z, "Z on the right, the C-stick on the left");
+        open_pad(); tap(500, kSideY); tap(500, kSideY); close();
+        open_pad(); tap(500, kTouchZY); tap(500, kTouchZY); tap(500, kButtonsY); shot("c1-normal"); cell(cHalf); shot("c2-wait"); push(L2); shot("c3-set"); close(); shot("z3-off");
         tap(793, 92); check(!pad().buttons, "the touch Z can be turned off");
         check(with({L2}).trigger_r == 140 && with({R2}).trigger_l == 140, "R halfway on L2; L halfway takes R2");
-        open_controls(); cell(cTouchZ); cell(cZ); push(R2); close(); check(with({R2}).buttons == PAD_Z && !with({R2}).trigger_l, "Z on a key");
+        open_pad(); tap(500, kTouchZY); tap(500, kButtonsY); cell(cZ); push(R2); close(); check(with({R2}).buttons == PAD_Z && !with({R2}).trigger_l, "Z on a key");
         // With the pad's own buttons: to B, A chooses it, X becomes its key; the two trade places. The X that was captured does nothing else.
-        key(BTN_Z); pad(); push(Up); for (int n = 0; n < 4; ++n) push(Up); push(A); push(SDL_CONTROLLER_BUTTON_DPAD_DOWN); push(A); set({A}); pad(); set({}); pad();
+        key(BTN_Z); pad(); push(SDL_CONTROLLER_BUTTON_DPAD_DOWN); push(A); push(A); push(SDL_CONTROLLER_BUTTON_DPAD_DOWN); push(A); set({A}); pad(); set({}); pad();
         set({}); pad(); settle(); shot("c4-after-a"); close();
         check(with({A}).buttons == PAD_B && with({B}).buttons == PAD_A, "A chosen as the key for B: A and B trade places");
         open_controls(); cell(cX); push(B); close();
@@ -123,7 +129,7 @@ int main() {
         open_controls(); cell(cStart); tap(690 - 400, 470); close(); check(!with({SDL_CONTROLLER_BUTTON_START}).buttons, "No key");
         open_controls(); cell(cZ); tap(690, 470); push(Up); close(); check(with({R2}).buttons == PAD_Z, "Cancel changes nothing");
         open_controls(); cell(cZ); key(BTN_Z); pad(); pad(); push(R1); check(with({R1}).buttons == PAD_R && with({R2}).buttons == PAD_Z, "closing the menu ends the waiting too");
-        open_controls(); cell(cSwap); shot("c5-swapped"); close();
+        open_pad(); tap(500, kSwapY); shot("c5-swap-row"); tap(500, kButtonsY); shot("c5-swapped"); close();
         p = with({Up, Right}); check(p.stick_x == 200 && p.stick_y == 200 && !p.buttons, "swapped: the D-pad is the stick");
         p = with({SDL_CONTROLLER_BUTTON_DPAD_LEFT}); check(p.stick_x == 28 && p.stick_y == 128, "a full push");
         sx = 228; sy = 100; p = with({L1}); check(p.buttons == (PAD_RIGHT | PAD_L) && p.stick_x == 128 && p.stick_y == 128, "swapped: the stick is the D-pad");
@@ -139,11 +145,11 @@ int main() {
     }
     lower_screen::field(60); usleep(500000); lower_screen::field(120); usleep(1300000); shot("6-fps");
     const auto heat = [](const char* n) { FILE* f = fopen((dir + "/temp").c_str(), "w"); fputs(n, f); fclose(f); };
-    heat("62345\n"); key(BTN_Z); read_pad(); tap(500, row(4)); press(PAD_B); read_pad(); shot("6-fps-temp"); heat("69999\n"); usleep(1300000); shot("6-hotter");
+    heat("62345\n"); key(BTN_Z); read_pad(); tap(500, kFastY); tap(500, kTempY); key(BTN_Z); read_pad(); shot("6-fps-temp"); heat("69999\n"); usleep(1300000); shot("6-hotter");
     check(system(("cmp -s " + dir + "/6-fps-temp.raw " + dir + "/6-hotter.raw").c_str()), "the temperature keeps up by itself");
-    key(BTN_Z); read_pad(); tap(500, row(3)); press(PAD_B); read_pad(); shot("6-temp"); unlink((dir + "/temp").c_str());
+    key(BTN_Z); read_pad(); tap(500, kFastY); tap(500, kFpsY); key(BTN_Z); read_pad(); shot("6-temp"); unlink((dir + "/temp").c_str());
     key(BTN_Z); check(!read_pad(PAD_X).buttons, "open again"); read_pad();
-    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500}, {ABS_MT_POSITION_Y, row(12)}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
+    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500}, {ABS_MT_POSITION_Y, kCloseY}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
       for (int i = 0; i < 5; ++i) e[i].type = EV_ABS, e[i].code = v[i][0], e[i].value = v[i][1]; (void)!write(touch, e, sizeof *e * 5); settle(); }
     read_pad(); check(read_pad(PAD_X).buttons == PAD_X, "a tap down and up at once still counts (Close)");
     key(BTN_MODE); check(!read_pad(PAD_X).buttons, "F opens it too"); read_pad();
@@ -159,7 +165,7 @@ int main() {
         check(access((app + "/report.tmp").c_str(), F_OK), "nothing else is left behind");
         recording_works = false; wrong(1); check(report::state() == report::State::failed, "a failure says so"); recording_works = true;
         wrong(0); shot("r4-safe"); wrong(2); shot("r5-back"); key(BTN_Z); read_pad(); read_pad();
-        check(lower_screen::load("GTST01").safe_drawing, "Safe drawing is kept"); key(BTN_Z); read_pad(); tap(500, kWrongY); wrong(0); press(PAD_B); key(BTN_Z); read_pad(); read_pad();
+        check(lower_screen::load("GTST01").safe_drawing, "Safe drawing is kept"); key(BTN_Z); read_pad(); tap(500, kWrongY); wrong(0); press(PAD_B); check(!read_pad(PAD_X).buttons, "B goes back to the menu"); read_pad(); key(BTN_Z); read_pad(); read_pad();
         check(!lower_screen::load("GTST01").safe_drawing, "and can be turned off");
     }
     key(BTN_Z); shot("9-rows"); tap(500, kHomeY); shot("8-home"); tap(690, 470); check(!quits, "Cancel does not return");
@@ -169,7 +175,7 @@ int main() {
    
     tap(500, kQuitY); read_pad(); press(PAD_A); check(!quits, "A on the question means Cancel first");
     tap(500, kQuitY); tap(1024 / 2 - 330 + 100, 768 / 2 + 90); check(quits == 1 && marker(), "Quit quits, for good");
-    { const auto v = lower_screen::load("GTST01"); check(v.half_size && v.skip_frames && !v.present_thread, "the game's own settings are kept"); }
+    { const auto v = lower_screen::load("GTST01"); check(v.half_size && v.skip_one_in == 3 && !v.present_thread, "the game's own settings are kept"); }
     {
         char exe[512]{}; (void)!readlink("/proc/self/exe", exe, 500); std::string conf(exe); conf = conf.substr(0, conf.rfind('/')) + "/conf/settings.ini";
         FILE* f = fopen(conf.c_str(), "w"); fputs("GOLD01.l1_button=1\n", f); fclose(f);

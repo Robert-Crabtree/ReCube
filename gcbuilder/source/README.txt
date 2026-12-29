@@ -14,3 +14,6 @@ gekko-recomp's README says how to make them. games/GMSE01.programs is from githu
 
 icon/ holds ReCube's icon (recube.svg is the drawing). The app's own copy is icon.png beside the program; gameinfo.xml
 tells BananaOS its name and picture.
+
+A game without a games/ID.layout learns its own while it is played: ID.hot (counts), ID.map and ID.layout in the recomp's
+folder. The game is recompiled with it at a later start.

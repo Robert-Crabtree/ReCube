@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <unistd.h>
 const gcrt::GxStats& gcrt::gx_stats() { static GxStats s; return s; }
-void gcrt::set_draw_rate(unsigned) {}
+void gcrt::set_draw_skip(unsigned) {}
 bool gcrt::record_frames(const std::string&, unsigned, const std::string&) { return false; }
 gcrt::Recording gcrt::recording() { return Recording::none; }
 bool translate(const std::string&, const std::string&, const std::string&, const std::function<void(double)>& p, std::string& error) {

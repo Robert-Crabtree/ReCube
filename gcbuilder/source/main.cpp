@@ -74,7 +74,8 @@ void quit_buttons() {
 }
 
 // gcbuilder/games/ID.layout places the game's busiest code together, ID.programs lists its shaders. Both come from
-// gekko-recomp's tools, hold no part of the game, and are missing for most games.
+// gekko-recomp's tools, hold no part of the game, and are missing for most games. Without a layout the game's own play
+// teaches one, kept in the recomp's folder.
 std::string tuning(const std::string& id, const char* kind) {
     std::error_code ec;
     const auto file = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path() / "games" / (id + kind);
@@ -86,11 +87,12 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.title = "ReCube";
     game.efb_height = 480;
     game.render_divisor = video.half_size ? 2 : 1;
-    game.draw_rate = video.skip_frames ? 30 : 0;
+    game.draw_skip = video.skip_one_in;
     game.present_thread = video.present_thread;
     game.plain_draws = video.safe_drawing;
     game.layout = tuning(id, ".layout");
     game.program_list = tuning(id, ".programs");
+    game.learn_layout = true;
     game.display_ready = [] {
         show_credits();
         lower_screen::open(SDL_GL_GetCurrentWindow());
