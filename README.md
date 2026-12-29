@@ -13,6 +13,7 @@ ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com
 
 - Finds your games in `roms/gc`: ISO, GCM, CISO, GCZ, RVZ and WIA.
 - Recompiles a game once and keeps it in `roms/gc/recomps`. You start your games from the home screen.
+- Keeps your saves in `saves/gc`, beside BananaOS's other saves.
 - Uses the lower screen for a touch C-stick, a touch Z button and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
 - Can save a report when a picture looks wrong (Anbernic button, "Picture looks wrong?"). A report holds parts of the game, so never
