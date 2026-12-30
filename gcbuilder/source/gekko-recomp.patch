@@ -433,7 +433,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..1eef3d2 100644
+index ad423d9..48b7851 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -441,7 +441,7 @@ index ad423d9..1eef3d2 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 52u
++#define GCBE_TRANSLATOR 53u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -2403,10 +2403,22 @@ index 9047d89..cf02079 100644
          else if (a == "--virtual-time") r.options.virtual_time = true;
          else if (a == "--exact") r.exact = true;
 diff --git a/recompiler/image.cpp b/recompiler/image.cpp
-index 70a66e9..848d565 100644
+index 70a66e9..ff11325 100644
 --- a/recompiler/image.cpp
 +++ b/recompiler/image.cpp
-@@ -75,12 +75,62 @@ bool Image::parse(std::string& error) {
+@@ -9,6 +9,11 @@
+ #include <sstream>
+ 
+ namespace gcr {
++namespace {
++
++constexpr std::uint32_t kHeader = 0x100, kPagedBase = 0x7E000000u, kPagedEnd = 0x80000000u;
++
++} // namespace
+ 
+ bool Image::load_dol(const std::string& path, std::string& error) {
+     std::ifstream in(path, std::ios::binary);
+@@ -75,12 +80,60 @@ bool Image::parse(std::string& error) {
          }
          sections_.push_back(s);
      }
@@ -2417,22 +2429,21 @@ index 70a66e9..848d565 100644
      return true;
  }
  
-+// Factor 5's games hold a second program for their virtual memory as a DOL among the first one's data. That one copies
-+// its sections to 0x7Fxxxxxx, where the code stays unchanged.
++// Factor 5's games hold a second program for their virtual memory as a DOL inside a section of the first one, which can
++// be marked as text (Rogue Leader). That one copies its sections to 0x7Fxxxxxx, where the code stays unchanged.
 +void Image::find_embedded() {
-+    constexpr std::uint32_t kHeader = 0x100, kAlignment = 32;
++    constexpr std::uint32_t kAlignment = 32;
 +    for (std::size_t n = 0; n < sections_.size(); ++n) {
 +        const Section holder = sections_[n];
-+        if (holder.text || holder.program) continue;
 +        for (std::uint32_t at = 0; at + kHeader <= holder.size; at += kAlignment) {
 +            std::vector<Section> found;
 +            const std::uint32_t length = embedded_length(holder.offset + at, holder.size - at, found);
 +            if (!length) continue;
-+            const auto part = [&](std::uint32_t from, std::uint32_t to, bool program) {
-+                if (from < to) found.push_back({holder.address + from, to - from, holder.offset + from, false, program});
++            const auto part = [&](std::uint32_t from, std::uint32_t to, bool text, bool program) {
++                if (from < to) found.push_back({holder.address + from, to - from, holder.offset + from, text, program});
 +            };
-+            part(at, at + length, true);
-+            part(at + length, holder.size, false);
++            part(at, at + length, false, true);
++            part(at + length, holder.size, holder.text, false);
 +            sections_[n].size = at;
 +            if (!at) sections_.erase(sections_.begin() + static_cast<std::ptrdiff_t>(n));
 +            sections_.insert(sections_.end(), found.begin(), found.end());
@@ -2443,7 +2454,6 @@ index 70a66e9..848d565 100644
 +
 +// The bytes of a DOL for virtual memory at this place in the file, or 0.
 +std::uint32_t Image::embedded_length(std::uint32_t at, std::uint32_t most, std::vector<Section>& found) const {
-+    constexpr std::uint32_t kHeader = 0x100, kPagedBase = 0x7E000000u, kPagedEnd = 0x80000000u;
 +    std::uint32_t length = 0;
 +    bool code = false;
 +    found.clear();
@@ -6143,11 +6153,11 @@ index 0000000..d4e116c
 +}
 diff --git a/tests/second_program_run.cpp b/tests/second_program_run.cpp
 new file mode 100644
-index 0000000..2a10c24
+index 0000000..24cf436
 --- /dev/null
 +++ b/tests/second_program_run.cpp
-@@ -0,0 +1,143 @@
-+// Factor 5's games: a second program, held as a DOL in the first one's data, which runs in virtual memory at 0x7Fxxxxxx.
+@@ -0,0 +1,162 @@
++// Factor 5's games: a second program, held as a DOL in a section of the first one, which runs in virtual memory at 0x7Fxxxxxx.
 +// Usage: gc-second-program WORK_PREFIX
 +#include "a64_translate.hpp"
 +#include "discover.hpp"
@@ -6196,6 +6206,19 @@ index 0000000..2a10c24
 +    return dolw::image(kMain, main, kHolder, data);
 +}
 +
++// Rogue Leader's disc: the section with the second program, and nothing else, is marked as text.
++dolw::Bytes marked_as_text(dolw::Bytes dol) {
++    const auto word = [&](std::size_t at) {
++        return std::uint32_t(dol[at]) << 24 | std::uint32_t(dol[at + 1]) << 16 | std::uint32_t(dol[at + 2]) << 8 | dol[at + 3];
++    };
++    const std::uint32_t offset = word(0x1C) + kPlace, size = word(0xAC) - kPlace - 0x20;
++    dolw::put32(dol, 0x04, offset);
++    dolw::put32(dol, 0x4C, kHolder);
++    dolw::put32(dol, 0x94, size);
++    for (const std::size_t at : {0x1C, 0x64, 0xAC}) dolw::put32(dol, at, 0);
++    return dol;
++}
++
 +void run(const std::string& base) {
 +    gcr::Image image;
 +    std::string error;
@@ -6210,6 +6233,12 @@ index 0000000..2a10c24
 +    check(gcr::build_program(image, gcr::discovered_symbols(found), {}, {}, parsed, error) &&
 +              parsed.code_pointers == std::vector<std::uint32_t>{kMain, kMain + 4},
 +          "and its pointers count");
++    gcr::Image text;
++    check(text.load_dol_bytes(marked_as_text(game(kSecond)), error), "the DOL with a text section loads");
++    const auto in_text = gcr::discover_functions(text);
++    check(in_text.size() == 2 && in_text[0].start == kSecond && in_text[1].start == kMain &&
++              in_text[1].end == kMain + 16 * 4 && !text.in_text(kHolder) && text.read32(kHolder + 0x100) == 0x38630005u,
++          "the second program is found in a text section too");
 +    gcr::Image other;
 +    check(other.load_dol_bytes(game(0x80200000u), error) && !other.in_text(0x80200000u) && !other.in_text(kSecond),
 +          "a DOL for normal memory stays data");
