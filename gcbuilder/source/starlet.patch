@@ -189,6 +189,28 @@ index 01dd104..555a68f 100644
      Limits limits_;
      Status status_;
      struct CachedLayout {
+diff --git a/include/starlet/gx/display_copy.hpp b/include/starlet/gx/display_copy.hpp
+index e29b01f..4ccb369 100644
+--- a/include/starlet/gx/display_copy.hpp
++++ b/include/starlet/gx/display_copy.hpp
+@@ -15,12 +15,17 @@ struct DisplayCopy {
+     std::array<unsigned, 3> filter{};
+     bool clamp_top = false, clamp_bottom = false, rgba6 = false;
+     std::optional<EfbClear> clear;
++    // A picture copied in parts: this part's first row and the picture's rows. 0 rows: the copy is the whole picture.
++    // destination - row * stride identifies the picture.
++    int row = 0, rows = 0;
++    int picture_rows() const { return rows ? rows : height; }
+ };
+ struct FramebufferView {
+     ByteView bytes;
+     unsigned width = 0, height = 0;
+     std::size_t stride = 0;
+ };
++// Without the vertical scale (BP 0x4e): presentation stretches the picture anyway.
+ DisplayCopy plan_display_copy(const State&, DisplayCopyRegisters, bool clear);
+ std::size_t display_copy_bytes(const DisplayCopy&);
+ void validate_framebuffer(const FramebufferView&);
 diff --git a/include/starlet/gx/fast_shader.hpp b/include/starlet/gx/fast_shader.hpp
 index 894fe25..867720f 100644
 --- a/include/starlet/gx/fast_shader.hpp
@@ -276,6 +298,20 @@ index 0000000..1305e7b
 +bool request(const std::string& path, unsigned frames, const std::string& source);
 +RequestState request_state(); // Of the last request.
 +}
+diff --git a/include/starlet/gx/transform.hpp b/include/starlet/gx/transform.hpp
+index e04118b..d5a6fa2 100644
+--- a/include/starlet/gx/transform.hpp
++++ b/include/starlet/gx/transform.hpp
+@@ -42,6 +42,9 @@ struct TransformPipeline {
+     bool clipping_disabled = false;
+     // TransformUniforms::latched_normal replaces the missing normal.
+     bool latched_normal = false;
++    // The vertices have a normal only; the latched binormal and tangent are read.
++    bool latched_tangents = false;
++    bool latched() const { return latched_normal || latched_tangents; }
+ };
+ struct TransformLight {
+     TransformVector color{}; // 0..255.
 diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
 index ff982f0..c596f30 100644
 --- a/include/starlet/pad/pad.hpp
@@ -1338,7 +1374,7 @@ index 789c58c..3c92621 100644
          } else if (status_ && draw.vertex_count) {
              const auto matrix_bytes = static_cast<std::size_t>(
 diff --git a/src/gx/direct.cpp b/src/gx/direct.cpp
-index 777d9e9..a1c4191 100644
+index 777d9e9..5994346 100644
 --- a/src/gx/direct.cpp
 +++ b/src/gx/direct.cpp
 @@ -66,9 +66,10 @@ std::uint8_t affine_coordinates(const State& state, const TransformPipeline& p)
@@ -1353,6 +1389,15 @@ index 777d9e9..a1c4191 100644
      return static_cast<std::uint8_t>(type | ((state.bp(0xf1) >> 20) & 1) << 3 | ((state.bp(0xe8) >> 10) & 1) << 4);
  }
  }
+@@ -120,7 +121,7 @@ void direct_program_words(const State& state, const VertexLayout& layout, Frameb
+         words.push_back(state.xf(a));
+     for (std::uint16_t a = 0x1040; a < 0x1048; ++a) words.push_back(state.xf(a));
+     for (std::uint16_t a = 0x1050; a < 0x1058; ++a) words.push_back(state.xf(a));
+-    words.push_back(state.bp(0x00) & ~0xc000u); // Cull mode is raster state.
++    words.push_back(state.bp(0x00) & ~0x8c200u); // Cull mode, multisampling and Z freeze are raster state.
+     for (unsigned a = 0x10; a < 0x20; ++a) words.push_back(state.bp(static_cast<std::uint8_t>(a)));
+     for (unsigned a = 0x25; a < 0x30; ++a) words.push_back(state.bp(static_cast<std::uint8_t>(a)));
+     for (unsigned a = 0xc0; a < 0xe0; ++a) words.push_back(state.bp(static_cast<std::uint8_t>(a)));
 @@ -202,6 +203,7 @@ bool direct_program_state(const std::vector<std::uint32_t>& words, State& state,
      bp(0x42, blend & 0x100u);
      if (words[at++]) xf(post_identity_xf, identity, 12);
@@ -1361,6 +1406,15 @@ index 777d9e9..a1c4191 100644
      bp(0xf1, ((fog & 7u) << 21) | (((fog >> 3) & 1u) << 20));
      bp(0xe8, ((fog >> 4) & 1u) << 10);
      // Any out-of-range value sets the same wide flag.
+@@ -261,7 +263,7 @@ bool same(const std::array<T, N>& a, const std::array<T, N>& b, std::size_t coun
+ auto fields(const TransformPipeline& t) {
+     return std::tie(t.color_count, t.texgen_count, t.computed_colors, t.raster_colors, t.normal_components,
+                     t.vertex_colors, t.vertex_texcoords, t.orthographic, t.dual_texture, t.clipping_disabled,
+-                    t.latched_normal);
++                    t.latched_normal, t.latched_tangents);
+ }
+ auto fields(const TevPipeline& t) {
+     return std::tie(t.stage_count, t.alpha_compare, t.alpha_logic, t.z_texture_op, t.z_texture_type,
 @@ -397,8 +399,7 @@ DrawStatus plan_direct_raster(const State& state, const DirectProgram& program,
      out.raster = plan.plan;
      if (out.raster.early_depth != program.early_depth)
@@ -1371,6 +1425,51 @@ index 777d9e9..a1c4191 100644
          return reject(DrawError::unsupported_state, "fog differs from program");
      if (program.fast) {
          out.pixel_controls = {};
+diff --git a/src/gx/display_copy.cpp b/src/gx/display_copy.cpp
+index 48d6728..e001923 100644
+--- a/src/gx/display_copy.cpp
++++ b/src/gx/display_copy.cpp
+@@ -22,7 +22,8 @@ std::size_t display_copy_bytes(const DisplayCopy& p) {
+     if (!p.efb.valid() || p.x < 0 || p.y < 0 || p.width <= 0 || p.height <= 0 || p.x > efb_width || p.y > efb_height ||
+         p.width > efb_width - p.x || p.height > efb_height - p.y || (p.x & 1) || (p.width & 1) ||
+         p.stride < std::size_t(p.width) * 2 || p.stride > 2048 || (p.stride & 31) || p.filter[0] > 126 ||
+-        p.filter[1] > 189 || p.filter[2] > 126)
++        p.filter[1] > 189 || p.filter[2] > 126 || p.row < 0 || p.rows < 0 ||
++        (p.rows ? p.row + p.height > p.rows : p.row != 0))
+         throw std::invalid_argument("invalid native display-copy geometry/filter");
+     if ((!p.clamp_top && !p.y && p.filter[0]) || (!p.clamp_bottom && p.y + p.height == efb_height && p.filter[2]))
+         throw std::runtime_error("display filter samples outside EFB without clamp");
+@@ -30,9 +31,8 @@ std::size_t display_copy_bytes(const DisplayCopy& p) {
+ }
+ DisplayCopy plan_display_copy(const State& state, DisplayCopyRegisters r, bool clear) {
+     if ((r.source >> 24) != 0x49 || (r.size >> 24) != 0x4a || (r.stride >> 24) != 0x4d || (r.source & 0x00f00000) ||
+-        (r.size & 0x00f00000) || (r.stride & 0x00fffc00) || (r.command & ~3u) || state.bp(0x4e) != 256 ||
+-        (state.bp(0) & (1u << 9)) || (state.bp(0x43) & 7) > 1 || (state.bp(0x43) & 0x38))
+-        throw std::runtime_error("unsupported native display-copy scale/gamma/field/format");
++        (r.size & 0x00f00000) || (r.stride & 0x00fffc00) || (r.command & ~3u) || (state.bp(0x43) & 7) > 2)
++        throw std::runtime_error("unsupported native display-copy registers or format");
+     DisplayCopy p;
+     p.efb = state.efb();
+     p.x = r.source & 1023;
+@@ -43,6 +43,9 @@ DisplayCopy plan_display_copy(const State& state, DisplayCopyRegisters r, bool c
+     p.stride = (r.stride & 1023) * 32;
+     p.clamp_top = r.command & 1;
+     p.clamp_bottom = r.command & 2;
++    // A row outside the EFB repeats its neighbour.
++    p.clamp_top |= !p.y;
++    p.clamp_bottom |= p.y + p.height == p.efb.height;
+     const auto a = state.bp(0x53), b = state.bp(0x54);
+     p.filter = {{(a & 63) + ((a >> 6) & 63), ((a >> 12) & 63) + ((a >> 18) & 63) + (b & 63),
+                  ((b >> 6) & 63) + ((b >> 12) & 63)}};
+@@ -52,7 +55,7 @@ DisplayCopy plan_display_copy(const State& state, DisplayCopyRegisters r, bool c
+ }
+ void validate_framebuffer(const FramebufferView& f) {
+     if (!f.bytes.data || !f.width || f.width > EfbLayout::width || (f.width & 1) || !f.height ||
+-        f.height > EfbLayout::rows || f.stride < std::size_t(f.width) * 2 || f.stride > 2048 || (f.stride & 31) ||
++        f.height > 576 || f.stride < std::size_t(f.width) * 2 || f.stride > 2048 || (f.stride & 31) ||
+         f.bytes.size < (std::size_t(f.height) - 1) * f.stride + std::size_t(f.width) * 2)
+         throw std::invalid_argument("invalid native YUYV framebuffer view");
+ }
 diff --git a/src/gx/fast_shader.cpp b/src/gx/fast_shader.cpp
 index f99a43f..a639b0b 100644
 --- a/src/gx/fast_shader.cpp
@@ -1427,7 +1526,7 @@ index f99a43f..a639b0b 100644
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..d98c586 100644
+index 25c4e8f..9218bdc 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
@@ -1459,7 +1558,84 @@ index 25c4e8f..d98c586 100644
      std::uint64_t stamps = 0, serials = 0;
      // The most bytes a copy spans, so only copies starting this close before an address can reach it.
      std::size_t widest = 0;
-@@ -920,6 +926,11 @@ struct GlesDirect::Impl {
+@@ -788,9 +794,39 @@ struct GlesDirect::Impl {
+         TevUniforms tev;
+         StateGroups groups;
+         std::uint32_t index = 0;
++        float frozen_depth = -1;
+         bool expanded = false;
+     };
+     std::array<std::array<StatePlan, 2>, 2048> state_plans;
++    // Z freeze (GXSetCoPlanar): draws take the depth plane of the last primitive before them. Only planes of one depth
++    // are followed (-1: none), which games draw as a small primitive of its own. Others keep the draw's own depth.
++    bool freezes_z = false;
++    float reference_depth = -1;
++    static bool z_frozen(const State& state) { return state.bp(0) & (1u << 19); }
++    float frozen_depth(const State& state) const { return z_frozen(state) ? reference_depth : -1; }
++    void track_reference_depth(const State& state, const Draw& draw, MemoryReader& memory) {
++        if (z_frozen(state)) {
++            freezes_z = true;
++            return;
++        }
++        if (!freezes_z) return;
++        reference_depth = -1;
++        std::array<float, 6> box;
++        if (draw.vertex_count > 4 || line_point(draw) || !position_box(state, draw, memory, box)) return;
++        float m[12];
++        std::memcpy(m, state.xf_data() + state.matrix_index(0) * 4, sizeof m);
++        const Projection projection(state);
++        float low = INFINITY, high = -INFINITY;
++        for (unsigned c = 0; c < 8; ++c) {
++            const auto corner = project_corner(m, projection, box, c);
++            if (!(corner.w > 0)) return;
++            const float z = (corner.eye_z * projection.p[4] + projection.p[5]) / corner.w;
++            const float depth = (z * xf_float(state, xf_viewport + 2) + xf_float(state, xf_viewport + 5)) / 16777216.0f;
++            low = std::min(low, depth);
++            high = std::max(high, depth);
++        }
++        if (high - low <= 1.0f / (1 << 20)) reference_depth = std::clamp(high, 0.0f, 1.0f);
++    }
+     DrawStatus grouped_state(const State& state, const Program& program, TextureCmprModel cmpr, StatePlan& out) {
+         std::array<std::uint32_t, 32> raster{};
+         unsigned n = 0;
+@@ -805,12 +841,16 @@ struct GlesDirect::Impl {
+         raster[n++] = state.bp(0xf4);
+         raster[n++] = state.bp(0xf5);
+         raster[n++] = state.efb().height;
++        std::memcpy(&raster[n++], &out.frozen_depth, 4);
+         raster[n++] = program.plan->fast | (program.plan->rgba6 << 1) | (program.plan->early_depth << 2) |
+                       (program.plan->needs_fetch << 3) | (program.plan->fog << 4);
+         auto status = group_plan(
+             raster_plans, TextureCmprModel{}, raster, out.raster,
+             [&](auto& result) {
+-                return plan_direct_raster(state, *program.plan, result, limits.guard_band, limits.fractional_viewport);
++                const auto planned =
++                    plan_direct_raster(state, *program.plan, result, limits.guard_band, limits.fractional_viewport);
++                if (out.frozen_depth >= 0) result.raster.depth_range = {out.frozen_depth, out.frozen_depth};
++                return planned;
+             },
+             stats.raster_plan_hits, out.groups.raster);
+         if (!status) return status;
+@@ -860,8 +900,9 @@ struct GlesDirect::Impl {
+         const bool indirect = program.plan->indirect.lookup_mask;
+         const auto hash = registers.hash(true, indirect);
+         auto& ways = state_plans[(hash ^ (reinterpret_cast<std::uintptr_t>(&program) >> 4)) % state_plans.size()];
++        const float frozen = frozen_depth(state);
+         const auto holds = [&](const StatePlan& s) {
+-            return s.program == &program && s.hash == hash && s.cmpr == cmpr;
++            return s.program == &program && s.hash == hash && s.cmpr == cmpr && s.frozen_depth == frozen;
+         };
+         auto& cached = ways[holds(ways[0]) ? 0 : holds(ways[1]) ? 1 : ways[0].used > ways[1].used];
+         cached.used = ++sequence;
+@@ -885,6 +926,7 @@ struct GlesDirect::Impl {
+         } else {
+             ++stats.state_misses;
+             cached.program = nullptr;
++            cached.frozen_depth = frozen;
+             const auto status = grouped_state(state, program, cmpr, cached);
+             if (!status) return status;
+             cached.program = &program;
+@@ -920,6 +962,11 @@ struct GlesDirect::Impl {
          std::uint64_t bp = 0;
          std::uint32_t word = 0;
      } last_registers;
@@ -1471,7 +1647,7 @@ index 25c4e8f..d98c586 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1301,7 @@ struct GlesDirect::Impl {
+@@ -1290,6 +1337,7 @@ struct GlesDirect::Impl {
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
@@ -1479,7 +1655,7 @@ index 25c4e8f..d98c586 100644
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,6 +1314,12 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1350,15 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -1491,8 +1667,12 @@ index 25c4e8f..d98c586 100644
 +    }
      // Batched positions are in eye space, so the program may read no object-space input.
      static bool batchable(const DirectProgram& p) {
-         return p.fast && !p.transform.latched_normal && !transform_reads_object_space(p.transform);
-@@ -1616,6 +1634,7 @@ struct GlesDirect::Impl {
+-        return p.fast && !p.transform.latched_normal && !transform_reads_object_space(p.transform);
++        return p.fast && !p.transform.latched() && !transform_reads_object_space(p.transform);
+     }
+     template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
+         const auto range = program_index.equal_range(hash);
+@@ -1616,6 +1670,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -1500,7 +1680,7 @@ index 25c4e8f..d98c586 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -2455,6 +2474,30 @@ struct GlesDirect::Impl {
+@@ -2455,6 +2510,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -1531,7 +1711,7 @@ index 25c4e8f..d98c586 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2552,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2588,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -1539,7 +1719,7 @@ index 25c4e8f..d98c586 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -3423,6 +3467,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3503,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -1555,7 +1735,13 @@ index 25c4e8f..d98c586 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3670,19 +3723,25 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3754,31 @@ struct GlesDirect::Impl {
+             ++stats.zero_area;
+             return;
+         }
++        track_reference_depth(state, draw, memory);
+         if (!line_point(draw) && early_outside_clip(state, draw, memory)) {
+             ++stats.culled_draws;
              return;
          }
          auto& p = program(state, draw);
@@ -1583,7 +1769,18 @@ index 25c4e8f..d98c586 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3919,6 +3978,96 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3807,8 @@ struct GlesDirect::Impl {
+             }
+             last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
+         }
+-        if (p.plan->transform.latched_normal) resolve_latch();
+-        const std::uint64_t latch_used = p.plan->transform.latched_normal ? latch_revision + 1 : 0;
++        if (p.plan->transform.latched()) resolve_latch();
++        const std::uint64_t latch_used = p.plan->transform.latched() ? latch_revision + 1 : 0;
+         const bool full = format.matrices;
+         const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
+                                      last_uniform.registers == state.xf_register_revision() &&
+@@ -3919,6 +4015,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -1680,7 +1877,7 @@ index 25c4e8f..d98c586 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4500,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4537,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -1689,7 +1886,7 @@ index 25c4e8f..d98c586 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4540,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4577,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -1709,7 +1906,7 @@ index 25c4e8f..d98c586 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4709,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4746,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -1719,10 +1916,69 @@ index 25c4e8f..d98c586 100644
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..65df61f 100644
+index 38f1868..042ad33 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
-@@ -2621,10 +2621,12 @@ ivec4 pair(int x,int y){
+@@ -376,11 +376,11 @@ struct GlesRenderer::Impl {
+     GLint store_source = -1, store_offset = -1;
+     GLsizeiptr materialize_bytes = 0;
+     GLuint copy_program = 0, present_program = 0, copy_framebuffer = 0, copy_texture = 0;
+-    GLint copy_geometry = -1, copy_filter = -1, present_source = -1, present_destination = -1;
++    GLint copy_geometry = -1, copy_filter = -1, copy_row = -1, present_source = -1, present_destination = -1;
+     // Fast shading keeps XFB copies in RGB, without the YUYV encode and VI decode passes.
+     GLuint copy_rgb_program = 0, present_rgb_program = 0, copy_rgb_taps_program = 0;
+     GLint copy_rgb_taps = -1;
+-    GLint copy_rgb_geometry = -1, copy_rgb_filter = -1;
++    GLint copy_rgb_geometry = -1, copy_rgb_filter = -1, copy_rgb_row = -1;
+     bool rgb_xfb() const { return direct && limits.direct.shading == DirectShading::fast; }
+     std::array<GLint, 16> clear_colors{};
+     struct Texture {
+@@ -1907,6 +1907,7 @@ precision highp int;
+ uniform sampler2D uImage;
+ uniform ivec4 uGeometry;
+ uniform ivec4 uFilter;
++uniform int uRow;
+ layout(location=0) out vec4 color;
+ ivec3 sampleRgb(int x,int y){return ivec3(floor(texelFetch(uImage,ivec2(x,GX_EFB_TOP-y),0).rgb*255.0+0.5));}
+ ivec3 filtered(int x,int y){
+@@ -1920,7 +1921,7 @@ ivec3 filtered(int x,int y){
+               (439*c.r-368*c.g-71*c.b+128000)/1000);
+ }
+ void main(){
+- ivec2 p=ivec2(gl_FragCoord.xy);int x=uGeometry.x+p.x*2;int y=uGeometry.y+p.y;
++ ivec2 p=ivec2(gl_FragCoord.xy);int x=uGeometry.x+p.x*2;int y=uGeometry.y+p.y-uRow;
+  ivec3 l=filtered(x-1,y),m=filtered(x,y),r=filtered(x+1,y);
+  color=vec4(m.x,(l.y+2*m.y+r.y)/4,r.x,(l.z+2*m.z+r.z)/4)/255.0;
+ })GLSL";
+@@ -1964,6 +1965,7 @@ void main(){
+         if (copy) {
+             copy_geometry = glGetUniformLocation(name, "uGeometry");
+             copy_filter = glGetUniformLocation(name, "uFilter");
++            copy_row = glGetUniformLocation(name, "uRow");
+         } else {
+             present_source = glGetUniformLocation(name, "uSource");
+             present_destination = glGetUniformLocation(name, "uDestination");
+@@ -1979,9 +1981,10 @@ precision highp int;
+ uniform sampler2D uImage;
+ uniform ivec4 uGeometry;
+ uniform ivec4 uFilter;
++uniform int uRow;
+ layout(location=0) out vec4 color;
+ void main(){
+- ivec2 p=ivec2(gl_FragCoord.xy);int x=uGeometry.x+p.x;int y=uGeometry.y+p.y;
++ ivec2 p=ivec2(gl_FragCoord.xy);int x=uGeometry.x+p.x;int y=uGeometry.y+p.y-uRow;
+  int top=((uFilter.w&1)!=0)?uGeometry.y:0;
+  int bottom=((uFilter.w&2)!=0)?uGeometry.y+uGeometry.w-1:GX_EFB_TOP;
+  vec3 sum=texelFetch(uImage,ivec2(x,GX_EFB_TOP-clamp(y-1,top,bottom)),0).rgb*float(uFilter.x)+
+@@ -2036,6 +2039,7 @@ void main(){
+         glUniform1i(glGetUniformLocation(copy_rgb_program, "uImage"), 0);
+         copy_rgb_geometry = glGetUniformLocation(copy_rgb_program, "uGeometry");
+         copy_rgb_filter = glGetUniformLocation(copy_rgb_program, "uFilter");
++        copy_rgb_row = glGetUniformLocation(copy_rgb_program, "uRow");
+         glUseProgram(present_rgb_program);
+         glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
+         gl_check("native RGB display-copy/presentation shader");
+@@ -2621,10 +2625,12 @@ ivec4 pair(int x,int y){
      }
      void materialize(const GlesResidentCopy& c) {
          // The game reused the memory.
@@ -1738,7 +1994,7 @@ index 38f1868..65df61f 100644
          // Its bytes have landed in memory.
          if (c.landed) return;
          const auto width = c.plan.destination_width(), height = c.plan.destination_height();
-@@ -2638,7 +2640,8 @@ ivec4 pair(int x,int y){
+@@ -2638,7 +2644,8 @@ ivec4 pair(int x,int y){
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
              gl_check("resident texture-copy materialization");
@@ -1748,7 +2004,7 @@ index 38f1868..65df61f 100644
              return;
          }
          const auto bytes = GLsizeiptr(width) * height * 4;
-@@ -2664,7 +2667,7 @@ ivec4 pair(int x,int y){
+@@ -2664,7 +2671,7 @@ ivec4 pair(int x,int y){
          std::vector<std::uint8_t> pixels(mapped, mapped + bytes);
          glUnmapBuffer(GL_COPY_READ_BUFFER);
          glBindBuffer(GL_COPY_READ_BUFFER, 0);
@@ -1757,7 +2013,90 @@ index 38f1868..65df61f 100644
          gl_check("resident texture-copy materialization");
      }
      // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
-@@ -3666,8 +3669,13 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3454,11 +3461,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
+         throw std::invalid_argument("invalid display-copy clear operation");
+     if (p.clear) g.count_strip_write(*p.clear);
+     const auto serial = ++g.display_copies;
++    const auto* picture = destination - std::size_t(p.row) * p.stride;
+     const auto old = std::find_if(g.copy_serials.begin(), g.copy_serials.end(),
+-                                  [&](const auto& entry) { return entry.first == destination; });
++                                  [&](const auto& entry) { return entry.first == picture; });
+     if (old != g.copy_serials.end()) g.copy_serials.erase(old);
+     else if (g.copy_serials.size() == 8) g.copy_serials.pop_front();
+-    g.copy_serials.emplace_back(destination, serial);
++    g.copy_serials.emplace_back(picture, serial);
+     sync_stats::Context ctx("gl: display copy");
+     g.execute([&g, p, destination] { g.copy_display_gl(p, destination); }, false);
+ }
+@@ -3469,19 +3477,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+         g.copy_surface();
+         g.display_programs(true);
+         g.fullscreen_state();
+-        auto xfb = std::find_if(g.xfbs.begin(), g.xfbs.end(), [&](const auto& x) { return x.data == destination; });
++        const auto* picture = destination - std::size_t(p.row) * p.stride;
++        const int rows = p.picture_rows();
++        auto xfb = std::find_if(g.xfbs.begin(), g.xfbs.end(), [&](const auto& x) { return x.data == picture; });
+         const bool rgb = g.rgb_xfb();
+         if (rgb) g.rgb_display_programs();
+         const int texels = rgb ? p.width : p.width / 2;
+         if (g.direct) {
+-            if (xfb == g.xfbs.end() || xfb->width != texels || xfb->height != p.height) {
++            if (xfb == g.xfbs.end() || xfb->width != texels || xfb->height != rows) {
++                std::optional<Impl::Xfb> previous;
+                 if (xfb != g.xfbs.end()) {
+                     g.release_shown(xfb->texture);
+-                    glDeleteFramebuffers(1, &xfb->framebuffer);
+-                    glDeleteTextures(1, &xfb->texture);
++                    previous = *xfb;
+                     g.xfbs.erase(xfb);
+                 }
+-                Impl::Xfb created{destination, 0, texels, p.height};
++                Impl::Xfb created{picture, 0, texels, rows};
+                 glGenTextures(1, &created.texture);
+                 glActiveTexture(GL_TEXTURE0);
+                 glBindTexture(GL_TEXTURE_2D, created.texture);
+@@ -3491,6 +3501,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+                 glGenFramebuffers(1, &created.framebuffer);
+                 render_pass.bind(GL_FRAMEBUFFER, created.framebuffer);
+                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
++                if (previous) {
++                    // The parts copied before this one.
++                    if (p.row && previous->width == texels) {
++                        const int kept = std::min(previous->height, rows);
++                        render_pass.bind(GL_READ_FRAMEBUFFER, previous->framebuffer);
++                        glBlitFramebuffer(0, 0, texels, kept, 0, 0, texels, kept, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                        render_pass.drawn();
++                    }
++                    glDeleteFramebuffers(1, &previous->framebuffer);
++                    glDeleteTextures(1, &previous->texture);
++                }
+                 g.xfbs.push_back(created);
+                 xfb = g.xfbs.end() - 1;
+             }
+@@ -3504,11 +3525,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+             }
+             render_pass.bind(GL_FRAMEBUFFER, g.copy_framebuffer);
+         }
+-        glViewport(0, 0, texels, p.height);
++        const int row = g.direct ? p.row : 0;
++        glViewport(0, row, texels, p.height);
+         glBindVertexArray(g.vao);
+         glActiveTexture(GL_TEXTURE0);
+         glBindTexture(GL_TEXTURE_2D, g.color);
+-        const bool taps = rgb && p.y == 0 && p.height == efb_height && p.filter[0] == p.filter[2] &&
++        const bool taps = rgb && !row && p.y == 0 && p.height == efb_height && p.filter[0] == p.filter[2] &&
+                           p.filter[0] + p.filter[1] + p.filter[2] == 64;
+         if (taps) {
+             glUseProgram(g.copy_rgb_taps_program);
+@@ -3520,6 +3542,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+             glUniform4i(rgb ? g.copy_rgb_geometry : g.copy_geometry, p.x, p.y, p.width, p.height);
+             glUniform4i(rgb ? g.copy_rgb_filter : g.copy_filter, p.filter[0], p.filter[1], p.filter[2],
+                         int(p.clamp_top) | (int(p.clamp_bottom) << 1));
++            glUniform1i(rgb ? g.copy_rgb_row : g.copy_row, row);
+         }
+         render_pass.draw_full_viewport();
+         glBindSampler(0, 0);
+@@ -3666,8 +3689,13 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          return;
      }
      try {
@@ -1772,7 +2111,7 @@ index 38f1868..65df61f 100644
          if (p.clear) g.count_strip_write(*p.clear);
          std::shared_ptr<Impl::WriteBack> write_back;
          if (contents || g.writes_back(token, required)) {
-@@ -3694,7 +3702,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3694,7 +3722,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          }
          const auto target = g.direct->resident_copy(p, token, destination, capacity,
                                                      write_back ? write_back->sequence : 0, contents != nullptr);
@@ -1786,7 +2125,7 @@ index 38f1868..65df61f 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
-@@ -3800,7 +3813,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3800,7 +3833,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
      bool done;
      {
          sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
@@ -1795,7 +2134,7 @@ index 38f1868..65df61f 100644
      }
      if (q.failure) std::rethrow_exception(q.failure);
      if (!done) throw std::runtime_error(timeout);
-@@ -3808,7 +3821,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3808,7 +3841,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
  void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
      wait_collected([&] { collect_write_backs(sequence); },
                     [&] { return read_write_backs.load(std::memory_order_acquire) >= sequence; },
@@ -1804,7 +2143,7 @@ index 38f1868..65df61f 100644
  }
  void GlesRenderer::release_resident(std::uint32_t token, std::size_t bytes) {
      STARLET_GX_TRACE_RENDERER(release_resident, [&](trace::Encoder& e) {
-@@ -4157,7 +4170,7 @@ void GlesRenderer::wait_snapshot(int index) {
+@@ -4157,7 +4190,7 @@ void GlesRenderer::wait_snapshot(int index) {
  }
  void GlesRenderer::Impl::wait_readback(int index) {
      wait_collected([&] { collect_snapshots(index); }, [&] { return snapshot_ready(index); },
@@ -1814,7 +2153,7 @@ index 38f1868..65df61f 100644
  namespace {
  std::uint32_t packed_depth(const std::uint8_t* p) {
 diff --git a/src/gx/raster.cpp b/src/gx/raster.cpp
-index bdc6cd1..06d5898 100644
+index bdc6cd1..f21ea80 100644
 --- a/src/gx/raster.cpp
 +++ b/src/gx/raster.cpp
 @@ -120,11 +120,13 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot& r, bool rgba6_copy, Guar
@@ -1834,6 +2173,46 @@ index bdc6cd1..06d5898 100644
          return plan_gles_raster(rounded, rgba6_copy, guard_band, FractionalViewport::reject);
      }
      if (guard_band == GuardBand::clip_to_viewport && r.scissor.width && r.scissor.height &&
+@@ -193,12 +195,15 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
+     auto reject = [](const char* message) { return GlesRasterResult{{RasterError::unsupported_state, message}, {}}; };
+     const bool rgba6 = (r.pixel_control & 7) == 1;
+     RasterSnapshot base = r;
+-    base.pixel_control = r.pixel_control & ~7u;
++    // Antialiasing (RGB565 with compressed Z16) draws one sample at full depth.
++    base.pixel_control = r.pixel_control & ~0x3fu;
++    // The caller sets the depth of draws with frozen Z.
++    base.gen_mode = r.gen_mode & ~(1u << 9 | 1u << 19);
+     base.color_mode = r.color_mode & ~((1u << 1) | (1u << 11) | 1u);
+     base.destination_alpha = r.destination_alpha & ~0x100u;
+     base.fog[0] &= ~(1u << 10);
+     base.fog[9] &= ~(7u << 21);
+-    if ((r.pixel_control & 7) > 1) return reject("fast GLES domain requires RGB8 or RGBA6");
++    if ((r.pixel_control & 7) > 2) return reject("fast GLES domain requires RGB8, RGBA6 or RGB565");
+     if (r.destination_alpha & 0x600) return reject("YUV destination state is not implemented");
+     auto planned = plan_gles_raster(base, false, guard_band, fractional);
+     if (!planned) return planned;
+diff --git a/src/gx/state.cpp b/src/gx/state.cpp
+index 331605f..3baeef3 100644
+--- a/src/gx/state.cpp
++++ b/src/gx/state.cpp
+@@ -33,7 +33,7 @@ constexpr auto bp_mapping = [] {
+         m = RegisterMapping{};
+         if (a == 0) {
+             m.program = 25;
+-            m.mask = ~0xc000u;
++            m.mask = ~0x8c200u;
+         } else if (a >= 0x10 && a < 0x20) m.program = 26 + a - 0x10;
+         else if (a >= 0x25 && a < 0x30) m.program = 42 + a - 0x25;
+         else if (a >= 0xc0 && a < 0xe0) m.program = 53 + a - 0xc0;
+@@ -170,7 +170,7 @@ void State::rebuild_registers() const {
+         p[9 + i] = xf_[0x1040 + i];
+         p[17 + i] = xf_[0x1050 + i];
+     }
+-    p[25] = bp_[0] & ~0xc000u;
++    p[25] = bp_[0] & ~0x8c200u;
+     for (unsigned i = 0; i < 16; ++i) p[26 + i] = bp_[0x10 + i];
+     for (unsigned i = 0; i < 11; ++i) p[42 + i] = bp_[0x25 + i];
+     for (unsigned i = 0; i < 32; ++i) p[53 + i] = bp_[0xc0 + i];
 diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
 index 0ec6db0..6b6637f 100644
 --- a/src/gx/texture.cpp
@@ -1860,6 +2239,54 @@ index 0ec6db0..6b6637f 100644
      d.width = static_cast<std::uint16_t>((image & 1023) + 1);
      d.height = static_cast<std::uint16_t>(((image >> 10) & 1023) + 1);
      const auto& extent = state.texture_extent(map);
+diff --git a/src/gx/texture_copy.cpp b/src/gx/texture_copy.cpp
+index 3bfcfdb..fd0ab62 100644
+--- a/src/gx/texture_copy.cpp
++++ b/src/gx/texture_copy.cpp
+@@ -50,8 +50,8 @@ TextureCopy plan_texture_copy(const State& state, TextureCopyRegisters r, bool c
+     if ((r.source >> 24) != 0x49 || (r.size >> 24) != 0x4a || (r.stride >> 24) != 0x4d || (r.source & 0x00f00000) ||
+         (r.size & 0x00f00000) || (r.stride & 0x00fffc00) || (r.command & ~allowed) || (id && id != 0x52) ||
+         (conversion != 2 && conversion != 3) || (conversion == 3 && (r.depth || format > 3)) ||
+-        (r.depth && !depth_format(format)) || (state.bp(0) & (1u << 9)) || (state.bp(0x43) & 0x38) ||
+-        ((state.bp(0x43) & 7) > 1 && !(r.depth && (state.bp(0x43) & 7) == 3)))
++        (r.depth && !depth_format(format)) ||
++        ((state.bp(0x43) & 7) > 2 && !(r.depth && (state.bp(0x43) & 7) == 3)))
+         throw std::runtime_error("unsupported native texture-copy AA/depth/scale/field/conversion");
+     TextureCopy p;
+     p.efb = state.efb();
+diff --git a/src/gx/trace/format.hpp b/src/gx/trace/format.hpp
+index 1aa3dd3..918db90 100644
+--- a/src/gx/trace/format.hpp
++++ b/src/gx/trace/format.hpp
+@@ -246,8 +246,12 @@ inline void put(Writer& w, const DisplayCopy& c) {
+     for (auto f : c.filter) w.u32(f);
+     w.u8(c.clamp_top);
+     w.u8(c.clamp_bottom);
+-    w.u8(c.rgba6);
++    w.u8(std::uint8_t(c.rgba6) | (c.rows ? 2 : 0));
+     put(w, c.clear);
++    if (c.rows) {
++        w.i32(c.row);
++        w.i32(c.rows);
++    }
+ }
+ inline void get(Reader& r, DisplayCopy& c) {
+     c.efb.height = r.i32();
+@@ -259,8 +263,13 @@ inline void get(Reader& r, DisplayCopy& c) {
+     for (auto& f : c.filter) f = r.u32();
+     c.clamp_top = r.u8();
+     c.clamp_bottom = r.u8();
+-    c.rgba6 = r.u8();
++    const auto flags = r.u8();
++    c.rgba6 = flags & 1;
+     get(r, c.clear);
++    if (flags & 2) {
++        c.row = r.i32();
++        c.rows = r.i32();
++    }
+ }
+ 
+ inline void put(Writer& w, const TextureCopy& c) {
 diff --git a/src/gx/trace/recorder.cpp b/src/gx/trace/recorder.cpp
 index a49f8b1..685dd88 100644
 --- a/src/gx/trace/recorder.cpp
@@ -2181,6 +2608,71 @@ index df5daea..7ad46a8 100644
      bool entered_ = false, outermost_ = false, recorded_ = false, boundary_ = false;
  };
  
+diff --git a/src/gx/transform.cpp b/src/gx/transform.cpp
+index 2da2ba5..b3fed62 100644
+--- a/src/gx/transform.cpp
++++ b/src/gx/transform.cpp
+@@ -60,6 +60,13 @@ bool uses_emboss(const TransformPipeline& p) {
+         if (p.texgens[i].type == 1) return true;
+     return false;
+ }
++bool reads_tangents(const TransformPipeline& p) {
++    for (unsigned i = 0; i < p.texgen_count; ++i) {
++        const auto& t = p.texgens[i];
++        if (t.type == 1 || (t.type == 0 && (t.source_row == 3 || t.source_row == 4))) return true;
++    }
++    return false;
++}
+ TransformStatus validate(const TransformPipeline& p) {
+     if (p.color_count > 2 || p.texgen_count > 8 || p.computed_colors > 3 || p.raster_colors > 3 ||
+         p.vertex_colors > 3 || (p.normal_components != 0 && p.normal_components != 3 && p.normal_components != 9))
+@@ -186,10 +193,9 @@ TransformEvaluation evaluate_prepared(const TransformPipeline& p, const Transfor
+         return r;
+     }
+     const TransformVector source{v.position[0], v.position[1], v.position[2], 1};
+-    std::array<float, 9> latched{};
+-    if (p.latched_normal)
+-        for (unsigned k = 0; k < 9; ++k) latched[k] = u.latched_normal[k / 3][k % 3];
+-    const auto& vn = p.latched_normal ? latched : v.normal;
++    auto vn = v.normal;
++    if (p.latched_normal || p.latched_tangents)
++        for (unsigned k = p.latched_normal ? 0 : 3; k < 9; ++k) vn[k] = u.latched_normal[k / 3][k % 3];
+     auto& o = r.output;
+     for (unsigned k = 0; k < 3; ++k) o.eye_position[k] = dot(u.position[row + k], source);
+     if (transform_normal) {
+@@ -388,6 +394,11 @@ TransformStatus capture_transform_pipeline(const State& s, const VertexLayout& l
+             p.latched_normal = true;
+         }
+     }
++    // The XF keeps the binormal and tangent of the last vertex that had them (Rogue Leader's bump maps).
++    if (p.normal_components == 3 && reads_tangents(p)) {
++        p.normal_components = 9;
++        p.latched_tangents = true;
++    }
+     return validate(p);
+ }
+ 
+@@ -687,7 +698,7 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
+              static_cast<std::uint8_t>(batched),
+              affine,
+              static_cast<std::uint8_t>(compact),
+-             static_cast<std::uint8_t>(p.latched_normal),
++             static_cast<std::uint8_t>(p.latched_normal | p.latched_tangents << 1),
+              static_cast<std::uint8_t>(instanced)};
+     if (batched && instanced) {
+         r.status = fail(TransformError::unsupported_state, "a transform is batched or instanced");
+@@ -820,7 +831,10 @@ void main() {
+         g << "    gx_eye = vec3(dot(u_matrix[pn],position),dot(u_matrix[pn+1],position),dot(u_matrix[pn+2],position));\n";
+     }
+     if (!batched) {
+-        if (p.latched_normal)
++        if (p.latched_tangents && !p.latched_normal)
++            g << "    vec3 normalIn = a_normal;\n    vec3 binormalIn = u_latched_normal[1].xyz;\n"
++                 "    vec3 tangentIn = u_latched_normal[2].xyz;\n";
++        else if (p.latched_normal)
+             g << "    vec3 normalIn = u_latched_normal[0].xyz;\n    vec3 binormalIn = u_latched_normal[1].xyz;\n"
+                  "    vec3 tangentIn = u_latched_normal[2].xyz;\n";
+         else g << "    vec3 normalIn = a_normal;\n    vec3 binormalIn = a_binormal;\n    vec3 tangentIn = a_tangent;\n";
 diff --git a/src/gx/vertex_stream.cpp b/src/gx/vertex_stream.cpp
 index b9d3252..9fcefc8 100644
 --- a/src/gx/vertex_stream.cpp
@@ -2646,11 +3138,120 @@ index 03d0da0..a804aa0 100644
      for (auto [reg, value] : unsupported) {
          Fixture t;
          t.bp(reg, value);
+diff --git a/tests/gx/gles/fake_gles.cpp b/tests/gx/gles/fake_gles.cpp
+index 977e4f1..8e8aa4b 100644
+--- a/tests/gx/gles/fake_gles.cpp
++++ b/tests/gx/gles/fake_gles.cpp
+@@ -143,6 +143,7 @@ std::vector<GLsync> fences, waited_fences;
+ // Waited for on the GPU, by glWaitSync.
+ std::vector<GLsync> server_waited_fences;
+ GLenum depth_func = GL_LESS;
++GLfloat depth_near = 0, depth_far = 1;
+ std::array<GLboolean, 4> color_mask{{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE}};
+ // Draws that write only alpha, and the state of the last one.
+ unsigned alpha_only_draws = 0;
+@@ -263,7 +264,10 @@ void glBlendEquation(GLenum mode) {}
+ void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {}
+ void glFrontFace(GLenum) {}
+ void glDepthFunc(GLenum func) { fake::depth_func = func; }
+-void glDepthRangef(GLfloat, GLfloat) {}
++void glDepthRangef(GLfloat near, GLfloat far) {
++    fake::depth_near = near;
++    fake::depth_far = far;
++}
+ void glCullFace(GLenum) {}
+ void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
+ void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..f535b73 100644
+index 465317c..cf39e34 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
-@@ -1909,6 +1909,105 @@ void resident_copy_chain() {
+@@ -29,6 +29,7 @@ extern bool track_uniforms;
+ extern std::array<GLboolean, 4> color_mask;
+ extern unsigned alpha_only_draws;
+ extern GLenum alpha_only_depth_func, depth_func;
++extern GLfloat depth_near, depth_far;
+ extern GLboolean alpha_only_depth_mask, depth_mask;
+ extern bool alpha_only_blend;
+ extern std::array<double, 4> alpha_only_constant;
+@@ -738,6 +739,76 @@ void repeated_presentation() {
+     check(packet.present_framebuffer(frame, 640, 480) && packet.present_framebuffer(frame, 640, 480),
+           "without the direct path every retrace presents");
+ }
++void display_copy_in_parts() {
++    GlesRenderer renderer;
++    Fixture f;
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++    DisplayCopy top;
++    top.width = 16;
++    top.height = 10;
++    top.stride = 64;
++    top.filter = {{0, 64, 0}};
++    top.clamp_top = top.clamp_bottom = true;
++    top.rows = 18;
++    DisplayCopy bottom = top;
++    bottom.row = 8;
++    alignas(32) std::array<std::uint8_t, 18 * 64> bytes{};
++    const FramebufferView frame{{bytes.data(), bytes.size()}, 16, 18, 64};
++    auto first = top;
++    first.rows = 0; // the first frame doesn't know of the second part yet
++    renderer.copy_display(first, bytes.data(), bytes.size());
++    renderer.copy_display(bottom, bytes.data() + 8 * 64, bytes.size() - 8 * 64);
++    fake::unpack_required = 0;
++    check(renderer.present_framebuffer(frame, 640, 480) && !fake::unpack_required,
++          "both parts are presented as one picture from the GPU");
++    renderer.copy_display(top, bytes.data(), bytes.size());
++    check(renderer.present_framebuffer(frame, 640, 480), "a new top part changes the picture");
++    renderer.copy_display(bottom, bytes.data() + 8 * 64, bytes.size() - 8 * 64);
++    check(renderer.present_framebuffer(frame, 640, 480) && !fake::unpack_required, "so does a new bottom part");
++    bottom.row = 9;
++    rejects([&] { renderer.copy_display(bottom, bytes.data() + 9 * 64, bytes.size() - 9 * 64); },
++            "a part past the picture's end is refused");
++}
++void frozen_depth() {
++    GlesLimits limits;
++    limits.direct.shading = DirectShading::fast;
++    limits.direct.background_programs = false;
++    GlesRenderer renderer(limits);
++    Fixture f;
++    const auto draw = [&](float z, float slope = 0) {
++        for (unsigned v = 0; v < 4; ++v) {
++            std::vector<std::uint8_t> depth;
++            append_float(depth, z + slope * float(v));
++            std::copy(depth.begin(), depth.end(), f.vertices.begin() + v * 32 + 8);
++        }
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        renderer.wait_until_idle();
++    };
++    const auto freeze = [&](bool on) { f.bp(0, on ? 0x80012 : 0x12); };
++    const auto drawn_at = [](float z) {
++        return std::fabs(fake::depth_near - z) < 1e-6f && std::fabs(fake::depth_far - z) < 1e-6f;
++    };
++    const auto own_depth = [] { return fake::depth_near == 0 && fake::depth_far == 1; };
++    // The first frozen draws only show that the game freezes Z.
++    freeze(true);
++    draw(-.5f);
++    check(own_depth(), "without a reference plane a draw keeps its own depth");
++    for (const float layer : {.25f, .75f}) {
++        freeze(false);
++        draw(layer - 1);
++        check(own_depth(), "the reference primitive is drawn at its own depth");
++        freeze(true);
++        draw(-.9f, .1f);
++        check(drawn_at(layer), "a frozen draw takes the reference depth");
++        draw(-.1f);
++        check(drawn_at(layer), "frozen draws don't move the reference plane");
++    }
++    freeze(false);
++    draw(-.9f, .1f);
++    freeze(true);
++    draw(-.5f);
++    check(own_depth(), "a sloped reference plane is not followed");
++}
+ void own_programs_are_listed() {
+     char base[] = "/tmp/starlet-own-programs-XXXXXX";
+     check(mkdtemp(base) != nullptr, "temporary directory");
+@@ -1909,6 +1980,105 @@ void resident_copy_chain() {
      fake::map_pattern = false;
      fake::read_pattern_row = 0;
  }
@@ -2756,7 +3357,7 @@ index 465317c..f535b73 100644
  void dma_over_resident_copies() {
      Fixture f;
      f.memory.bytes.resize(512, 0xa5);
-@@ -3591,6 +3690,51 @@ void direct_batched_vertex_fog() {
+@@ -3591,6 +3761,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -2808,7 +3409,16 @@ index 465317c..f535b73 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5226,6 +5370,8 @@ int main() {
+@@ -5202,6 +5417,8 @@ int main() {
+         efb_layout_boundary();
+         display_copy_boundary();
+         repeated_presentation();
++        display_copy_in_parts();
++        frozen_depth();
+         own_programs_are_listed();
+         large_texture_working_set();
+         direct_draw_path();
+@@ -5226,6 +5443,8 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -2817,7 +3427,7 @@ index 465317c..f535b73 100644
          resident_copy_chain();
          dma_over_resident_copies();
          stamped_resident_copies();
-@@ -5263,6 +5409,8 @@ int main() {
+@@ -5263,6 +5482,8 @@ int main() {
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();
@@ -2827,10 +3437,28 @@ index 465317c..f535b73 100644
          direct_guard_band_discard();
          direct_indexed_clip_culling();
 diff --git a/tests/gx/raster_tests.cpp b/tests/gx/raster_tests.cpp
-index e7a983e..ca1fae0 100644
+index e7a983e..8ab3dd0 100644
 --- a/tests/gx/raster_tests.cpp
 +++ b/tests/gx/raster_tests.cpp
-@@ -553,6 +553,18 @@ void fractional_viewport() {
+@@ -295,6 +295,17 @@ void coverage_oracle() {
+         }
+     }
+ }
++void antialiased_format() {
++    // GXSetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_FAR), as Rogue Leader sets for its two-part 480-line frames.
++    Fixture f, plain;
++    f.bp(0x43, 2 | 3u << 3);
++    f.bp(0x00, 0x211);
++    const auto c = f.capture(), same = plain.capture();
++    const auto p = plan_gles_raster_fast(*c.snapshot), q = plan_gles_raster_fast(*same.snapshot);
++    check(p && q && p.plan == q.plan, "the antialiased format draws like RGB8");
++    f.bp(0x43, 3);
++    check(!plan_gles_raster_fast(*f.capture().snapshot), "draws into a depth format are refused");
++}
+ void preserved_state_and_gates() {
+     const std::pair<unsigned, unsigned> unsupported[] = {
+         {0x00, 0x111},  {0x00, 0x211},  {0x00, 0x80011}, {0x40, 0x20},     {0x41, 0xf4ab},   {0x41, 0xfca9},
+@@ -553,6 +564,18 @@ void fractional_viewport() {
      p = plan_gles_raster_fast(*c.snapshot, GuardBand::reject, FractionalViewport::round);
      check(bool(p), "fast planning rounds the same way");
      rect(p.plan.viewport, 0, 55, 608, 448);
@@ -2849,6 +3477,14 @@ index e7a983e..ca1fae0 100644
      // Edges .25 and .5 past a pixel: the left edge stays, the right one moves out.
      f.bp(0x21, ((342u + 199) << 12) | (342u + 399));
      f.xf(0x101a, 100.125f);
+@@ -579,6 +602,7 @@ int main() {
+         depth();
+         viewport_and_scissor();
+         coverage_oracle();
++        antialiased_format();
+         preserved_state_and_gates();
+         fast_fog();
+         fog_range();
 diff --git a/tests/gx/tev_tests.cpp b/tests/gx/tev_tests.cpp
 index b0b9f0e..5f4c8d9 100644
 --- a/tests/gx/tev_tests.cpp
@@ -2965,6 +3601,49 @@ index 6d84ec2..013fe7c 100644
      t.setup(1, 7, 1, 0, 1u << 5);
      error(t.capture(), TextureError::unsupported_state);
      t.setup(1, 1, 1);
+diff --git a/tests/gx/transform_tests.cpp b/tests/gx/transform_tests.cpp
+index 2f7e10b..84f4d3f 100644
+--- a/tests/gx/transform_tests.cpp
++++ b/tests/gx/transform_tests.cpp
+@@ -313,7 +313,37 @@ void emboss() {
+     plain.texgen(0, 5, false, false);
+     plain.xf(0x103f, 2);
+     plain.xf(0x1041, (1u << 4) | (2u << 15));
+-    require(plain.capture(pv).status.error == TransformError::missing_input, "emboss without NBT is rejected");
++    require(plain.capture(pv).status.error == TransformError::missing_input, "emboss without a normal is rejected");
++    // A normal alone: the binormal and tangent come from the last vertex that had them.
++    plain.light(2, {5, 7, -4, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}, 0xffffffffu);
++    plain.normal_matrix(0, identity);
++    const auto vs = plain.vertices({pv});
++    require(bool(vs), vs.message.c_str());
++    auto layout = vs.snapshot->layout();
++    layout.normal.mode = AttributeMode::direct;
++    layout.normal.components = 3;
++    TransformPipeline p;
++    ok(capture_transform_pipeline(plain.decoder.state(), layout, 3, p));
++    require(p.latched_tangents && !p.latched_normal && p.normal_components == 9, "emboss reads the latched tangents");
++    TransformUniforms u;
++    direct_transform_uniforms(plain.decoder.state(), u);
++    u.latched_normal = {{{9, 9, 9, 0}, {1, 0, 0, 0}, {0, 1, 0, 0}}};
++    pv.normal = {0, 0, 1, 7, 7, 7, 7, 7, 7};
++    const auto r = evaluate_transform(p, u, pv, TransformArithmetic::float32_candidate_v1);
++    ok(r.status);
++    close(r.output.texcoords[1][0], 0.25f + 0.6f, "the latched binormal sets the s offset");
++    close(r.output.texcoords[1][1], 0.5f + 0.8f, "the latched tangent sets the t offset");
++    const auto shader = generate_transform_glsl(p, TransformArithmetic::float32_candidate_v1);
++    ok(shader.status);
++    require(shader.source.find("vec3 normalIn = a_normal;") != std::string::npos &&
++                shader.source.find("vec3 binormalIn = u_latched_normal[1].xyz;") != std::string::npos,
++            "latched tangents GLSL keeps the vertex normal");
++    layout.normal.components = 9;
++    TransformPipeline own;
++    ok(capture_transform_pipeline(plain.decoder.state(), layout, 3, own));
++    require(!own.latched_tangents &&
++                generate_transform_glsl(own, TransformArithmetic::float32_candidate_v1, false).key != shader.key,
++            "the latched tangents are program identity");
+ }
+ void instanced_variant() {
+     Fixture lit;
 diff --git a/tests/gx/vertex_stream_tests.cpp b/tests/gx/vertex_stream_tests.cpp
 index 7f86af5..2ec5f83 100644
 --- a/tests/gx/vertex_stream_tests.cpp
