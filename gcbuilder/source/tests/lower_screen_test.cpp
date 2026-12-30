@@ -3,6 +3,7 @@
 #include "../report.hpp"
 #include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
+#include "gcrt/runtime.hpp"
 #include "gcrt/input.hpp"
 #include <SDL.h>
 #include <csignal>
@@ -19,6 +20,9 @@ using namespace gcrt;
 const GxStats& gcrt::gx_stats() { static GxStats s; s.display_copies += 60; s.drawn_frames += 30; return s; }
 static unsigned skip;
 void gcrt::set_draw_skip(unsigned one_in) { skip = one_in; }
+// The guest memory and the ARAM, which the test does not have: the stuck report reads them, and the test makes none.
+uint8_t* gc_mem = nullptr;
+std::uint8_t* gcrt::aram() { return nullptr; }
 // A recording that takes half a second.
 static std::string recording_to; static bool recording_works = true; static int polls;
 bool gcrt::record_frames(const std::string& d, unsigned, const std::string&) { if (!recording_works) return false; recording_to = d; polls = 0; return true; }
