@@ -26,3 +26,13 @@ gcbuilder/stuck*
 build/
 __pycache__/
 *.zip
+
+# What the CI build leaves behind
+out/
+pictures/
+
+# The engine, the build folders and the release
+.engine/
+.build/
+.build-tests/
+release/
