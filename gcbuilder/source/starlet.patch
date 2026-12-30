@@ -1613,8 +1613,24 @@ index f99a43f..a639b0b 100644
  std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot& indirect, std::uint8_t maps,
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
+diff --git a/src/gx/float_array.hpp b/src/gx/float_array.hpp
+index 7ca5ba7..894d828 100644
+--- a/src/gx/float_array.hpp
++++ b/src/gx/float_array.hpp
+@@ -74,6 +74,11 @@ struct FloatArray {
+             const auto* p = indices + i * step;
+             const unsigned index = IndexBytes == 1 ? p[0] : unsigned{p[0]} << 8 | p[1];
+             if (!out && index == (IndexBytes == 1 ? 255u : 65535u)) break;
++            // Vertices are spread over the array, and the A55 stands still for each cache miss.
++            if (constexpr std::size_t ahead = 8; count - i > ahead) {
++                const auto* next = p + ahead * step;
++                __builtin_prefetch(bytes.data + (IndexBytes == 1 ? next[0] : unsigned{next[0]} << 8 | next[1]) * stride);
++            }
+             const std::size_t offset = index * stride;
+             if (offset > last) break;
+             std::uint32_t words[Components];
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..a018177 100644
+index 25c4e8f..8c562f4 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -32,6 +32,31 @@
@@ -2051,7 +2067,7 @@ index 25c4e8f..a018177 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3856,31 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3856,36 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -2069,8 +2085,15 @@ index 25c4e8f..a018177 100644
 +        }
          if (line_point(draw)) {
              if (!p.batchable || !draw_batched(p, state, draw, memory, cmpr))
-                 throw std::runtime_error(
-                     "GX lines and points need a fast unlit program without per-vertex texture matrices");
+-                throw std::runtime_error(
+-                    "GX lines and points need a fast unlit program without per-vertex texture matrices");
++                throw std::runtime_error(std::string("GX lines and points need a fast unlit program without per-vertex "
++                                                     "texture matrices: ") +
++                                         (p.plan->fast ? "" : "not fast, ") +
++                                         (p.plan->transform.latched() ? "latched, " : "") +
++                                         (transform_reads_object_space(p.plan->transform) ? "reads object space, " : "") +
++                                         (draw.merged() ? "merged, " : "") + "matrix " +
++                                         std::to_string(state.matrix_index(0)));
              return;
          }
 -        if (p.batchable && draw_batched(p, state, draw, memory, cmpr)) return;
@@ -2085,7 +2108,7 @@ index 25c4e8f..a018177 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3909,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3914,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -2096,7 +2119,7 @@ index 25c4e8f..a018177 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4117,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4122,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -2193,7 +2216,7 @@ index 25c4e8f..a018177 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4639,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4644,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -2202,7 +2225,7 @@ index 25c4e8f..a018177 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4679,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4684,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -2222,7 +2245,7 @@ index 25c4e8f..a018177 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4848,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4853,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -2231,7 +2254,7 @@ index 25c4e8f..a018177 100644
  void GlesDirect::discard_draws() { impl_->flush(true); }
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
-@@ -4585,6 +4882,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
+@@ -4585,6 +4887,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
  void GlesDirect::before_write(const void* data, std::size_t size) {
      impl_->before_write(reinterpret_cast<std::uintptr_t>(data), size);
  }
@@ -3143,7 +3166,7 @@ index 2da2ba5..b3fed62 100644
                   "    vec3 tangentIn = u_latched_normal[2].xyz;\n";
          else g << "    vec3 normalIn = a_normal;\n    vec3 binormalIn = a_binormal;\n    vec3 tangentIn = a_tangent;\n";
 diff --git a/src/gx/vertex_stream.cpp b/src/gx/vertex_stream.cpp
-index b9d3252..9fcefc8 100644
+index b9d3252..225c7db 100644
 --- a/src/gx/vertex_stream.cpp
 +++ b/src/gx/vertex_stream.cpp
 @@ -4,6 +4,7 @@
@@ -3172,6 +3195,15 @@ index b9d3252..9fcefc8 100644
  }
  
  namespace {
+@@ -258,6 +266,8 @@ template <unsigned IndexBytes, unsigned Format, unsigned Components> bool number
+             std::uint8_t* target = c.out + in.output;
+             auto low = vdupq_n_f32(INFINITY), high = vdupq_n_f32(-INFINITY);
+             for (; start < c.count; ++start, cursor += c.fifo_stride, target += c.out_stride) {
++                if (constexpr std::size_t ahead = 8; c.count - start > ahead)
++                    __builtin_prefetch(data + std::size_t{be16(cursor + ahead * c.fifo_stride)} * stride);
+                 const std::size_t relative = std::size_t{be16(cursor)} * stride;
+                 if (relative > last) break;
+                 auto bytes = vld1_u8(data + relative);
 diff --git a/src/pad/pad.cpp b/src/pad/pad.cpp
 index 5d1e4e0..c5ef98f 100644
 --- a/src/pad/pad.cpp

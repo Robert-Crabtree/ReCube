@@ -31,7 +31,7 @@ ReCube is early. These games are known to run on the handheld:
 | Animal Crossing | Boots and shows the picture; not played far |
 | Mario Kart: Double Dash!! | Mostly 55-60 fps in races |
 | Super Mario Sunshine | Mostly 30 fps, its full speed; about 22-25 fps in busy parts of Delfino Plaza. Tests 26 to 34 fell to 20 fps; test 35 should bring the old speed back |
-| Metroid Prime | Mostly 60 fps; 18-26 fps in heavy places; not played through |
+| Metroid Prime | Mostly 50-60 fps; 20-30 fps in heavy places (test 41 should help there, not yet confirmed); not played through |
 | The Legend of Zelda: The Wind Waker | Mostly 30 fps, its full speed; not played through |
 | The Simpsons: Hit & Run | Runs and is playable; about 37-60 fps, depending on the place |
 
