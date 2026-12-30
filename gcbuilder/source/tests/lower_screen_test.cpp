@@ -18,7 +18,7 @@
 #include <unistd.h>
 using namespace gcrt;
 // report.cpp needs them for the file of a game that hangs, which is not tested here.
-uint8_t* gc_mem; std::uint8_t* gcrt::aram() { return nullptr; }
+uint8_t* gc_mem; std::uint8_t* gcrt::aram() { return nullptr; } gcrt::Console gcrt::console;
 const GxStats& gcrt::gx_stats() { static GxStats s; s.display_copies += 60; s.drawn_frames += 30; return s; }
 static unsigned skip;
 void gcrt::set_draw_skip(unsigned one_in) { skip = one_in; }

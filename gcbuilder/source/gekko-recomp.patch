@@ -433,7 +433,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..ac73119 100644
+index ad423d9..1eef3d2 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -441,7 +441,7 @@ index ad423d9..ac73119 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 51u
++#define GCBE_TRANSLATOR 52u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -491,7 +491,7 @@ index 5f69ed5..7fb181c 100644
  uint32_t gcbe_flags(const gcbe_program*);
  void gcbe_dol_sha1(const gcbe_program*, uint8_t out[20]);
 diff --git a/backend/loader.cpp b/backend/loader.cpp
-index 6af3a75..ce1c91a 100644
+index 6af3a75..6649277 100644
 --- a/backend/loader.cpp
 +++ b/backend/loader.cpp
 @@ -47,6 +47,10 @@ struct gcbe_registers {
@@ -516,7 +516,16 @@ index 6af3a75..ce1c91a 100644
      {"gc_call_site", (const void*)&gc_call_site},
      {"gc_gp", (const void*)&gc_gp},
      {"gc_gather_burst", (const void*)&gc_gather_burst},
-@@ -138,6 +146,7 @@ struct Region {
+@@ -128,6 +136,8 @@ const Symbol kRuntime[] = {
+     {"hle_OSNotifyUnlink", (const void*)&hle_OSNotifyUnlink},
+     {"hle_DrawPass", (const void*)&hle_DrawPass},
+     {"hle_MapCapture", (const void*)&hle_MapCapture},
++    {"hle_VMLockPage", (const void*)&hle_VMLockPage},
++    {"hle_VMUnlockPage", (const void*)&hle_VMUnlockPage},
+ };
+ 
+ // on_fault replaces a faulting access with a branch to a stub:
+@@ -138,6 +148,7 @@ struct Region {
      std::size_t size;
      std::uint8_t* stubs;
      std::size_t room, used;
@@ -524,7 +533,7 @@ index 6af3a75..ce1c91a 100644
      Region* next;
  };
  std::atomic<Region*> regions{nullptr}; // images are never unmapped
-@@ -206,7 +215,7 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
+@@ -206,7 +217,7 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
      sys_icache_invalidate(stub, kStub);
      sys_icache_invalidate(pc, 4);
  #else
@@ -533,7 +542,7 @@ index 6af3a75..ce1c91a 100644
      auto protect = [&](std::uint8_t* at, int protection) {
          return mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(at) & ~(page - 1)), page,
                          protection) == 0;
-@@ -233,12 +242,27 @@ bool on_fault(void* context) {
+@@ -233,12 +244,27 @@ bool on_fault(void* context) {
      return patch_access(reinterpret_cast<std::uint8_t*>(pc), x);
  }
  
@@ -563,7 +572,7 @@ index 6af3a75..ce1c91a 100644
                    std::memory_order_release);
  }
  
-@@ -284,6 +308,77 @@ asm(".text\n.p2align 2\n.globl " GCBE_NAME(gcbe_io_stub) "\n" GCBE_NAME(gcbe_io_
+@@ -284,6 +310,77 @@ asm(".text\n.p2align 2\n.globl " GCBE_NAME(gcbe_io_stub) "\n" GCBE_NAME(gcbe_io_
                                                        "msr nzcv, x1\n" GCBE_PAIRS("ldp") "add sp, sp, #768\n"
                                                                                           "ret\n");
  
@@ -641,7 +650,7 @@ index 6af3a75..ce1c91a 100644
  extern "C" void gcbe_io_access(gcbe_registers* r, const std::uint32_t* word) {
      Access a;
      if (!decode_access(*word, r->x, a)) {
-@@ -356,13 +451,18 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+@@ -356,13 +453,18 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
          }
          imports.push_back(a);
      }
@@ -663,7 +672,7 @@ index 6af3a75..ce1c91a 100644
  #endif
      if (mem == MAP_FAILED) {
          fail(error, error_size, "cannot map memory for translated code");
-@@ -394,7 +494,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+@@ -394,7 +496,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
      }
      __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + h.code_size));
  #endif
@@ -672,7 +681,7 @@ index 6af3a75..ce1c91a 100644
      auto* p = new gcbe_program;
      p->code = code;
      p->mapped = mapped;
-@@ -419,6 +519,10 @@ unsigned gcbe_function_count(const gcbe_program* p) { return static_cast<unsigne
+@@ -419,6 +521,10 @@ unsigned gcbe_function_count(const gcbe_program* p) { return static_cast<unsigne
  const gc_func_entry* gcbe_functions(const gcbe_program* p) { return p->functions.data(); }
  unsigned gcbe_part_count(const gcbe_program* p) { return static_cast<unsigned>(p->parts.size()); }
  const gc_func_entry* gcbe_parts(const gcbe_program* p) { return p->parts.data(); }
@@ -697,7 +706,7 @@ index 3c227cb..f73594e 100644
  if(GC_PROFILE_GENERATE)
      if(NOT EXISTS "${GC_PROFILE_RUNTIME}")
 diff --git a/cmake/gcbe.cmake b/cmake/gcbe.cmake
-index 9af98e2..44cab64 100644
+index 9af98e2..8db0ac0 100644
 --- a/cmake/gcbe.cmake
 +++ b/cmake/gcbe.cmake
 @@ -23,7 +23,8 @@ add_library(gcbe_loader STATIC ${gcbe_root}/backend/loader.cpp)
@@ -718,7 +727,7 @@ index 9af98e2..44cab64 100644
      add_dependencies(gc-gcbe-fuzz gcbe_fuzz_image gcbe_fuzz_layout_image)
      gcbe_add_layout_tests(gcbe_differential "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz.gcbe;${GCBE_FUZZ_SEED}"
          "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz-base.gcbe;${GCBE_FUZZ_SEED}")
-@@ -132,6 +134,14 @@ if(GC_TESTS)
+@@ -132,6 +134,18 @@ if(GC_TESTS)
      add_executable(gc-layout-fallback ${gcbe_root}/tests/layout_fallback_run.cpp)
      target_link_libraries(gc-layout-fallback PRIVATE gcbe_translator)
      add_test(NAME layout_fallback COMMAND gc-layout-fallback "${CMAKE_CURRENT_BINARY_DIR}/layout-fallback")
@@ -730,10 +739,14 @@ index 9af98e2..44cab64 100644
 +    target_link_libraries(gc-paged-memory PRIVATE gcbe_modules)
 +    set_target_properties(gc-paged-memory PROPERTIES ENABLE_EXPORTS ON)
 +    add_test(NAME paged_memory COMMAND gc-paged-memory "${CMAKE_CURRENT_BINARY_DIR}/paged-memory")
++    add_executable(gc-second-program ${gcbe_root}/tests/second_program_run.cpp)
++    target_link_libraries(gc-second-program PRIVATE gcbe_modules)
++    set_target_properties(gc-second-program PROPERTIES ENABLE_EXPORTS ON)
++    add_test(NAME second_program COMMAND gc-second-program "${CMAKE_CURRENT_BINARY_DIR}/second-program")
      find_package(Python3 COMPONENTS Interpreter)
      if(Python3_FOUND)
          add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
-@@ -142,6 +152,7 @@ if(GC_TESTS)
+@@ -142,6 +156,7 @@ if(GC_TESTS)
      add_executable(gc-gcbe-fuzz-exact ${gcbe_root}/tests/gcbe_fuzz_run.cpp)
      target_link_libraries(gc-gcbe-fuzz-exact PRIVATE gc_gcbe_fuzz_exact gcbe_loader)
      target_compile_definitions(gc-gcbe-fuzz-exact PRIVATE GCBE_FUZZ_EXACT)
@@ -802,7 +815,7 @@ index a491a07..eaa0270 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..71e89ee 100644
+index c582959..38ff289 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1036,7 +1049,7 @@ index c582959..71e89ee 100644
 +        sem_post(&wake);
 +    }
 +    // Another thread that crashes meanwhile waits too, or it would end the process.
-+    for (int n = 0; n < 2000 && step != done; ++n) {
++    for (int n = 0; n < 4000 && step != done; ++n) {
 +        const timespec pause{0, 10000000};
 +        nanosleep(&pause, nullptr);
 +    }
@@ -2326,6 +2339,19 @@ index cf62feb..2373ad4 100644
          fsimd(0);
          fsimd(5);
          fsimd(16);
+diff --git a/recompiler/discover.cpp b/recompiler/discover.cpp
+index e81ce19..9da89f3 100644
+--- a/recompiler/discover.cpp
++++ b/recompiler/discover.cpp
+@@ -147,7 +147,7 @@ Discovery::Discovery(const Image& image) : image_(image) {
+         }
+     if (text_hi_ > text_lo_) stamp_.assign((text_hi_ - text_lo_) / 4, 0);
+     for (const auto& s : image.sections()) {
+-        if (s.text) continue;
++        if (s.text || s.program) continue;
+         for (std::uint32_t a = s.address; a + 4 <= s.address + s.size; a += 4) {
+             std::uint32_t v = image.read32(a);
+             if (!(v & 3) && image.in_text(v)) pointers_.push_back({a, v});
 diff --git a/recompiler/emit.cpp b/recompiler/emit.cpp
 index 581237a..aa21d63 100644
 --- a/recompiler/emit.cpp
@@ -2376,12 +2402,145 @@ index 9047d89..cf02079 100644
          else if (a == "--out") r.out = value();
          else if (a == "--virtual-time") r.options.virtual_time = true;
          else if (a == "--exact") r.exact = true;
+diff --git a/recompiler/image.cpp b/recompiler/image.cpp
+index 70a66e9..848d565 100644
+--- a/recompiler/image.cpp
++++ b/recompiler/image.cpp
+@@ -75,12 +75,62 @@ bool Image::parse(std::string& error) {
+         }
+         sections_.push_back(s);
+     }
++    find_embedded();
+     bss_address_ = be32(&file_[0xD8]);
+     bss_size_ = be32(&file_[0xDC]);
+     entry_ = be32(&file_[0xE0]);
+     return true;
+ }
+ 
++// Factor 5's games hold a second program for their virtual memory as a DOL among the first one's data. That one copies
++// its sections to 0x7Fxxxxxx, where the code stays unchanged.
++void Image::find_embedded() {
++    constexpr std::uint32_t kHeader = 0x100, kAlignment = 32;
++    for (std::size_t n = 0; n < sections_.size(); ++n) {
++        const Section holder = sections_[n];
++        if (holder.text || holder.program) continue;
++        for (std::uint32_t at = 0; at + kHeader <= holder.size; at += kAlignment) {
++            std::vector<Section> found;
++            const std::uint32_t length = embedded_length(holder.offset + at, holder.size - at, found);
++            if (!length) continue;
++            const auto part = [&](std::uint32_t from, std::uint32_t to, bool program) {
++                if (from < to) found.push_back({holder.address + from, to - from, holder.offset + from, false, program});
++            };
++            part(at, at + length, true);
++            part(at + length, holder.size, false);
++            sections_[n].size = at;
++            if (!at) sections_.erase(sections_.begin() + static_cast<std::ptrdiff_t>(n));
++            sections_.insert(sections_.end(), found.begin(), found.end());
++            return;
++        }
++    }
++}
++
++// The bytes of a DOL for virtual memory at this place in the file, or 0.
++std::uint32_t Image::embedded_length(std::uint32_t at, std::uint32_t most, std::vector<Section>& found) const {
++    constexpr std::uint32_t kHeader = 0x100, kPagedBase = 0x7E000000u, kPagedEnd = 0x80000000u;
++    std::uint32_t length = 0;
++    bool code = false;
++    found.clear();
++    for (std::uint32_t i = 0; i < 18; ++i) {
++        const std::uint8_t* header = &file_[at + i * 4];
++        Section s;
++        s.size = be32(header + 0x90);
++        if (!s.size) continue;
++        s.address = be32(header + 0x48);
++        s.offset = be32(header);
++        s.text = i < 7;
++        if ((s.offset & 3) || (s.address & 3) || s.offset < kHeader || std::uint64_t(s.offset) + s.size > most ||
++            s.address < kPagedBase || std::uint64_t(s.address) + s.size > kPagedEnd)
++            return 0;
++        length = std::max(length, s.offset + s.size);
++        s.offset += at;
++        code |= s.text;
++        found.push_back(s);
++    }
++    return code ? length : 0;
++}
++
+ const Section* Image::find(std::uint32_t address, std::uint32_t size) const {
+     for (const auto& s : sections_)
+         if (address >= s.address && std::uint64_t(address) + size <= std::uint64_t(s.address) + s.size) return &s;
+diff --git a/recompiler/image.hpp b/recompiler/image.hpp
+index 43fcc4c..c52d830 100644
+--- a/recompiler/image.hpp
++++ b/recompiler/image.hpp
+@@ -10,6 +10,7 @@ namespace gcr {
+ struct Section {
+     std::uint32_t address = 0, size = 0, offset = 0;
+     bool text = false;
++    bool program = false; // holds a program of its own, whose instructions can look like pointers
+ };
+ 
+ class Image {
+@@ -18,6 +19,7 @@ public:
+     bool load_disc(const std::string& path, std::string& error);
+     bool load_dol_bytes(std::vector<std::uint8_t> bytes, std::string& error);
+     bool contains(std::uint32_t address, std::uint32_t size = 4) const;
++    const Section* find(std::uint32_t address, std::uint32_t size = 4) const;
+     bool in_text(std::uint32_t address) const;
+     std::uint32_t read32(std::uint32_t address) const;
+     const std::vector<Section>& sections() const { return sections_; }
+@@ -27,8 +29,9 @@ public:
+     const std::vector<std::uint8_t>& bytes() const { return file_; }
+ 
+ private:
++    void find_embedded();
++    std::uint32_t embedded_length(std::uint32_t at, std::uint32_t most, std::vector<Section>& found) const;
+     bool parse(std::string& error);
+-    const Section* find(std::uint32_t address, std::uint32_t size) const;
+     std::vector<std::uint8_t> file_;
+     std::vector<Section> sections_;
+     std::uint32_t entry_ = 0, bss_address_ = 0, bss_size_ = 0;
 diff --git a/recompiler/natives.hpp b/recompiler/natives.hpp
-index c7f5451..5f31bc4 100644
+index c7f5451..aa88c27 100644
 --- a/recompiler/natives.hpp
 +++ b/recompiler/natives.hpp
-@@ -171,7 +171,9 @@ inline bool native_at(const Image& image, std::uint32_t at, const Native& native
-     return code_hash(image, at, native.length, native.own_address, native.branches) == native.hash;
+@@ -34,6 +34,8 @@ struct Native {
+     bool entry = false;
+     // hle_<name>(c, start), for return addresses inside the original.
+     bool takes_start = false;
++    // The hash also ignores displacements from r13, which differ between a game's editions.
++    bool small_data = false;
+ };
+ inline const std::vector<Native>& natives() {
+     static const std::vector<Native> table = {
+@@ -150,16 +152,20 @@ inline const std::vector<Native>& natives() {
+         // Its world map scene's draw. For one tick it copies the screen for the map menu's background; that tick has to
+         // draw.
+         {"MapCapture", 41, 0x0ede004c24ccd0d3ull},
++        // Factor 5's virtual memory: a page of it is brought in and stays, for a transfer from the disc.
++        {"VMLockPage", 51, 0xdcd90593c3c4793eull, 0, {}, false, false, false, false, true, 0, false, false, false, true},
++        {"VMUnlockPage", 32, 0xf285cb1d55f5ad3eull, 0, {}, false, false, false, false, true, 0, false, false, false, true},
+     };
+     return table;
+ }
+ inline std::uint64_t code_hash(const Image& image, std::uint32_t at, std::uint32_t length, bool own_address = false,
+-                               bool branches = false) {
++                               bool branches = false, bool small_data = false) {
+     std::uint64_t h = 1469598103934665603ull;
+     for (std::uint32_t k = 0; k < length; ++k) {
+         std::uint32_t word = image.read32(at + 4 * k);
+         if (own_address && (word >> 26 == 14 || word >> 26 == 15)) word &= 0xFFFF0000u;
+         if (branches && word >> 26 == 18) word &= 0xFC000003u;
++        if (small_data && word >> 26 >= 32 && word >> 26 < 56 && ((word >> 16) & 31) == 13) word &= 0xFFFF0000u;
+         for (int shift = 24; shift >= 0; shift -= 8) {
+             h ^= (word >> shift) & 0xFF;
+             h *= 1099511628211ull;
+@@ -168,10 +174,12 @@ inline std::uint64_t code_hash(const Image& image, std::uint32_t at, std::uint32
+     return h;
+ }
+ inline bool native_at(const Image& image, std::uint32_t at, const Native& native) {
+-    return code_hash(image, at, native.length, native.own_address, native.branches) == native.hash;
++    return code_hash(image, at, native.length, native.own_address, native.branches, native.small_data) == native.hash;
  }
  inline const Native* native_for(const Image& image, std::uint32_t start, std::uint32_t end) {
 -    const std::size_t n = (end - start) / 4;
@@ -2391,6 +2550,29 @@ index c7f5451..5f31bc4 100644
      for (const auto& nat : natives()) {
          if (nat.support || nat.hook || nat.entry || nat.length != n || !native_at(image, start, nat)) continue;
          bool callees = true;
+diff --git a/recompiler/program.cpp b/recompiler/program.cpp
+index e002b35..df8f668 100644
+--- a/recompiler/program.cpp
++++ b/recompiler/program.cpp
+@@ -36,6 +36,9 @@ void add_call_targets(const Image& image, std::vector<Function>& functions) {
+                     const auto& prev = functions[std::prev(next)->second];
+                     if (target < prev.end) end = prev.end;
+                 }
++                // The next function can be in another section, far away.
++                const Section* section = image.find(target);
++                end = std::min(end, section->address + (section->size & ~3u));
+                 added[target] = end;
+             }
+         }
+@@ -160,7 +163,7 @@ bool build_program(const Image& image, const std::vector<FunctionSymbol>& symbol
+             text_hi = std::max(text_hi, s.address + s.size);
+         }
+     for (const auto& s : image.sections()) {
+-        if (s.text) continue;
++        if (s.text || s.program) continue;
+         for (std::uint32_t a = s.address; a + 4 <= s.address + s.size; a += 4) {
+             std::uint32_t v = image.read32(a);
+             if (v >= text_lo && v < text_hi && !(v & 3) && image.in_text(v)) program.code_pointers.push_back(v);
 diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
 index 336d40f..35919f4 100644
 --- a/runtime/CMakeLists.txt
@@ -2813,7 +2995,7 @@ index 9e45a84..a465f25 100644
      std::uint32_t t = read32(kActiveQueueHead);
      for (int n = 0; n < kMaxThreads && in_ram(t, kSize); ++n, t = read32(t + kActiveNext))
 diff --git a/runtime/include/gcrt/recomp.h b/runtime/include/gcrt/recomp.h
-index f35a31e..cdb81d4 100644
+index f35a31e..c214176 100644
 --- a/runtime/include/gcrt/recomp.h
 +++ b/runtime/include/gcrt/recomp.h
 @@ -50,11 +50,21 @@ typedef struct gc_gather {
@@ -2838,7 +3020,16 @@ index f35a31e..cdb81d4 100644
  } gc_hot_state;
  extern gc_hot_state gc_hot;
  #define gc_gp gc_hot.gp
-@@ -165,8 +175,8 @@ void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value);
+@@ -102,6 +112,8 @@ void hle_ReverbJoin(gc_ctx*, uint32_t);
+ void hle_AuxFxEnter(gc_ctx*, uint32_t);
+ void hle_DrawPass(gc_ctx*);
+ void hle_MapCapture(gc_ctx*);
++void hle_VMLockPage(gc_ctx*);
++void hle_VMUnlockPage(gc_ctx*);
+ void gc_bad_return(uint32_t pc, uint32_t lr, uint32_t expected);
+ /* gcrt_setjmp returns 0, then the nonzero value given to gcrt_longjmp, which the call site takes as r3. */
+ typedef struct gc_jmp {
+@@ -165,8 +177,8 @@ void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value);
  #endif
  
  /* Hardware registers (0xCC000000, a Wii's 0xCD000000) and the EFB (0xC8000000) are the only mapped addresses with
@@ -2849,7 +3040,7 @@ index f35a31e..cdb81d4 100644
  
  void gc_gather_burst(void);
  /* Bytes past a completed burst open the next one. */
-@@ -272,6 +282,25 @@ static inline double gc_fneg(double x) {
+@@ -272,6 +284,25 @@ static inline double gc_fneg(double x) {
  }
  static inline double gc_fnma(double a, double c, double b) { return gc_fneg(__builtin_fma(a, c, b)); }
  
@@ -2876,18 +3067,30 @@ index f35a31e..cdb81d4 100644
  #define LD16(ea) gc_ld16(M, (ea))
  #define LDS16(ea) ((uint32_t)(int32_t)(int16_t)gc_ld16(M, (ea)))
 diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
-index 7602cc9..5014c5e 100644
+index 7602cc9..74f3cf5 100644
 --- a/runtime/include/gcrt/runtime.hpp
 +++ b/runtime/include/gcrt/runtime.hpp
-@@ -13,6 +13,7 @@ namespace gcrt {
+@@ -13,6 +13,10 @@ namespace gcrt {
  
  constexpr std::uint32_t kRamSize = 24u * 1024 * 1024;
  constexpr std::uint32_t kAramSize = 16u * 1024 * 1024;
-+constexpr std::uint32_t kPagedBase = 0x7E000000u, kPagedSize = 32u * 1024 * 1024; // the SDK's VM library
++// Virtual memory of the SDK's VM library and of Factor 5's games.
++constexpr std::uint32_t kPagedBase = 0x7E000000u, kPagedSize = 32u * 1024 * 1024;
++// Where the disc drive finds it on a GameCube, which has nothing at that physical address.
++constexpr std::uint32_t kPagedPhysical = 0x1E000000u;
  // Wii: mapped at 0x90000000 (cached) and 0xD0000000 (uncached).
  constexpr std::uint32_t kMem2Size = 64u * 1024 * 1024;
  constexpr std::uint32_t kMem2Physical = 0x10000000u;
-@@ -59,6 +60,8 @@ inline void write8(std::uint32_t va, std::uint32_t v) { gc_st8(gc_mem, va, v); }
+@@ -37,6 +41,8 @@ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size);
+ void ram_will_write(std::uint32_t physical, std::uint32_t size);
+ std::uint64_t ram_tracking_faults();
+ inline std::uint8_t* host(std::uint32_t virtual_address) { return gc_ptr(gc_mem, virtual_address); }
++// A GameCube ignores bits 25 and 26 of a RAM address, and Rogue Leader sets them.
++inline std::uint32_t ram_address(std::uint32_t physical) { return physical & (wii() ? 0x3FFFFFFFu : 0x01FFFFFFu); }
+ // MEM1 at 0x00000000, Wii MEM2 at 0x10000000.
+ inline std::uint8_t* phys(std::uint32_t physical) {
+     if (wii() && (physical & kMem2Physical)) return host(0x90000000u + (physical & (kMem2Size - 1)));
+@@ -59,6 +65,8 @@ inline void write8(std::uint32_t va, std::uint32_t v) { gc_st8(gc_mem, va, v); }
  std::uint8_t* aram();
  
  [[noreturn]] void fatal(const char* format, ...);
@@ -2896,7 +3099,7 @@ index 7602cc9..5014c5e 100644
  void log(const char* format, ...);
  extern int verbosity;
  
-@@ -69,6 +72,11 @@ void advance_virtual_time(std::uint64_t to_ns);
+@@ -69,6 +77,11 @@ void advance_virtual_time(std::uint64_t to_ns);
  void set_virtual_deadline(std::uint64_t when_ns);
  std::uint64_t timebase();
  void set_timebase(std::uint64_t);
@@ -2908,7 +3111,7 @@ index 7602cc9..5014c5e 100644
  std::uint64_t ns_to_ticks(std::uint64_t);
  std::uint64_t ticks_to_ns(std::uint64_t);
  // fn runs on the guest thread, at a safepoint at or after the given time.
-@@ -78,6 +86,11 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
+@@ -78,6 +91,11 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
  void cancel(EventId);
  // Guest thread; true if any ran.
  bool run_due_events();
@@ -3223,10 +3426,37 @@ index f579155..40db945 100644
  void gc_trap(gc_ctx* c, uint32_t pc) { fatal("trap at %08x (lr %08x r3 %08x r4 %08x)", pc, c->lr, c->r[3], c->r[4]); }
  
 diff --git a/runtime/src/di.cpp b/runtime/src/di.cpp
-index 7e374ce..0915ea0 100644
+index 7e374ce..c9bed4a 100644
 --- a/runtime/src/di.cpp
 +++ b/runtime/src/di.cpp
-@@ -177,6 +177,8 @@ DiscInterface di;
+@@ -82,7 +82,7 @@ struct DiscInterface final : Device {
+         case 0x08: cmd[0] = v; break;
+         case 0x0C: cmd[1] = v; break;
+         case 0x10: cmd[2] = v; break;
+-        case 0x14: mar = v & 0x03FFFFE0u; break;
++        case 0x14: mar = v & (paged(v & 0x3FFFFFFFu) ? 0x3FFFFFE0u : 0x03FFFFE0u); break; // the SDK writes 0x80......
+         case 0x18: length = v & ~0x1Fu; break;
+         case 0x1C:
+             cr = v & 7;
+@@ -99,8 +99,17 @@ struct DiscInterface final : Device {
+         return (tc || de || brk || cover) ? PI_DI : 0;
+     }
+ 
++    static bool paged(std::uint32_t physical) { return !wii() && physical - kPagedPhysical < kPagedSize; }
++
+     void dma_disc(std::uint64_t offset) {
+         gx_flush(); // before memory changes under earlier GP commands
++        if (paged(mar)) {
++            const std::uint32_t at = mar - kPagedPhysical;
++            if (length > kPagedSize - at || !disc_read(offset, host(kPagedBase + at), length))
++                fatal("disc read %llx+%x to virtual memory failed", (unsigned long long)offset, length);
++            return;
++        }
++        mar = ram_address(mar);
+         if (!phys_ok(mar, length)) fatal("DI DMA outside RAM: %08x+%x", mar, length);
+         if (mar < 0x3100) {
+             log("DI DMA into low memory: %08x+%x from disc %llx\n", mar, length, (unsigned long long)offset);
+@@ -177,6 +186,8 @@ DiscInterface di;
  
  } // namespace
  
@@ -3236,7 +3466,7 @@ index 7e374ce..0915ea0 100644
      if (!disc) return false;
      try {
 diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
-index e2c2474..9d717ef 100644
+index e2c2474..5bfd94c 100644
 --- a/runtime/src/dsp.cpp
 +++ b/runtime/src/dsp.cpp
 @@ -96,6 +96,7 @@ struct ModelDsp {
@@ -3272,7 +3502,15 @@ index e2c2474..9d717ef 100644
          if (ucode) ucode->start();
      }
  };
-@@ -372,6 +380,7 @@ struct DspInterface final : Device {
+@@ -311,6 +319,7 @@ struct DspInterface final : Device {
+         std::uint32_t cnt = (std::uint32_t(regs[0x28 / 2]) << 16) | regs[0x2A / 2];
+         bool to_main = cnt & 0x80000000u;
+         std::uint32_t length = cnt & 0x03FFFFE0u;
++        mm = ram_address(mm);
+         if (!phys_ok(mm, length)) fatal("ARAM DMA outside RAM: %08x+%x", mm, length);
+         if (to_main) {
+             watch_dma("ARAM to main", mm, length);
+@@ -372,6 +381,7 @@ struct DspInterface final : Device {
          ai_window = now;
          ai_low = INT64_MAX;
      }
@@ -3280,7 +3518,17 @@ index e2c2474..9d717ef 100644
      void start_ai() {
          stop_ai();
          ai_due = ai_window = now_ns();
-@@ -397,6 +406,7 @@ struct DspInterface final : Device {
+@@ -384,7 +394,8 @@ struct DspInterface final : Device {
+         ai_period = 0;
+     }
+     void play_block() {
+-        std::uint32_t address = ((std::uint32_t(regs[0x30 / 2]) << 16) | regs[0x32 / 2]) & 0x03FFFFE0u;
++        const std::uint32_t address =
++            ram_address(((std::uint32_t(regs[0x30 / 2]) << 16) | regs[0x32 / 2]) & 0x03FFFFE0u);
+         std::uint32_t bytes = ai_blocks() * 32;
+         if (verbosity > 2) log("AI DMA %08x+%x at %u Hz t=%.3f\n", address, bytes, rate(), now_ns() / 1e9);
+         std::uint32_t frames = bytes / 4;
+@@ -397,6 +408,7 @@ struct DspInterface final : Device {
              const std::uint8_t* p = phys(address);
              for (std::uint32_t i = 0; i < frames * 2; ++i)
                  samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
@@ -3288,7 +3536,7 @@ index e2c2474..9d717ef 100644
              steer(now, sink(samples.data(), frames, rate()));
          }
          // The DMA runs on while the guest is late. The blocks it owes follow at up to twice the rate, which leaves the
-@@ -408,6 +418,9 @@ struct DspInterface final : Device {
+@@ -408,6 +420,9 @@ struct DspInterface final : Device {
          ai_period = std::max(ai_due, now + length / 2) - now;
          ai_event = schedule_at(now + ai_period, [this] {
              ai_event = 0;
@@ -3298,7 +3546,7 @@ index e2c2474..9d717ef 100644
              regs[5] |= CR_AIDINT;
              interrupts_changed();
              if (regs[0x36 / 2] & 0x8000) play_block();
-@@ -420,8 +433,11 @@ DspInterface dsp;
+@@ -420,8 +435,11 @@ DspInterface dsp;
  struct Api final : starlet::dsp::Host {
      void send_mail(std::uint32_t mail, bool interrupt) override {
          if (std::this_thread::get_id() != mail_thread && mail_thread != std::thread::id()) {
@@ -3312,7 +3560,7 @@ index e2c2474..9d717ef 100644
              wake_guest();
              return;
          }
-@@ -477,16 +493,22 @@ struct AudioInterface final : Device {
+@@ -477,16 +495,22 @@ struct AudioInterface final : Device {
      std::uint32_t scnt_base = 0;
      std::uint64_t scnt_since = 0;
      const char* name() const override { return "AI"; }
@@ -3339,7 +3587,7 @@ index e2c2474..9d717ef 100644
          case 0x0C: return dsp.ai_it;
          default: return 0;
          }
-@@ -498,11 +520,12 @@ struct AudioInterface final : Device {
+@@ -498,11 +522,12 @@ struct AudioInterface final : Device {
      void write32(std::uint32_t o, std::uint32_t v) override {
          switch (o) {
          case 0x00: {
@@ -3354,7 +3602,7 @@ index e2c2474..9d717ef 100644
              interrupts_changed();
              break;
          }
-@@ -529,6 +552,17 @@ void dsp_finish() {
+@@ -529,6 +554,17 @@ void dsp_finish() {
      recorder.close();
  }
  
@@ -3879,7 +4127,7 @@ index 5988e2a..2cfbd13 100644
  
  } // namespace gcrt
 diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
-index 68fd25f..68d6767 100644
+index 68fd25f..5c4931e 100644
 --- a/runtime/src/gx_starlet.cpp
 +++ b/runtime/src/gx_starlet.cpp
 @@ -2,12 +2,14 @@
@@ -3905,7 +4153,34 @@ index 68fd25f..68d6767 100644
  };
  std::map<std::uint32_t, Xfb> xfbs;
  std::uint32_t last_drawn_xfb = 0;
-@@ -69,12 +72,25 @@ struct RamReader final : sg::MemoryReader {
+@@ -39,22 +42,24 @@ std::uint32_t last_drawn_xfb = 0;
+ // GX addresses are physical.
+ struct RamReader final : sg::MemoryReader {
+     bool copy(std::uint32_t address, std::uint8_t* destination, std::size_t size) override {
++        address = ram_address(address);
+         if (!phys_ok(address, static_cast<std::uint32_t>(size))) return false;
+         std::memcpy(destination, phys(address), size);
+         return true;
+     }
+     sg::ByteView view(std::uint32_t address, std::size_t size) override {
++        address = ram_address(address);
+         if (!phys_ok(address, static_cast<std::uint32_t>(size))) return {};
+         return {phys(address), size};
+     }
+     sg::MemoryArrayView array_view(std::uint32_t address) override {
+-        const std::uint32_t physical = address & 0x3FFFFFFFu;
++        const std::uint32_t physical = ram_address(address);
+         if (!phys_ok(physical, 1)) return {};
+         const std::uint32_t end = physical >= kMem2Physical ? kMem2Physical + kMem2Size : kRamSize;
+         return {{phys(physical), end - physical}, 0, false, 0};
+     }
+     std::uint64_t range_generation(const sg::MemoryArrayView&, std::uint32_t address, std::size_t size) override {
+-        return ram_range_generation(address & 0x3FFFFFFFu, static_cast<std::uint32_t>(size));
++        return ram_range_generation(ram_address(address), static_cast<std::uint32_t>(size));
+     }
+     SourceIdentity source_identity(const void* bytes, std::size_t size) override {
+         const auto at = static_cast<const std::uint8_t*>(bytes);
+@@ -69,12 +74,25 @@ struct RamReader final : sg::MemoryReader {
  
  // Never draws two frames in a row, which would keep a game that fell below 40 slow. A frame draws once 3/4 of the gap
  // has passed.
@@ -3932,7 +4207,7 @@ index 68fd25f..68d6767 100644
          set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
      }
      void set(bool draw, std::uint64_t now) {
-@@ -96,6 +112,20 @@ struct Sink final : sg::CommandSink {
+@@ -96,6 +114,20 @@ struct Sink final : sg::CommandSink {
      DrawRate rate;
  
      std::map<std::uint32_t, unsigned> copy_targets;
@@ -3953,7 +4228,7 @@ index 68fd25f..68d6767 100644
      bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          ++stats.draws;
          static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
-@@ -175,15 +205,19 @@ struct Sink final : sg::CommandSink {
+@@ -175,15 +207,19 @@ struct Sink final : sg::CommandSink {
          std::uint32_t destination = (state.bp(BP_COPY_DESTINATION) & 0x00FFFFFFu) << 5;
          if (command & kCopyDisplay) {
              ++stats.display_copies;
@@ -3978,7 +4253,7 @@ index 68fd25f..68d6767 100644
              ++stats.texture_copies;
              // The SDK selects this pixel format only for depth copies.
              bool depth = (state.bp(BP_PE_CONTROL) & 7) == kPixelFormatZ24;
-@@ -210,7 +244,8 @@ struct Backend final : GxBackend {
+@@ -210,7 +246,8 @@ struct Backend final : GxBackend {
      Backend(GxRenderer* renderer, StarletOptions given) : options(given) {
          sink.renderer = renderer;
          sink.skip_draws = options.skip_draws;
@@ -3988,7 +4263,7 @@ index 68fd25f..68d6767 100644
      }
      // The backend exists before boot() knows which console the disc is for.
      void make_decoder() {
-@@ -218,7 +253,7 @@ struct Backend final : GxBackend {
+@@ -218,7 +255,7 @@ struct Backend final : GxBackend {
          limits.merge_primitives = options.merge_primitives;
          limits.wii = wii();
          for (unsigned a : {0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u}) limits.filtered_bp.set(a);
@@ -3997,7 +4272,7 @@ index 68fd25f..68d6767 100644
          sg::EfbLayout layout;
          layout.height = options.efb_height;
          decoder = std::make_unique<sg::Decoder>(memory, sink, limits, layout);
-@@ -280,11 +315,18 @@ struct Backend final : GxBackend {
+@@ -280,11 +317,18 @@ struct Backend final : GxBackend {
      std::uint32_t peek(bool depth, int x, int y) override {
          return sink.renderer ? sink.renderer->peek(depth, x, y) : 0;
      }
@@ -4018,7 +4293,7 @@ index 68fd25f..68d6767 100644
      bool snapshot_ready(int index) const override { return sink.renderer->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return sink.renderer->peek_snapshot(index, depth, x, y, value);
-@@ -303,10 +345,18 @@ struct Backend final : GxBackend {
+@@ -303,10 +347,18 @@ struct Backend final : GxBackend {
  
  } // namespace
  
@@ -4039,7 +4314,7 @@ index 68fd25f..68d6767 100644
      if (draw_requested) guest_rate.set(true, now_ns());
      else guest_rate.next_frame();
      draw_requested = false;
-@@ -316,7 +366,16 @@ bool begin_draw_pass() {
+@@ -316,7 +368,16 @@ bool begin_draw_pass() {
      return guest_rate.drawing;
  }
  
@@ -4128,10 +4403,32 @@ index feba461..b393933 100644
      d->write32(o, v);
  }
 diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
-index 65c63d0..b616309 100644
+index 65c63d0..51a040f 100644
 --- a/runtime/src/memory.cpp
 +++ b/runtime/src/memory.cpp
-@@ -40,6 +40,9 @@ std::atomic<std::uint64_t>* page_generation = nullptr;
+@@ -6,11 +6,13 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <csignal>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef __linux__
+@@ -27,6 +29,7 @@ constexpr std::size_t kGuard = 0x10000; // translated code adds an access's offs
+ constexpr std::size_t kRamMap = 32u * 1024 * 1024;
+ constexpr std::size_t kLockedCache = 64u * 1024;
+ std::uint8_t* aram_ = nullptr;
++int ram_file = -1;
+ bool reserved = false, zero_based = false, ready = false;
+ 
+ // Page states and protections change together, under the lock. A page often found written stays untracked for a while:
+@@ -40,6 +43,9 @@ std::atomic<std::uint64_t>* page_generation = nullptr;
  std::uint8_t* page_streak = nullptr;
  std::uint64_t* page_last_written = nullptr;
  std::uint64_t* page_untracked_until = nullptr;
@@ -4141,7 +4438,7 @@ index 65c63d0..b616309 100644
  std::uint64_t queries = 0;
  constexpr std::uint8_t kVolatileStreak = 3;
  constexpr std::uint64_t kVolatileWindow = 2048, kVolatileQueries = 65536;
-@@ -56,7 +59,7 @@ void unlock() { tracking_lock.clear(std::memory_order_release); }
+@@ -56,7 +62,7 @@ void unlock() { tracking_lock.clear(std::memory_order_release); }
  std::atomic<std::uint64_t> fault_count{0};
  
  struct Region {
@@ -4150,7 +4447,7 @@ index 65c63d0..b616309 100644
      std::size_t first, pages;
  };
  Region regions[2];
-@@ -76,29 +79,45 @@ bool page_range(std::uint32_t physical, std::uint32_t size, std::size_t& first,
+@@ -76,29 +82,72 @@ bool page_range(std::uint32_t physical, std::uint32_t size, std::size_t& first,
      return true;
  }
  // The pages must lie in one region.
@@ -4162,7 +4459,7 @@ index 65c63d0..b616309 100644
 -                 read_only ? PROT_READ : PROT_READ | PROT_WRITE);
 +    mprotect(host(region.mirrors[mirror]) + (page - region.first) * page_size, pages * page_size,
 +             read_only ? PROT_READ : PROT_READ | PROT_WRITE);
-+}
+ }
 +void protect(std::size_t page, std::size_t pages) {
 +    set_access(page, 0, true, pages);
 +    for (const std::size_t end = page + pages; page < end; ++page) {
@@ -4175,9 +4472,36 @@ index 65c63d0..b616309 100644
 +void written(std::size_t page) {
 +    page_state[page] = kWritten;
 +    set_access(page, 0, false);
- }
++}
++// A GameCube ignores bits 25 and 26 of a RAM address, so MEM1 repeats at 0x82000000. No game does that on purpose; the
++// pages it touches there appear at the first access and are no longer tracked.
++bool repeat_fault(std::uint64_t ea) {
++    const std::uint32_t offset = ea & 0x0FFFFFFFu;
++    if (wii() || !ready || (ea >> 28 != 0x8 && ea >> 28 != 0xC) || offset < kRamMap || offset >= 4 * kRamMap)
++        return false;
++    const std::size_t size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), page = offset % kRamMap / size;
++    lock();
++    if (tracking && page < mem1_pages) {
++        if (page_state[page] == kProtected) written(page);
++        page_state[page] = kUntracked;
++        page_untracked_until[page] = ~0ull;
++    }
++    const bool mapped = mmap(host(static_cast<std::uint32_t>(ea & ~(size - 1))), size, PROT_READ | PROT_WRITE,
++                             MAP_SHARED | MAP_FIXED, ram_file, static_cast<off_t>(page * size)) != MAP_FAILED;
++    unlock();
++    static bool reported = false;
++    if (mapped && !std::exchange(reported, true)) {
++        char line[80];
++        const int n = std::snprintf(line, sizeof line, "gcrt: the game uses a repeat of its memory, at %08x\n",
++                                    static_cast<std::uint32_t>(ea));
++        [[maybe_unused]] const auto done = ::write(2, line, static_cast<std::size_t>(n));
++    }
++    return mapped;
++}
++
  void on_fault(int signal, siginfo_t* info, void* context) {
      const auto at = reinterpret_cast<std::uintptr_t>(info->si_addr), base = reinterpret_cast<std::uintptr_t>(gc_mem);
++    if (at >= base && at - base < kSpace && repeat_fault(at - base)) return;
      if (tracking && at >= base) {
          for (const Region& region : regions)
 -            for (std::uint64_t mirror : region.mirrors) {
@@ -4207,19 +4531,32 @@ index 65c63d0..b616309 100644
              }
      }
      const struct sigaction& previous = signal == SIGBUS ? previous_bus : previous_segv;
-@@ -158,6 +177,11 @@ bool memory_init() {
+@@ -151,15 +200,19 @@ bool memory_ready() { return ready; }
+ 
+ bool memory_init() {
+     if (!memory_reserve()) return false;
+-    int fd = shared_memory(kRamMap);
+-    if (fd < 0) return false;
++    ram_file = shared_memory(kRamMap); // stays open for repeat_fault
++    if (ram_file < 0) return false;
+     for (std::uint32_t at : {0x80000000u, 0xC0000000u}) {
+-        void* p = mmap(host(at), kRamMap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
++        void* p = mmap(host(at), kRamMap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, ram_file, 0);
          if (p == MAP_FAILED) return false;
      }
-     close(fd);
+-    close(fd);
 +    // Games built with the SDK's VM library keep data at 0x7E000000, which it pages between MEM1 and ARAM by exceptions.
 +    // Real memory there never faults, so its pager never runs.
 +    if (!wii() && mmap(host(kPagedBase), kPagedSize, PROT_READ | PROT_WRITE,
 +                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
 +        return false;
      if (wii()) {
-         fd = shared_memory(kMem2Size);
+-        fd = shared_memory(kMem2Size);
++        const int fd = shared_memory(kMem2Size);
          if (fd < 0) return false;
-@@ -187,12 +211,15 @@ void ram_tracking_enable() {
+         for (std::uint32_t at : {0x90000000u, 0xD0000000u}) {
+             void* p = mmap(host(at), kMem2Size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+@@ -187,12 +240,15 @@ void ram_tracking_enable() {
      page_streak = new std::uint8_t[page_count]();
      page_last_written = new std::uint64_t[page_count]();
      page_untracked_until = new std::uint64_t[page_count]();
@@ -4235,7 +4572,7 @@ index 65c63d0..b616309 100644
  }
  
  std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
-@@ -228,12 +255,12 @@ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
+@@ -228,12 +284,12 @@ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
              page_generation[page] = next_generation++;
          }
          if (run_pages && (state == kProtected || state == kUntracked)) {
@@ -4250,7 +4587,7 @@ index 65c63d0..b616309 100644
      unlock();
      return untracked ? 0 : newest;
  }
-@@ -245,10 +272,7 @@ void ram_will_write(std::uint32_t physical, std::uint32_t size) {
+@@ -245,10 +301,7 @@ void ram_will_write(std::uint32_t physical, std::uint32_t size) {
      if (!tracking || !size || !page_range(physical, size, first, last)) return;
      lock();
      for (std::size_t page = first; page <= last; ++page)
@@ -4262,8 +4599,27 @@ index 65c63d0..b616309 100644
      unlock();
  }
  
+diff --git a/runtime/src/natives.cpp b/runtime/src/natives.cpp
+index fe877d6..d0bb86e 100644
+--- a/runtime/src/natives.cpp
++++ b/runtime/src/natives.cpp
+@@ -1029,6 +1029,14 @@ void hle_AuxFxEnter(gc_ctx*, std::uint32_t start) {
+         if (seen == base) return;
+     }
+ }
++
++// Virtual memory is always present here, so nothing is brought in and a page's place never changes.
++void hle_VMLockPage(gc_ctx* c) {
++    const std::uint32_t page = c->r[3] & ~0xFFFu;
++    c->r[3] = page - gcrt::kPagedBase < gcrt::kPagedSize ? page - gcrt::kPagedBase + gcrt::kPagedPhysical
++                                                         : page & 0x0FFFFFFFu;
++}
++void hle_VMUnlockPage(gc_ctx*) {}
+ }
+ 
+ namespace gcrt {
 diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
-index b515460..14fe425 100644
+index b515460..3bd664c 100644
 --- a/runtime/src/os.cpp
 +++ b/runtime/src/os.cpp
 @@ -11,6 +11,7 @@
@@ -4274,7 +4630,17 @@ index b515460..14fe425 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -247,7 +248,10 @@ __attribute__((noinline)) void deliver(gc_ctx* c, std::uint32_t exception) {
+@@ -217,7 +218,8 @@ void load_context(std::uint32_t ctx) {
+         gc_msr = srr1;
+         resume(r, 1);
+     }
+-    if (srr0 < 0x80000000u) fatal("OSLoadContext(%08x): stale resume token %08x", ctx, srr0);
++    // A Factor 5 game starts threads in its program at 0x7Fxxxxxx.
++    if (srr0 < 0x7E000000u) fatal("OSLoadContext(%08x): stale resume token %08x", ctx, srr0);
+     Fiber* f = create(ctx);
+     gc_msr = srr1;
+     switch_to(f);
+@@ -247,7 +249,10 @@ __attribute__((noinline)) void deliver(gc_ctx* c, std::uint32_t exception) {
  }
  
  bool deliver_pending(gc_ctx* c) {
@@ -4286,7 +4652,7 @@ index b515460..14fe425 100644
      bool any = false;
      for (int guard = 0;; ++guard) {
          if (guard == 16 || !(gc_msr & MSR_EE)) {
-@@ -316,6 +320,44 @@ void load_jump(gc_ctx* c) {
+@@ -316,6 +321,44 @@ void load_jump(gc_ctx* c) {
  gc_ctx* current_context() { return &current->regs; }
  std::uint64_t fiber_count() { return fibers; }
  
@@ -4331,7 +4697,7 @@ index b515460..14fe425 100644
  bool fiber_stack_range(std::uintptr_t& low, std::uintptr_t& high) {
      if (!current || !current->stack) return false;
      low = reinterpret_cast<std::uintptr_t>(current->stack);
-@@ -483,6 +525,7 @@ void hle_gclongjmp(gc_ctx* c) {
+@@ -483,6 +526,7 @@ void hle_gclongjmp(gc_ctx* c) {
  void hle_Nop(gc_ctx*) {}
  
  __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
@@ -4339,7 +4705,7 @@ index b515460..14fe425 100644
      gc_attn = 0;
      c->attn = 0;
      run_events();
-@@ -490,6 +533,7 @@ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
+@@ -490,6 +534,7 @@ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
  }
  
  __attribute__((noinline)) void gc_spin(gc_ctx* c) {
@@ -5773,6 +6139,155 @@ index 0000000..d4e116c
 +    check(!returns(0x80005000u, 0x00009032u), "an unknown context switch still stops");
 +    check(!returns(0x00100001u, 0x00009032u), "an unknown context switch to a resume token still stops");
 +    std::printf("%u failures\n", failures);
++    return failures != 0;
++}
+diff --git a/tests/second_program_run.cpp b/tests/second_program_run.cpp
+new file mode 100644
+index 0000000..2a10c24
+--- /dev/null
++++ b/tests/second_program_run.cpp
+@@ -0,0 +1,143 @@
++// Factor 5's games: a second program, held as a DOL in the first one's data, which runs in virtual memory at 0x7Fxxxxxx.
++// Usage: gc-second-program WORK_PREFIX
++#include "a64_translate.hpp"
++#include "discover.hpp"
++#include "dol_writer.hpp"
++#include "gcbe/loader.h"
++#include "gcrt/devices.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/recomp.h"
++#include "gcrt/runtime.hpp"
++#include "image.hpp"
++#include "program.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++constexpr std::uint32_t kMain = 0x80010000u, kHolder = 0x80100000u, kSecond = 0x7FC00000u, kBlr = 0x4E800020u;
++constexpr std::uint32_t kStack = 0x80130000u;
++int failures = 0;
++void check(bool ok, const char* what) {
++    if (!ok) std::printf("FAIL %s\n", what), ++failures;
++}
++std::uint32_t call(std::uint32_t from, std::uint32_t to) { return 0x48000001u | ((to - from) & 0x03FFFFFCu); }
++
++// The second program lies at some place in the data, which starts and ends with a pointer into the first one's text.
++constexpr std::uint32_t kPlace = 0x40;
++dolw::Bytes game(std::uint32_t second) {
++    const dolw::Words main = {
++        0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x93E1000Cu, // stwu r1,-16(r1); mflr r0; stw r0,20(r1); stw r31,12(r1)
++        0x48000004u,                                        // b to the next instruction, as in GXInit
++        0x3BE00007u,                                        // li r31,7
++        0x48000004u, 0x60000000u,                           // again; nop
++        0x48000004u, call(kMain + 0x24, kSecond),           // and again; bl
++        0x7C63FA14u, 0x83E1000Cu, 0x80010014u, 0x7C0803A6u, // add r3,r3,r31; lwz r31,12(r1); lwz r0,20(r1); mtlr r0
++        0x38210010u, kBlr};                                 // addi r1,r1,16; blr
++    // As data, these loads from the stack point behind the main program's branches.
++    const dolw::Words code = {0x38630005u, 0x80010014u, 0x8001001Cu, 0x80010024u, kBlr}; // addi r3,r3,5; lwz r0,..(r1)
++    dolw::Bytes data(kPlace);
++    const dolw::Bytes program = dolw::image(second, code, 0x7FD00000u, dolw::Bytes(0x40));
++    data.insert(data.end(), program.begin(), program.end());
++    data.resize(data.size() + 0x20);
++    dolw::put32(data, 0, kMain);
++    dolw::put32(data, data.size() - 4, kMain + 4);
++    return dolw::image(kMain, main, kHolder, data);
++}
++
++void run(const std::string& base) {
++    gcr::Image image;
++    std::string error;
++    check(image.load_dol_bytes(game(kSecond), error), "the DOL loads");
++    const auto found = gcr::discover_functions(image);
++    check(found.size() == 2 && found[0].start == kSecond && found[1].start == kMain && found[1].end == kMain + 16 * 4,
++          "the second program's code doesn't split the first one's functions");
++    check(image.read32(kHolder) == kMain && image.read32(kHolder + kPlace + 0x100) == 0x38630005u &&
++              image.read32(kHolder + kPlace + 0x170) == kMain + 4,
++          "the data around it is all there");
++    gcr::Program parsed;
++    check(gcr::build_program(image, gcr::discovered_symbols(found), {}, {}, parsed, error) &&
++              parsed.code_pointers == std::vector<std::uint32_t>{kMain, kMain + 4},
++          "and its pointers count");
++    gcr::Image other;
++    check(other.load_dol_bytes(game(0x80200000u), error) && !other.in_text(0x80200000u) && !other.in_text(kSecond),
++          "a DOL for normal memory stays data");
++
++    gcbe::Request request;
++    request.dol_bytes = game(kSecond);
++    request.options.zero_mem = gcrt::memory_zero_based();
++    request.out = base + ".gcbe";
++    gcbe::Stats stats;
++    char message[256] = "";
++    check(gcbe::translate_files(request, stats, {}, error), "translates");
++    gcbe_program* program = gcbe_load(request.out.c_str(), message, sizeof message);
++    check(program && gcbe_function_count(program) == 2, "loads");
++    if (!program) return;
++    gcrt::cpu_init({gcbe_functions(program), gcbe_function_count(program)});
++    gc_ctx c{};
++    c.mem = gc_mem;
++    c.r[1] = kStack;
++    c.r[3] = 100;
++    c.r[31] = 31;
++    gc_call(&c, kMain);
++    check(c.r[3] == 112 && c.r[31] == 31, "the first program calls the second");
++}
++
++// The game locks a page and has the disc drive write to the address it gets, as the SDK does, with bit 31 set.
++void disc(const std::string& base) {
++    dolw::Bytes image(0x4000);
++    dolw::put32(image, 0x1C, 0xC2339F3Du);
++    for (std::size_t k = 0x1000; k < image.size(); ++k) image[k] = static_cast<std::uint8_t>(k * 7 + (k >> 8));
++    std::string error;
++    check(dolw::save((base + ".iso").c_str(), image) && gcrt::di_open(base + ".iso", error), "the disc opens");
++    gcrt::io_init();
++    gcrt::di_init();
++    const auto read = [](std::uint32_t offset, std::uint32_t to) {
++        gc_io_write32(0xCC006008u, 0xA8000000u);
++        gc_io_write32(0xCC00600Cu, offset >> 2);
++        gc_io_write32(0xCC006010u, 0x40);
++        gc_io_write32(0xCC006014u, to);
++        gc_io_write32(0xCC006018u, 0x40);
++        gc_io_write32(0xCC00601Cu, 3);
++        gcrt::advance_virtual_time(gcrt::now_ns() + 1'000'000'000);
++        gcrt::run_due_events();
++        check(!(gc_io_read32(0xCC00601Cu) & 1), "the read ends");
++    };
++    for (const std::uint32_t at : {0x7F123460u, 0x7E000000u, 0x7FFFFFC0u}) {
++        gc_ctx c{};
++        c.r[3] = at;
++        hle_VMLockPage(&c);
++        read(0x1000, 0x80000000u + c.r[3] + (at & 0xFFFu));
++        check(!std::memcmp(gcrt::host(at), &image[0x1000], 0x40), "a disc read lands in virtual memory");
++    }
++    read(0x1100, 0x80004000u);
++    check(!std::memcmp(gcrt::host(0x80004000u), &image[0x1100], 0x40), "a disc read lands in RAM");
++    read(0x1200, 0x82004000u);
++    check(!std::memcmp(gcrt::host(0x80004000u), &image[0x1200], 0x40), "a disc read lands in a repeat of RAM");
++}
++
++void repeats() {
++    gcrt::ram_tracking_enable();
++    check(gcrt::ram_range_generation(0x00300000u, 64) != 0, "RAM is tracked");
++    gcrt::write32(0x80300010u, 1);
++    gcrt::ram_range_generation(0x00300000u, 64);
++    gcrt::write32(0x82300010u, 0x12345678u);
++    check(gcrt::read32(0x80300010u) == 0x12345678u, "a write to a repeat of RAM lands in RAM");
++    gcrt::write32(0x80300014u, 5);
++    check(gcrt::read32(0xC6300014u) == 5, "a repeat of uncached RAM reads RAM");
++    check(gcrt::ram_range_generation(0x00300000u, 64) == 0, "a page used through a repeat is not tracked");
++    check(gcrt::ram_range_generation(0x00310000u, 64) != 0, "the others still are");
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    gcrt::virtual_time = true;
++    if (argc != 2 || !gcrt::memory_init()) return 2;
++    run(argv[1]);
++    disc(argv[1]);
++    repeats();
++    std::printf("second program: %d failures\n", failures);
 +    return failures != 0;
 +}
 diff --git a/tests/vi_pan_run.cpp b/tests/vi_pan_run.cpp

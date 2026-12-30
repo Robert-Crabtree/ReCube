@@ -149,8 +149,12 @@ bool start(const std::string& folder, const std::string& game_id) {
 }
 void save_stuck(const std::string& folder, const std::string& game_id, const std::string& state, bool wait) {
     const auto copy = [](const std::uint8_t* from, std::size_t size) { return Bytes(from, from + size); };
+    // Few games use virtual memory; it can hold a program of its own.
+    const std::uint8_t* const paged = gcrt::host(gcrt::kPagedBase);
+    std::size_t paged_used = gcrt::wii() ? 0 : gcrt::kPagedSize;
+    while (paged_used && !paged[paged_used - 1]) --paged_used;
     std::thread writer([folder = fs::path(folder), game_id, state = Bytes(state.begin(), state.end()),
-                 ram = copy(gcrt::phys(0), gcrt::kRamSize), aram = copy(gcrt::aram(), 16u << 20)] {
+                 paged = copy(paged, paged_used), ram = copy(gcrt::phys(0), gcrt::kRamSize), aram = copy(gcrt::aram(), 16u << 20)] {
         static std::mutex one; // a game that hangs may crash while the file of that is written
         std::lock_guard<std::mutex> lock(one);
         setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
@@ -160,6 +164,7 @@ void save_stuck(const std::string& folder, const std::string& game_id, const std
         Zip zip(part);
         zip.add("state.txt", state);
         zip.add("log.txt", read_end(folder / "log.txt", 200000));
+        if (!paged.empty()) zip.add("paged.bin", paged); // from 0x7E000000; early, in case the file is cut short on its way
         zip.add("ram.bin", ram);
         zip.add("aram.bin", aram);
         const bool good = zip.finish();
