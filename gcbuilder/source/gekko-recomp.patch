@@ -490,6 +490,24 @@ index 5f69ed5..7fb181c 100644
  uint64_t gcbe_dol_hash(const gcbe_program*);
  uint32_t gcbe_flags(const gcbe_program*);
  void gcbe_dol_sha1(const gcbe_program*, uint8_t out[20]);
+diff --git a/backend/include/gcbe/modules.hpp b/backend/include/gcbe/modules.hpp
+index 15e9bb1..4a5fbd6 100644
+--- a/backend/include/gcbe/modules.hpp
++++ b/backend/include/gcbe/modules.hpp
+@@ -66,8 +66,13 @@ private:
+ };
+ 
+ // Code of unlinked modules stays mapped: a guest stack may still return into it.
++// Also translates code that the game loads as data and calls (Rogue Leader has small routines in its data files), at
++// its first call.
+ void enable_module_translation(const std::string& dir);
+ 
++// Where the function at address ends, or 0 when it doesn't look like code.
++std::uint32_t loaded_function_end(const GuestBytes&, std::uint32_t address);
++
+ struct PlacedModule {
+     std::vector<std::uint8_t> rel;
+     std::uint32_t address = 0, bss = 0;
 diff --git a/backend/loader.cpp b/backend/loader.cpp
 index 6af3a75..6649277 100644
 --- a/backend/loader.cpp
@@ -692,6 +710,113 @@ index 6af3a75..6649277 100644
  uint64_t gcbe_dol_hash(const gcbe_program* p) { return p->dol_hash; }
  uint32_t gcbe_flags(const gcbe_program* p) { return p->flags; }
  void gcbe_dol_sha1(const gcbe_program* p, uint8_t out[20]) { std::memcpy(out, p->dol_sha1, 20); }
+diff --git a/backend/modules.cpp b/backend/modules.cpp
+index 6175182..e1aa72e 100644
+--- a/backend/modules.cpp
++++ b/backend/modules.cpp
+@@ -15,6 +15,7 @@
+ #include <map>
+ #include <set>
+ #include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace gcbe {
+ 
+@@ -303,13 +304,94 @@ void sync() {
+     }
+ }
+ 
++const std::uint8_t* any_ram(std::uint32_t address, std::uint32_t size) {
++    constexpr std::uint32_t kPaged = 0x7E000000u, kPagedEnd = 0x80000000u;
++    if (address >= kPaged && address < kPagedEnd && size <= kPagedEnd - address) return gcrt::host(address);
++    return guest_ram(address, size);
++}
++
++// Code outside the program and its modules. The game may load other code to the same place at any time, so the bytes
++// are compared at every call. Older versions stay mapped: a guest stack may still return into one.
++struct Loaded {
++    std::vector<std::uint8_t> code;
++    gc_func function = nullptr;
++};
++std::map<std::uint32_t, std::vector<Loaded>> loaded;
++
++gc_func loaded_code(std::uint32_t address) {
++    std::vector<Loaded>& versions = loaded[address];
++    for (const Loaded& l : versions) {
++        const std::uint8_t* now = any_ram(address, static_cast<std::uint32_t>(l.code.size()));
++        if (now && !std::memcmp(now, l.code.data(), l.code.size())) return l.function;
++    }
++    const std::uint32_t end = loaded_function_end(any_ram, address);
++    if (!end) return nullptr;
++    const auto start = std::chrono::steady_clock::now();
++    const std::uint8_t* bytes = any_ram(address, end - address);
++    Module module;
++    module.prolog = address;
++    module.sections.push_back({address, end - address, true, false});
++    Request request;
++    std::string error;
++    if (!module_dol(any_ram, module, request.dol_bytes, error)) return nullptr;
++    // Not kept, and in memory where there is a place for it: the file is synced, which takes long on a card.
++    request.out = (access("/dev/shm", W_OK) == 0 ? "/dev/shm/gcbe-" + std::to_string(getpid()) : cache_dir + "/loaded") + ".gcbe";
++    request.options.virtual_time = gcrt::virtual_time;
++    request.options.zero_mem = gcrt::memory_zero_based();
++    Stats stats;
++    char message[256] = "";
++    gcbe_program* program = translate_files(request, stats, {}, error)
++                                ? gcbe_load(request.out.c_str(), message, sizeof message)
++                                : nullptr;
++    unlink(request.out.c_str());
++    if (!program) {
++        gcrt::log("gcbe: loaded code at %08x: %s%s\n", address, error.c_str(), message);
++        return nullptr;
++    }
++    gcrt::sampler_add_functions(gcbe_functions(program), gcbe_function_count(program));
++    const gc_func_entry* const functions = gcbe_functions(program);
++    for (unsigned n = 0; n < gcbe_function_count(program); ++n) {
++        if (functions[n].start != address) continue;
++        versions.push_back({{bytes, bytes + (end - address)}, functions[n].func});
++        static unsigned count = 0;
++        const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
++        if (++count <= 20 || count % 100 == 0)
++            gcrt::log("gcbe: code loaded at %08x, %u bytes, translated in %.1f ms (%u so far)\n", address, end - address,
++                      took.count(), count);
++        return functions[n].func;
++    }
++    return nullptr;
++}
++
+ } // namespace
+ 
++std::uint32_t loaded_function_end(const GuestBytes& guest, std::uint32_t address) {
++    constexpr std::uint32_t kLongest = 0x10000, kNear = 0x4000;
++    if (address & 3) return 0;
++    std::uint32_t furthest = address; // that a branch inside goes to
++    for (std::uint32_t at = address, op; at - address < kLongest; at += 4) {
++        if (!read32(guest, at, op) || op >> 26 == 0) return 0; // no such instruction
++        const std::uint32_t kind = op >> 26;
++        bool leaves = op == 0x4E800020u || op == 0x4E800420u; // blr, bctr
++        if (kind == 16 && !(op & 2)) {
++            const std::uint32_t to = at + ((op & 0xFFFCu) ^ 0x8000u) - 0x8000u;
++            if (to > at) furthest = std::max(furthest, to);
++        } else if (kind == 18 && !(op & 3)) {
++            const std::uint32_t to = at + ((op & 0x03FFFFFCu) ^ 0x02000000u) - 0x02000000u;
++            if (to > at && to - at < kNear) furthest = std::max(furthest, to);
++            leaves = true;
++        }
++        if (leaves && at >= furthest) return at + 4;
++    }
++    return 0;
++}
++
+ void enable_module_translation(const std::string& dir) {
+     if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
+         gcrt::fatal("cannot create %s: %s", dir.c_str(), std::strerror(errno));
+     cache_dir = dir;
+     gcrt::set_module_sync(sync);
++    gcrt::set_code_finder(loaded_code);
+ }
+ 
+ bool prepare_modules(const std::vector<PlacedModule>& modules, const std::function<void(double)>& progress,
 diff --git a/cmake/Profile.cmake b/cmake/Profile.cmake
 index 3c227cb..f73594e 100644
 --- a/cmake/Profile.cmake
@@ -706,7 +831,7 @@ index 3c227cb..f73594e 100644
  if(GC_PROFILE_GENERATE)
      if(NOT EXISTS "${GC_PROFILE_RUNTIME}")
 diff --git a/cmake/gcbe.cmake b/cmake/gcbe.cmake
-index 9af98e2..8db0ac0 100644
+index 9af98e2..d033abb 100644
 --- a/cmake/gcbe.cmake
 +++ b/cmake/gcbe.cmake
 @@ -23,7 +23,8 @@ add_library(gcbe_loader STATIC ${gcbe_root}/backend/loader.cpp)
@@ -727,7 +852,7 @@ index 9af98e2..8db0ac0 100644
      add_dependencies(gc-gcbe-fuzz gcbe_fuzz_image gcbe_fuzz_layout_image)
      gcbe_add_layout_tests(gcbe_differential "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz.gcbe;${GCBE_FUZZ_SEED}"
          "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz-base.gcbe;${GCBE_FUZZ_SEED}")
-@@ -132,6 +134,18 @@ if(GC_TESTS)
+@@ -132,6 +134,22 @@ if(GC_TESTS)
      add_executable(gc-layout-fallback ${gcbe_root}/tests/layout_fallback_run.cpp)
      target_link_libraries(gc-layout-fallback PRIVATE gcbe_translator)
      add_test(NAME layout_fallback COMMAND gc-layout-fallback "${CMAKE_CURRENT_BINARY_DIR}/layout-fallback")
@@ -743,10 +868,14 @@ index 9af98e2..8db0ac0 100644
 +    target_link_libraries(gc-second-program PRIVATE gcbe_modules)
 +    set_target_properties(gc-second-program PROPERTIES ENABLE_EXPORTS ON)
 +    add_test(NAME second_program COMMAND gc-second-program "${CMAKE_CURRENT_BINARY_DIR}/second-program")
++    add_executable(gc-loaded-code ${gcbe_root}/tests/loaded_code_run.cpp)
++    target_link_libraries(gc-loaded-code PRIVATE gcbe_modules)
++    set_target_properties(gc-loaded-code PROPERTIES ENABLE_EXPORTS ON)
++    add_test(NAME loaded_code COMMAND gc-loaded-code "${CMAKE_CURRENT_BINARY_DIR}/loaded-code")
      find_package(Python3 COMPONENTS Interpreter)
      if(Python3_FOUND)
          add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
-@@ -142,6 +156,7 @@ if(GC_TESTS)
+@@ -142,6 +160,7 @@ if(GC_TESTS)
      add_executable(gc-gcbe-fuzz-exact ${gcbe_root}/tests/gcbe_fuzz_run.cpp)
      target_link_libraries(gc-gcbe-fuzz-exact PRIVATE gc_gcbe_fuzz_exact gcbe_loader)
      target_compile_definitions(gc-gcbe-fuzz-exact PRIVATE GCBE_FUZZ_EXACT)
@@ -3077,7 +3206,7 @@ index f35a31e..c214176 100644
  #define LD16(ea) gc_ld16(M, (ea))
  #define LDS16(ea) ((uint32_t)(int32_t)(int16_t)gc_ld16(M, (ea)))
 diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
-index 7602cc9..74f3cf5 100644
+index 7602cc9..5898f6e 100644
 --- a/runtime/include/gcrt/runtime.hpp
 +++ b/runtime/include/gcrt/runtime.hpp
 @@ -13,6 +13,10 @@ namespace gcrt {
@@ -3133,6 +3262,15 @@ index 7602cc9..74f3cf5 100644
  // Blocks the guest until the next event or a wakeup, at most max_ns.
  void wait_for_event(std::uint64_t max_ns);
  // Any thread.
+@@ -102,6 +120,8 @@ void register_functions(const gc_func_entry* functions, unsigned count);
+ void unregister_functions(std::uint32_t start, std::uint32_t end);
+ // Runs on the guest thread after the game's OSLink or OSUnlink.
+ void set_module_sync(std::function<void()>);
++// Asked at every call of an address without a function: code that the game loaded as data. Null when there is none.
++void set_code_finder(std::function<gc_func(std::uint32_t address)>);
+ std::uint32_t& spr(std::uint32_t n);
+ bool decrementer_pending();
+ // Any thread: sets gc_attn and the running context's copy of it (gc_ctx::attn).
 diff --git a/runtime/src/counters.cpp b/runtime/src/counters.cpp
 new file mode 100644
 index 0000000..fd4e813
@@ -3218,7 +3356,7 @@ index 0000000..fd4e813
 +#endif
 +} // namespace gcrt
 diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
-index f579155..40db945 100644
+index f579155..6e5c9a9 100644
 --- a/runtime/src/cpu.cpp
 +++ b/runtime/src/cpu.cpp
 @@ -1,5 +1,6 @@
@@ -3350,7 +3488,7 @@ index f579155..40db945 100644
      std::uint32_t lo = 0x80000000u, hi = 0x80000000u + kRamSize;
      for (unsigned i = 0; i < program.count; ++i) {
          lo = std::min(lo, program.functions[i].start);
-@@ -206,13 +245,13 @@ void register_functions(const gc_func_entry* functions, unsigned count) {
+@@ -206,17 +245,21 @@ void register_functions(const gc_func_entry* functions, unsigned count) {
              fatal("function %08x outside the function table", functions[i].start);
          table[index] = functions[i].func;
      }
@@ -3366,7 +3504,15 @@ index f579155..40db945 100644
  }
  
  void set_module_sync(std::function<void()> sync) { module_sync = std::move(sync); }
-@@ -230,7 +269,7 @@ static void modules_changed() {
+ 
++static std::function<gc_func(std::uint32_t)> code_finder;
++void set_code_finder(std::function<gc_func(std::uint32_t)> finder) { code_finder = std::move(finder); }
++static gc_func find_code(std::uint32_t address) { return code_finder ? code_finder(address) : nullptr; }
++
+ static void modules_changed() {
+     if (module_sync) {
+         const std::uint64_t since = now_ns();
+@@ -230,7 +273,7 @@ static void modules_changed() {
  }
  
  gc_func lookup(std::uint32_t address) {
@@ -3375,7 +3521,22 @@ index f579155..40db945 100644
      if (r.address == address && r.func) return r.func;
      std::uint32_t index = (address - table_base) / 4;
      if ((address & 3) || index >= table_size) return nullptr;
-@@ -277,12 +316,25 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
+@@ -249,12 +292,14 @@ extern "C" {
+ 
+ void gc_call(gc_ctx* c, uint32_t target) {
+     gc_func f = lookup(target);
++    if (!f) f = find_code(target);
+     if (!f) fatal("call to %08x: no recompiled function there (lr %08x)", target, c->lr);
+     f(c);
+ }
+ 
+ void gc_jump(gc_ctx* c, uint32_t target, uint32_t from) {
+     gc_func f = lookup(target);
++    if (!f) f = find_code(target);
+     if (!f) fatal("indirect jump from %08x to %08x: not a function start", from, target);
+     f(c);
+ }
+@@ -277,12 +322,25 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
          c->gqr[0] = value;
          return;
      case SPR_DEC: write_dec(value); return;
@@ -3403,7 +3564,7 @@ index f579155..40db945 100644
      default: sprs[n & 1023] = value; return;
      }
  }
-@@ -303,7 +355,30 @@ void gc_sc(gc_ctx*) {}
+@@ -303,7 +361,30 @@ void gc_sc(gc_ctx*) {}
  void hle_OSNotifyLink(gc_ctx*) { modules_changed(); }
  void hle_OSNotifyUnlink(gc_ctx*) { modules_changed(); }
  
@@ -3649,18 +3810,28 @@ index 9ebca1e..a16f3c2 100644
      void write(const std::uint8_t* b, std::size_t n) override {
          for (std::size_t i = 0; i < n; ++i) {
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 5988e2a..2cfbd13 100644
+index 5988e2a..3c2a298 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
-@@ -13,6 +13,7 @@
+@@ -4,6 +4,7 @@
+ // status reads, EFB access, a full queue), and draw-done and token events reach it as interrupts.
+ #include "gcrt/gx.hpp"
+ #include "gcrt/io.hpp"
++#include "gcrt/os_thread.hpp"
+ #include "gcrt/runtime.hpp"
+ 
+ #include <algorithm>
+@@ -13,7 +14,9 @@
  #include <cstring>
  #include <deque>
  #include <functional>
 +#include <memory>
  #include <mutex>
++#include <optional>
  #include <thread>
  #include <utility>
-@@ -28,8 +29,10 @@ enum : std::uint32_t {
+ #include <vector>
+@@ -28,8 +31,10 @@ enum : std::uint32_t {
      CP_FIFO_DISTANCE = 0x30,
      CP_FIFO_WRITE = 0x34,
      CP_FIFO_READ = 0x38,
@@ -3672,7 +3843,7 @@ index 5988e2a..2cfbd13 100644
  enum : std::uint16_t { PE_TOKEN_ENABLE = 0x1, PE_FINISH_ENABLE = 0x2, PE_TOKEN = 0x4, PE_FINISH = 0x8 };
  
  GxBackend* backend = nullptr;
-@@ -40,6 +43,10 @@ std::atomic<std::uint64_t> peek_tokens[1024];
+@@ -40,6 +45,10 @@ std::atomic<std::uint64_t> peek_tokens[1024];
  bool reads_efb(std::uint16_t token) {
      return peek_tokens[token >> 6].load(std::memory_order_relaxed) >> (token & 63) & 1;
  }
@@ -3683,7 +3854,7 @@ index 5988e2a..2cfbd13 100644
  // Per token, the EFB rectangle its handler read in its latest interrupt: bit 56 valid, then y1, x1, y0, x0 (10 bits
  // each, inclusive) above the token. Snapshots read back that rectangle widened by kRegionMargin; reads outside it
  // wait for the GX thread. GCRT_SNAPSHOT_FULL=1 reads back the whole EFB.
-@@ -87,6 +94,8 @@ bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
+@@ -87,6 +96,8 @@ bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
      return false;
  }
  
@@ -3692,7 +3863,7 @@ index 5988e2a..2cfbd13 100644
  struct Worker {
      struct Item {
          std::vector<std::uint8_t> bytes;
-@@ -141,7 +150,9 @@ struct Worker {
+@@ -141,7 +152,9 @@ struct Worker {
          if (ready()) return;
          const std::uint64_t since = now_ns();
          progress.wait(lock, ready);
@@ -3703,14 +3874,64 @@ index 5988e2a..2cfbd13 100644
      }
      void post(Item item, std::size_t limit) {
          std::unique_lock<std::mutex> lock(mutex);
-@@ -183,6 +194,37 @@ struct CommandProcessor final : Device {
+@@ -158,6 +171,45 @@ struct Worker {
+ };
+ Worker* worker = nullptr;
+ 
++bool snapshot_pending(); // for a token whose interrupt hasn't come yet
++
++// Whether the game has the SDK call it back at a breakpoint (GXSetBreakPtCallback). The SDK's interrupt handler, or a
++// function it calls, loads the callback from the small data area and calls it. True when the code looks different.
++bool breakpoint_callback() {
++    constexpr std::uint32_t kHandlers = 0x80003040u, kCpInterrupt = 17; // __OSInterruptTable
++    constexpr std::uint32_t kBlr = 0x4E800020u;
++    using os_thread::in_ram;
++    static std::uint32_t searched = 0;
++    static std::optional<std::int32_t> offset; // from r13
++    const std::uint32_t handler = read32(kHandlers + 4 * kCpInterrupt);
++    if (!in_ram(handler)) return true;
++    if (handler != searched) {
++        searched = handler;
++        std::vector<std::uint32_t> calls;
++        std::vector<std::int32_t> found;
++        const auto search = [&](std::uint32_t at, bool follow) {
++            std::uint32_t loaded = 0; // the last lwz r12, x(r13)
++            for (int n = 0; n < 256 && in_ram(at); ++n, at += 4) {
++                const std::uint32_t op = read32(at);
++                if (op == kBlr) return;
++                if (op >> 16 == 0x818D) loaded = op;
++                if (op == 0x4E800021u || op == 0x4E800421u) { // blrl, bctrl
++                    if (loaded) found.push_back(static_cast<std::int16_t>(loaded & 0xFFFF));
++                    else found.assign(2, 0);
++                }
++                if (follow && (op & 0xFC000003u) == 0x48000001u) // bl
++                    calls.push_back(at + ((op & 0x03FFFFFCu) ^ 0x02000000u) - 0x02000000u);
++            }
++        };
++        search(handler, true);
++        if (found.empty())
++            for (const std::uint32_t function : calls) search(function, false);
++        offset = found.size() == 1 ? std::optional(found[0]) : std::nullopt;
++    }
++    const std::uint32_t variable = offset ? current_context()->r[13] + static_cast<std::uint32_t>(*offset) : 0;
++    return !in_ram(variable) || read32(variable);
++}
++
+ struct CommandProcessor final : Device {
+     std::uint16_t regs[0x40] = {};
+     const char* name() const override { return "CP"; }
+@@ -183,6 +235,47 @@ struct CommandProcessor final : Device {
          const std::uint32_t write = pair(CP_FIFO_WRITE);
          return write >= read ? write - read : write + fifo_size() - read;
      }
 +    // GXEnableBreakPt: the GP stops when its read pointer reaches the breakpoint and raises an interrupt. It goes on once
 +    // the breakpoint moves or is disabled. Bursts written meanwhile stay in `held` (guest thread).
++    // Sunshine keeps the EFB for a token's handler that way. The handler has a snapshot here (gx_token), so stopping until
++    // the GPU got that far would only leave the GX thread without work: the GP reads on while a snapshot is pending.
++    // Other games hold the next picture back until a frame buffer is free (Rogue Leader), or have a callback.
 +    bool stopped = false;
 +    bool at_breakpoint = false; // as the status register shows it: once the GX thread has read everything before
++    bool passed = false;        // read on past the breakpoint
 +    std::uint32_t stop = 0;
 +    unsigned stops = 0;
 +    std::vector<std::uint8_t> held;
@@ -3718,11 +3939,16 @@ index 5988e2a..2cfbd13 100644
 +    // Hands over bursts written from `from` to `to` in the FIFO, up to the breakpoint.
 +    void feed(const std::uint8_t* bytes, std::size_t size, std::uint32_t from, std::uint32_t to);
 +    void stop_at(std::uint32_t address);
-+    void resume();
++    void resume(bool past_breakpoint = false);
++    // Whether to read on at the breakpoint.
++    bool waits_for_snapshot() const;
++    void snapshot_waits() {
++        if (stopped && !at_breakpoint && waits_for_snapshot()) resume(true);
++    }
 +    void reach();
 +    void forget_breakpoint() {
 +        ++stops;
-+        stopped = at_breakpoint = false;
++        stopped = at_breakpoint = passed = false;
 +        held.clear();
 +    }
 +    // After a write to the control register. GXEnableBreakPt moves the breakpoint while reading is off.
@@ -3731,7 +3957,8 @@ index 5988e2a..2cfbd13 100644
 +        const bool enabled = regs[CP_CONTROL / 2] & kBreakEnable;
 +        const std::uint32_t at = pair(CP_BREAKPOINT) & ~31u;
 +        if (stopped && !(enabled && at == stop)) resume();
-+        if (!enabled || stopped) return;
++        if (passed && !(enabled && at == stop)) passed = false;
++        if (!enabled || stopped || passed) return;
 +        const std::uint32_t base = pair(CP_FIFO_BASE), size = fifo_size(), write = pair(CP_FIFO_WRITE);
 +        if (at < base || at - base >= size) return;
 +        // The game sets a breakpoint that a console's GP has yet to reach. This one can be past it already.
@@ -3741,19 +3968,22 @@ index 5988e2a..2cfbd13 100644
      // A high half read latches the value for the low half read after it (GXGetFifoPtrs).
      std::uint32_t latch = 0;
      unsigned latched = 0;
-@@ -196,7 +238,10 @@ struct CommandProcessor final : Device {
+@@ -195,8 +288,13 @@ struct CommandProcessor final : Device {
+             latched = high ? lo : 0;
              return high ? value >> 16 : value & 0xFFFF;
          }
++        // At a breakpoint the GX thread has read all there is; it may be waiting for a snapshot.
++        if (o == 0x00 && at_breakpoint) return kGpIdle | kAtBreakpoint;
          gx_drain();
 -        if (o == 0x00) return kGpIdle;
 +        if (o == 0x00) {
 +            if (stopped) reach();
-+            return kGpIdle | (at_breakpoint ? kAtBreakpoint : 0);
++            return kGpIdle | (at_breakpoint || passed ? kAtBreakpoint : 0);
 +        }
          return o < 0x80 ? regs[o / 2] : 0;
      }
      void write16(std::uint32_t o, std::uint32_t v) override {
-@@ -206,9 +251,14 @@ struct CommandProcessor final : Device {
+@@ -206,9 +304,14 @@ struct CommandProcessor final : Device {
          if (o == CP_FIFO_READ || o == CP_FIFO_READ + 2) {
              gp_epoch.fetch_add(1, std::memory_order_relaxed);
              gp_read.store(pair(CP_FIFO_READ), std::memory_order_release);
@@ -3769,7 +3999,7 @@ index 5988e2a..2cfbd13 100644
  };
  
  struct PixelEngine final : Device {
-@@ -229,8 +279,15 @@ struct PixelEngine final : Device {
+@@ -229,8 +332,15 @@ struct PixelEngine final : Device {
          read_y1 = std::max(read_y1, y);
          learn_bounds(token, read_x0, read_y0, read_x1, read_y1);
      }
@@ -3785,7 +4015,7 @@ index 5988e2a..2cfbd13 100644
          snapshot = -1;
          gx_post([s] { backend->release_snapshot(s); });
      }
-@@ -297,10 +354,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
+@@ -297,10 +407,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
      if (bytes) std::memcpy(e.bytes, bytes, 32);
  }
  
@@ -3935,7 +4165,7 @@ index 5988e2a..2cfbd13 100644
  
      void set_cpu_fifo(std::uint32_t b, std::uint32_t e, std::uint32_t w) override {
          if (verbosity > 3 && b != base)
-@@ -333,7 +527,8 @@ struct Pipe final : GatherPipe {
+@@ -333,7 +580,8 @@ struct Pipe final : GatherPipe {
  
      void burst(const std::uint8_t* bytes, std::size_t count) override {
          const bool linked = cp.linked();
@@ -3945,7 +4175,7 @@ index 5988e2a..2cfbd13 100644
          if (!tracing && wptr >= 0x3100 && phys_ok(wptr, size) && (!end || wptr + size <= end)) {
              std::memcpy(phys(wptr), bytes, size);
              wptr += size;
-@@ -343,23 +538,83 @@ struct Pipe final : GatherPipe {
+@@ -343,23 +591,93 @@ struct Pipe final : GatherPipe {
          set_cpu_fifo_write(wptr | wrap);
          if (linked) {
              cp.set_pair(CP_FIFO_WRITE, wptr);
@@ -3988,7 +4218,7 @@ index 5988e2a..2cfbd13 100644
 +    }
 +    const std::uint32_t base = pair(CP_FIFO_BASE), room = fifo_size(), at = pair(CP_BREAKPOINT) & ~31u;
 +    const std::uint32_t distance = at >= from ? at - from : at + room - from;
-+    const bool reaches = (regs[CP_CONTROL / 2] & kBreakEnable) && at >= base && at - base < room && distance <= size;
++    const bool reaches = !passed && (regs[CP_CONTROL / 2] & kBreakEnable) && at >= base && at - base < room && distance <= size;
 +    const std::uint32_t end = reaches ? at : to;
 +    const std::size_t before = reaches ? distance : size;
 +    set_pair(CP_FIFO_READ, end);
@@ -3999,11 +4229,20 @@ index 5988e2a..2cfbd13 100644
 +    if (before < size) feed(bytes + before, size - before, at, to);
 +}
 +
++bool CommandProcessor::waits_for_snapshot() const {
++    if (!snapshot_pending() || breakpoint_callback()) return false;
++    static bool told = false;
++    if (!std::exchange(told, true)) log("gx: the GP reads on past breakpoints that wait for a snapshot\n");
++    return true;
++}
++
 +void CommandProcessor::stop_at(std::uint32_t address) {
 +    static bool told = false;
 +    if (!std::exchange(told, true)) log("gx: the game uses FIFO breakpoints\n");
-+    stopped = true;
 +    stop = address;
++    passed = waits_for_snapshot();
++    if (passed) return;
++    stopped = true;
 +    gx_flush();
 +    gx_post([this, n = ++stops] {
 +        on_guest([this, n] {
@@ -4018,9 +4257,10 @@ index 5988e2a..2cfbd13 100644
 +    interrupts_changed();
 +}
 +
-+void CommandProcessor::resume() {
++void CommandProcessor::resume(bool past_breakpoint) {
 +    const std::vector<std::uint8_t> bytes = std::move(held);
 +    forget_breakpoint();
++    passed = past_breakpoint;
 +    const std::uint32_t base = pair(CP_FIFO_BASE), size = fifo_size(), write = pair(CP_FIFO_WRITE);
 +    if (bytes.empty() || !size) return;
 +    const std::uint32_t back = static_cast<std::uint32_t>(bytes.size() % size);
@@ -4039,7 +4279,7 @@ index 5988e2a..2cfbd13 100644
      std::uint32_t read32(std::uint32_t a) override {
          static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
          static unsigned reads = 0;
-@@ -374,16 +629,23 @@ struct Efb final : EfbAccess {
+@@ -374,16 +692,23 @@ struct Efb final : EfbAccess {
                  ++sync_stats.snapshot_peeks;
                  if (backend->peek_snapshot(s, depth, x, y, value)) return value;
                  ++sync_stats.waited_peeks;
@@ -4066,7 +4306,7 @@ index 5988e2a..2cfbd13 100644
      }
      void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
  };
-@@ -417,6 +679,12 @@ void gx_trace_dump() {
+@@ -417,6 +742,12 @@ void gx_trace_dump() {
      }
  }
  
@@ -4079,7 +4319,25 @@ index 5988e2a..2cfbd13 100644
  void gx_flush() {
      if (gc_gp.fill >= 32) gc_gather_burst();
      if (pending.empty()) return;
-@@ -569,6 +837,35 @@ void gx_draw_done() {
+@@ -511,6 +842,9 @@ struct Ordered {
+ };
+ std::deque<Ordered> ordered;
+ bool pump_scheduled = false;
++bool snapshot_pending() {
++    return std::any_of(ordered.begin(), ordered.end(), [](const Ordered& o) { return o.snapshot >= 0; });
++}
+ 
+ void pump() {
+     while (!ordered.empty()) {
+@@ -548,6 +882,7 @@ void deliver(int snapshot, std::function<void()> event) {
+         return;
+     }
+     ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
++    if (snapshot >= 0 && !backend->snapshot_ready(snapshot)) cp.snapshot_waits();
+     pump();
+ }
+ 
+@@ -569,6 +904,35 @@ void gx_draw_done() {
      else finish_read(1, draw_dones);
  }
  
@@ -4115,7 +4373,7 @@ index 5988e2a..2cfbd13 100644
  // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on
  // the console. The guest would otherwise wait at its first read for everything queued since.
  // GCRT_SYNC_LIVE=1 keeps the live reads, for A/B checks.
-@@ -576,7 +873,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -576,7 +940,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
      static const bool live = std::getenv("GCRT_SYNC_LIVE") != nullptr;
      int snapshot = -1;
      if (interrupt && !live && worker && worker->on_worker() && !virtual_time && reads_efb(token))
@@ -4124,7 +4382,7 @@ index 5988e2a..2cfbd13 100644
      on_guest([token, interrupt, snapshot] {
          deliver(snapshot, [token, interrupt, snapshot] {
              if (pe.snapshot >= 0) pe.drop_snapshot();
-@@ -593,6 +890,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -593,6 +957,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
      });
  }
  
@@ -5533,19 +5791,22 @@ index 05fea90..d76684a 100644
  }
 diff --git a/tests/gx_breakpoint_run.cpp b/tests/gx_breakpoint_run.cpp
 new file mode 100644
-index 0000000..9486916
+index 0000000..67c843b
 --- /dev/null
 +++ b/tests/gx_breakpoint_run.cpp
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,257 @@
 +// GXEnableBreakPt as the SDK does it: a game marks the end of a frame in the FIFO, goes on writing the next one, and
 +// waits for the CP interrupt before the GP may read further.
 +#include "gcrt/gx.hpp"
 +#include "gcrt/io.hpp"
 +#include "gcrt/runtime.hpp"
 +
++#include <atomic>
++#include <chrono>
 +#include <cstdio>
 +#include <cstring>
 +#include <mutex>
++#include <thread>
 +#include <vector>
 +
 +namespace {
@@ -5565,12 +5826,19 @@ index 0000000..9486916
 +        bytes.insert(bytes.end(), data, data + size);
 +    }
 +    std::uint32_t peek(bool, int, int) override { return 0; }
++    std::atomic<bool> ready{true};
++    int snapshot() override { return 1; }
++    int snapshot(int, int, int, int) override { return 1; }
++    bool snapshot_ready(int) const override { return ready; }
++    bool peek_snapshot(int, bool, int, int, std::uint32_t& value) const override { return value = 0, ready; }
++    bool drawing() const override { return true; }
 +    std::size_t bursts() {
 +        std::lock_guard<std::mutex> lock(mutex);
 +        return bytes.size() / 32;
 +    }
 +};
 +Recorder gx;
++bool threaded = true;
 +
 +constexpr std::uint32_t kPipe = 0xCC008000u, kControl = 0xCC000002u, kStatus = 0xCC000000u;
 +constexpr std::uint32_t kFifo = 0x00100000u, kBursts = 64, kFifoLast = kFifo + 32 * (kBursts - 1);
@@ -5638,6 +5906,13 @@ index 0000000..9486916
 +    settle();
 +    check(interrupt(), "interrupt once the frame is read");
 +    check(gcrt::read16(kStatus) & 0x10, "status shows the breakpoint");
++    // GXCPInterruptHandler reads the status while the GX thread waits for the GPU.
++    if (threaded) {
++        gcrt::gx_post([] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); });
++        const std::uint64_t since = gcrt::now_ns();
++        gcrt::read16(kStatus);
++        check(gcrt::now_ns() - since < 150000000, "status at the breakpoint without a wait");
++    }
 +    const std::uint32_t first = write_pointer();
 +    // What GXCPInterruptHandler does.
 +    set_control(control & ~kInterrupt);
@@ -5686,13 +5961,93 @@ index 0000000..9486916
 +    settle();
 +    check(!interrupt() && gx.bursts() == before + 1, "a new FIFO reads on");
 +}
++
++// GXCPInterruptHandler's end as the SDK's compiler left it: BreakPointCB, at `offset` from r13, is loaded, tested, and
++// called.
++constexpr std::uint32_t kHandler = 0x80200000u, kSmallData = 0x80300000u;
++void install_handler(std::int16_t offset, std::uint32_t callback, bool in_function) {
++    const std::uint32_t at = static_cast<std::uint16_t>(offset);
++    const std::uint32_t code[] = {0x7C0802A6u, 0x90010004u, 0x800D0000u | at, 0x28000000u, 0x41820014u,
++                                  0x818D0000u | at, 0x7D8803A6u, 0x4E800021u, 0x4E800020u};
++    static std::uint32_t next = kHandler;
++    std::uint32_t handler = next, body = next;
++    next += 0x200;
++    if (in_function) {
++        body += 0x100;
++        gcrt::write32(handler, 0x48000001u | ((body - handler) & 0x03FFFFFCu));
++        gcrt::write32(handler + 4, 0x4E800020u);
++    }
++    for (unsigned i = 0; i < sizeof code / sizeof *code; ++i) gcrt::write32(body + 4 * i, code[i]);
++    gcrt::write32(0x80003040u + 4 * 17, handler);
++    gcrt::write32(kSmallData + static_cast<std::uint32_t>(static_cast<std::int32_t>(offset)), callback);
++    gcrt::current_context()->r[13] = kSmallData;
++}
++
++// Sunshine: breakpoints and no callback, while a token's handler waits for its snapshot. The GP reads on.
++void run_with_snapshot(bool reads_on) {
++    link_fifo();
++    gcrt::write16(0xCC00100Au, 3); // PE interrupts
++    settle();
++    gx.bytes.clear();
++    sent.clear();
++    control = kLinked;
++    // The first handler's read tells which token needs a snapshot.
++    gcrt::gx_post([] { gcrt::gx_token(5, true); });
++    settle();
++    gcrt::read32(0xC8400000u);
++    gcrt::write16(0xCC00100Au, 7);
++
++    gx.ready = false;
++    gcrt::gx_post([] { gcrt::gx_token(5, true); });
++    enable_breakpoint(write_pointer());
++    write_bursts(4);
++    settle();
++    settle(); // what it read on
++    check(gx.bursts() == (reads_on ? 4u : 0u) && interrupt() != reads_on, "at a breakpoint with a snapshot pending");
++    check(gcrt::read16(kStatus) & 0x10, "status shows the breakpoint either way");
++    write_bursts(3);
++    settle();
++    check(gx.bursts() == (reads_on ? 7u : 0u), "and what comes after");
++    disable_breakpoint();
++    settle();
++    check(!(gcrt::read16(kStatus) & 0x10) && gx.bursts() == 7, "all read once disabled");
++
++    // Ahead, inside one run of writes.
++    enable_breakpoint(kFifo + (write_pointer() - kFifo + 32 * 9) % (32 * kBursts));
++    settle();
++    check(!(gcrt::read16(kStatus) & 0x10), "not there yet");
++    write_bursts(12);
++    settle();
++    settle();
++    check(gx.bursts() == (reads_on ? 19u : 16u), "inside a run");
++    disable_breakpoint();
++    settle();
++    check(gx.bytes == sent, "the stream arrives complete and in order");
++    gx.ready = true;
++    const std::uint64_t until = gcrt::now_ns() + 1000000000;
++    while (!(gcrt::read16(0xCC00100Au) & 4) && gcrt::now_ns() < until) settle();
++    check(gcrt::read16(0xCC00100Au) & 4, "the token's interrupt comes");
++    gcrt::write16(0xCC00100Au, 7);
++    settle();
++}
 +} // namespace
 +
 +int main(int argc, char** argv) {
 +    if (!gcrt::memory_init()) return 2;
 +    gcrt::io_init();
-+    gcrt::gx_init(&gx, argc < 2 || std::strcmp(argv[1], "--sync"));
++    threaded = argc < 2 || std::strcmp(argv[1], "--sync");
++    gcrt::gx_init(&gx, threaded);
++    run(); // no handler known
++    install_handler(-0x5334, 0x8030C8CCu, false); // Metroid Prime's
 +    run();
++    if (threaded) run_with_snapshot(false);
++    install_handler(-0x700C, 0, false);
++    run(); // without a callback, but nothing to wait for
++    if (threaded) run_with_snapshot(true);
++    install_handler(-0x700C, 0x8030C8CCu, true);
++    if (threaded) run_with_snapshot(false);
++    install_handler(0x7F00, 0, true);
++    if (threaded) run_with_snapshot(true);
 +    if (failures) return 1;
 +    std::puts("FIFO breakpoints: ok");
 +    return 0;
@@ -5953,6 +6308,95 @@ index 0000000..df76097
 +    if (failures) return 1;
 +    std::printf("hot code: ok\n");
 +    return 0;
++}
+diff --git a/tests/loaded_code_run.cpp b/tests/loaded_code_run.cpp
+new file mode 100644
+index 0000000..6dd3e2a
+--- /dev/null
++++ b/tests/loaded_code_run.cpp
+@@ -0,0 +1,83 @@
++// A game that loads small routines as data and calls them, and puts others in their place later (Rogue Leader).
++// Usage: gc-loaded-code WORK_PREFIX
++#include "a64_translate.hpp"
++#include "dol_writer.hpp"
++#include "gcbe/loader.h"
++#include "gcbe/modules.hpp"
++#include "gcrt/recomp.h"
++#include "gcrt/runtime.hpp"
++
++#include <cstdio>
++#include <string>
++
++namespace {
++constexpr std::uint32_t kMain = 0x80010000u, kHelper = kMain + 0x40, kStack = 0x80130000u, kBlr = 0x4E800020u;
++int failures = 0;
++void check(bool ok, const char* what) {
++    if (!ok) std::printf("FAIL %s\n", what), ++failures;
++}
++void put(std::uint32_t at, const dolw::Words& code) {
++    for (const std::uint32_t w : code) gcrt::write32(at, w), at += 4;
++}
++const std::uint8_t* bytes(std::uint32_t address, std::uint32_t) { return gcrt::host(address); }
++
++std::uint32_t call(std::uint32_t routine, std::uint32_t argument) {
++    gc_ctx c{};
++    c.mem = gc_mem;
++    c.r[1] = kStack;
++    c.r[3] = argument;
++    c.r[4] = kHelper;
++    c.r[5] = routine;
++    gc_call(&c, kMain);
++    check(c.r[1] == kStack, "the stack is back");
++    return c.r[3];
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc != 2 || !gcrt::memory_init()) return 2;
++    dolw::Words main = {0x7C0802A6u, 0x90010004u, 0x9421FFF0u, 0x7CA803A6u, 0x4E800021u, // mtlr r5; blrl
++                        0x80010014u, 0x38210010u, 0x7C0803A6u, kBlr};
++    main.resize(0x10, 0x60000000u);
++    main.insert(main.end(), {0x38630064u, kBlr}); // the helper: addi r3,r3,100
++    gcbe::Request request;
++    request.dol_bytes = dolw::image(kMain, main, 0x80100000u, dolw::Bytes(0x20));
++    request.options.zero_mem = gcrt::memory_zero_based();
++    request.symbols = "";
++    request.out = std::string(argv[1]) + ".gcbe";
++    // The helper is called through a register only.
++    request.module_entries.push_back({kHelper, true});
++    gcbe::Stats stats;
++    std::string error;
++    char message[256] = "";
++    check(gcbe::translate_files(request, stats, {}, error), "translates");
++    gcbe_program* program = gcbe_load(request.out.c_str(), message, sizeof message);
++    if (!program) return std::printf("FAIL %s%s\n", error.c_str(), message), 1;
++    gcrt::cpu_init({gcbe_functions(program), gcbe_function_count(program)});
++    gcbe::enable_module_translation(std::string(argv[1]) + ".modules");
++
++    // Doubles r3 three times, unless it is 0; calls the helper through r4.
++    const dolw::Words first = {0x7C0802A6u, 0x90010004u, 0x9421FFF0u, // prologue
++                               0x2C030000u, 0x4182001Cu,             // cmpwi r3,0; beq to the end
++                               0x38C00003u, 0x7CC903A6u,             // li r6,3; mtctr r6
++                               0x7C631A14u, 0x4200FFFCu,             // add r3,r3,r3; bdnz
++                               0x7C8803A6u, 0x4E800021u,             // mtlr r4; blrl
++                               0x80010014u, 0x38210010u, 0x7C0803A6u, kBlr};
++    // Two returns, then constants that are no code.
++    const dolw::Words second = {0x2C030005u, 0x4182000Cu, 0x38600001u, kBlr, 0x38600002u, kBlr, 0x00000000u, 0x3F800000u};
++    for (const std::uint32_t place : {0x806AE784u, 0x7F000100u}) {
++        put(place, first);
++        check(gcbe::loaded_function_end(bytes, place) == place + 15 * 4, "the first routine's end");
++        check(call(place, 5) == 140 && call(place, 0) == 0 && call(place, 1) == 108, "runs");
++        put(place, second);
++        check(gcbe::loaded_function_end(bytes, place) == place + 6 * 4, "the second routine's end");
++        check(call(place, 5) == 2 && call(place, 6) == 1, "another routine in its place");
++        put(place, first);
++        check(call(place, 5) == 140, "the first one again");
++    }
++    gcrt::write32(0x80700000u, 0);
++    check(gcbe::loaded_function_end(bytes, 0x80700000u) == 0 && gcbe::loaded_function_end(bytes, 0x80700002u) == 0,
++          "zeros are no code");
++    std::printf("loaded code: %d failures\n", failures);
++    return failures != 0;
 +}
 diff --git a/tests/paged_memory_run.cpp b/tests/paged_memory_run.cpp
 new file mode 100644

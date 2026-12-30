@@ -30,13 +30,13 @@ ReCube is early. These games are known to run on the handheld:
 |---|---|
 | Animal Crossing | Boots and shows the picture; not played far |
 | Mario Kart: Double Dash!! | Mostly 55-60 fps in races |
-| Super Mario Sunshine | Mostly 30 fps, its full speed; about 22-25 fps in busy parts of Delfino Plaza |
+| Super Mario Sunshine | Mostly 30 fps, its full speed; about 22-25 fps in busy parts of Delfino Plaza. Tests 26 to 34 fell to 20 fps; test 35 should bring the old speed back |
 | Metroid Prime | Mostly 60 fps; 18-26 fps in heavy places; not played through |
 | The Legend of Zelda: The Wind Waker | Mostly 30 fps, its full speed; not played through |
 | The Simpsons: Hit & Run | Runs and is playable; about 37-60 fps, depending on the place |
 
-Star Wars Rogue Squadron II: Rogue Leader stopped at its start up to test 33. Test 34 gets past that point, as far as it could be checked without the
-disc; it has not been tried on the handheld yet.
+Star Wars Rogue Squadron II: Rogue Leader opens since test 34 (60 fps in its first screens), then stopped at a piece of code that it loads while running.
+Test 35 handles such code; how far the game goes with it is not known yet.
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games
