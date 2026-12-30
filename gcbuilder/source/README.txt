@@ -8,6 +8,17 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchain.cmake -DCMAKE_BUIL
     -DGC_PROFILE_USE=$PWD/player.profdata
 ninja -C build gcbuilder
 
+Docker: the image from Dockerfile is the environment (the tools, the arm64 libraries of the handheld and the ones for
+the tests), and the steps are the process: build.sh builds the program, test.sh runs the tests and package.sh makes
+the release. make.sh builds the image and runs the steps in it with the repository mounted, so a developer and the CI
+do the same thing. The image uses Clang 18 and GCC 14's C++ library, the ones the profile was made with; another
+compiler throws most of the profile away.
+
+The release is a zip with ReCube.sh and the gcbuilder folder side by side, the program inside the folder and the
+source beside it (the engine's source too: the program is made of it). It is extracted into the card's roms/ports,
+where BananaOS finds the folder's gameinfo.xml and its paths are relative to that root. The version in the zip's name
+is the one ReCube.sh writes in the log.
+
 player.profdata (how often each part of the player runs) and games/ID.layout, games/ID.programs come from recorded play;
 gekko-recomp's README says how to make them. games/GMSE01.programs is from github.com/Producdevity/sms-linux-arm-port
 (GPLv3). They hold counts, addresses and settings, nothing of a game.

@@ -44,6 +44,11 @@ that you made from your own discs. ReCube is not affiliated with Nintendo.
 This repository holds the source. [gcbuilder/source/README.txt](gcbuilder/source/README.txt) explains how to build the program. Put the
 finished `gcbuilder` program in the `gcbuilder` folder, then copy that folder and `ReCube.sh` to `roms/ports`.
 
+The build runs in a Docker image: [gcbuilder/source/Dockerfile](gcbuilder/source/Dockerfile) is the environment (the
+tools and the libraries of the handheld), and `make.sh` runs the steps in it — `build.sh` builds the program, `test.sh`
+runs the tests, `package.sh` makes the release zip. The release holds the `gcbuilder` folder and `ReCube.sh`, for the
+card's `roms/ports`. The CI does the same and publishes a release with every build of the branch and with every tag.
+
 ## License
 
 [GPLv3](LICENSE). The font is DejaVu ([license](gcbuilder/source/FONT-LICENSE.txt)), and zlib is linked in
