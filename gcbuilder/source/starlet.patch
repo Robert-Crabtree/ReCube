@@ -293,6 +293,20 @@ index e362474..a3cfaec 100644
  struct GlesRasterResult {
      RasterStatus status;
      GlesRasterPlan plan;
+diff --git a/include/starlet/gx/texture.hpp b/include/starlet/gx/texture.hpp
+index c5b81ad..ed903b6 100644
+--- a/include/starlet/gx/texture.hpp
++++ b/include/starlet/gx/texture.hpp
+@@ -156,6 +156,9 @@ private:
+     std::size_t storage_bytes_ = 0;
+ };
+ 
++// A texture that the game loaded into TMEM itself (GXPreLoadEntireTexture) has the address preloaded_textures + its offset
++// in TMEM. Only memory readers that keep a copy of TMEM can read it; the others fail and the draw is refused.
++inline constexpr std::uint32_t preloaded_textures = 0xe0000000, tmem_bytes = 0x100000;
+ // capture_texture without reading texels.
+ TextureResult describe_texture(const State&, std::uint8_t map, TextureCmprModel, TextureLimits, TextureDescriptor&);
+ std::array<std::uint8_t, 4> decode_palette_entry(TexturePaletteFormat, const std::uint8_t* entry);
 diff --git a/include/starlet/gx/trace.hpp b/include/starlet/gx/trace.hpp
 new file mode 100644
 index 0000000..1305e7b
@@ -1540,7 +1554,7 @@ index f99a43f..a639b0b 100644
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..e00e85c 100644
+index 25c4e8f..9e6828c 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
@@ -1717,7 +1731,23 @@ index 25c4e8f..e00e85c 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -2455,6 +2521,30 @@ struct GlesDirect::Impl {
+@@ -1785,10 +1851,13 @@ struct GlesDirect::Impl {
+             t.content = content(t);
+         };
+         if (entry) {
+-            if (limits.verify_textures || entry->validated != frame) {
++            // A game can load others into the same place of TMEM within a frame.
++            const bool preloaded = d.address >= preloaded_textures;
++            if (limits.verify_textures || preloaded || entry->validated != frame) {
+                 const auto generation = generation_of(*entry);
+                 const bool full = limits.verify_textures || !generation || entry->volatile_data ||
+-                                  generation != entry->generation || ((frame + (entry->key_hash & 15)) & 15) == 0;
++                                  generation != entry->generation ||
++                                  (!preloaded && ((frame + (entry->key_hash & 15)) & 15) == 0);
+                 if (full) {
+                     ++stats.texture_validations;
+                     const auto hash = content(*entry);
+@@ -2455,6 +2524,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -1748,7 +1778,7 @@ index 25c4e8f..e00e85c 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2599,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2602,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -1756,7 +1786,7 @@ index 25c4e8f..e00e85c 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -3423,6 +3514,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3517,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -1772,7 +1802,7 @@ index 25c4e8f..e00e85c 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3765,31 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3768,31 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -1806,7 +1836,7 @@ index 25c4e8f..e00e85c 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3818,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3821,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -1817,7 +1847,7 @@ index 25c4e8f..e00e85c 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4026,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4029,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -1914,7 +1944,7 @@ index 25c4e8f..e00e85c 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4548,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4551,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -1923,7 +1953,7 @@ index 25c4e8f..e00e85c 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4588,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4591,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -1943,7 +1973,7 @@ index 25c4e8f..e00e85c 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4757,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4760,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -2294,10 +2324,19 @@ index 331605f..3baeef3 100644
      for (unsigned i = 0; i < 11; ++i) p[42 + i] = bp_[0x25 + i];
      for (unsigned i = 0; i < 32; ++i) p[53 + i] = bp_[0xc0 + i];
 diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
-index 0ec6db0..6b6637f 100644
+index 0ec6db0..1ca8d6f 100644
 --- a/src/gx/texture.cpp
 +++ b/src/gx/texture.cpp
-@@ -273,16 +273,15 @@ TextureResult describe_texture(const State& state, std::uint8_t map, TextureCmpr
+@@ -267,22 +267,22 @@ TextureResult describe_texture(const State& state, std::uint8_t map, TextureCmpr
+     const auto m0 = d.bp_words[0], m1 = d.bp_words[1], image = d.bp_words[2];
+     const unsigned s = m0 & 3, t = (m0 >> 2) & 3, filter = (m0 >> 5) & 7, aniso = (m0 >> 19) & 3;
+     if (s == 3 || t == 3 || filter == 3 || filter == 7 || aniso == 3 || (m0 & 0xc60000) || (m1 & 0xff0000) ||
+-        (d.bp_words[3] & 0xe00000) || (d.bp_words[4] & 0xe00000))
+-        return failure(TextureError::unsupported_state, "reserved sampler state or preloaded TMEM texture");
++        (d.bp_words[3] & 0xc00000) || (d.bp_words[4] & 0xe00000))
++        return failure(TextureError::unsupported_state, "reserved sampler state");
++    const bool preloaded = d.bp_words[3] & 0x200000;
+     d.sampler.wrap_s = static_cast<TextureWrap>(s);
      d.sampler.wrap_t = static_cast<TextureWrap>(t);
      d.sampler.min_filter = static_cast<TextureMinFilter>(filter);
      d.sampler.linear_magnification = (m0 & 16) != 0;
@@ -2319,6 +2358,21 @@ index 0ec6db0..6b6637f 100644
      d.width = static_cast<std::uint16_t>((image & 1023) + 1);
      d.height = static_cast<std::uint16_t>(((image >> 10) & 1023) + 1);
      const auto& extent = state.texture_extent(map);
+@@ -293,6 +293,14 @@ TextureResult describe_texture(const State& state, std::uint8_t map, TextureCmpr
+     }
+     d.format = static_cast<TextureFormat>(image >> 20);
+     d.address = d.bp_words[5] << 5;
++    if (preloaded) {
++        // RGBA8 lies in two halves of TMEM.
++        if (d.format == TextureFormat::rgba8)
++            return failure(TextureError::unsupported_state, "preloaded RGBA8 texture");
++        d.address = preloaded_textures + ((d.bp_words[3] & 0x7fff) << 5);
++        // The odd levels lie in the other half of TMEM; the first level stands in for them.
++        d.sampler.min_lod_sixteenths = d.sampler.max_lod_sixteenths = 0;
++    }
+     Tile tile{};
+     if (!tile_for(d.format, tile)) return failure(TextureError::unsupported_format, "reserved GX texture format");
+     if (d.format == TextureFormat::cmpr && model == TextureCmprModel::reject_unverified)
 diff --git a/src/gx/texture_copy.cpp b/src/gx/texture_copy.cpp
 index 3bfcfdb..fd0ab62 100644
 --- a/src/gx/texture_copy.cpp
@@ -3663,7 +3717,7 @@ index b0b9f0e..5f4c8d9 100644
          if (argc == 3 && std::string(argv[1]) == "--emit-shaders") emit_cases(argv[2]);
          else require(argc == 1, "usage: starlet_gx_tev_tests [--emit-shaders directory]");
 diff --git a/tests/gx/texture_tests.cpp b/tests/gx/texture_tests.cpp
-index 6d84ec2..013fe7c 100644
+index 6d84ec2..f88a91e 100644
 --- a/tests/gx/texture_tests.cpp
 +++ b/tests/gx/texture_tests.cpp
 @@ -422,6 +422,25 @@ void mipmaps_and_samplers() {
@@ -3692,7 +3746,7 @@ index 6d84ec2..013fe7c 100644
      for (unsigned bias : {0u, 127u, 128u, 255u}) {
          Test t;
          t.setup(1, 1, 1, 0, 256u | (bias << 9), 160u | (160u << 8));
-@@ -518,14 +537,12 @@ void failures_and_ownership() {
+@@ -518,19 +537,27 @@ void failures_and_ownership() {
          error(t.capture(), TextureError::unsupported_format);
      }
      for (unsigned m :
@@ -3710,6 +3764,21 @@ index 6d84ec2..013fe7c 100644
      t.setup(1, 7, 1, 0, 1u << 5);
      error(t.capture(), TextureError::unsupported_state);
      t.setup(1, 1, 1);
++    // Preloaded textures are read from TMEM's own addresses, the first level alone.
++    t.bp(0x80, 6u << 5);
++    t.bp(0x84, 32u << 8);
++    t.bp(0x8c, 1u << 21 | 0x3cff);
++    TextureDescriptor preloaded;
++    ok(describe_texture(t.decoder.state(), 0, TextureCmprModel::reject_unverified, {}, preloaded));
++    check(preloaded.address == preloaded_textures + 0x3cff * 32 && !preloaded.sampler.max_lod_sixteenths,
++          "preloaded texture address");
++    t.setup(6, 1, 1);
+     t.bp(0x8c, 1u << 21);
+     error(t.capture(), TextureError::unsupported_state);
++    t.bp(0x8c, 0);
+     t.setup(8, 1, 1);
+     error(t.capture(), TextureError::palette_read);
+     t.bp(0x98, 3u << 10);
 diff --git a/tests/gx/transform_tests.cpp b/tests/gx/transform_tests.cpp
 index 2f7e10b..84f4d3f 100644
 --- a/tests/gx/transform_tests.cpp
