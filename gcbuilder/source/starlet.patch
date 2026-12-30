@@ -1605,7 +1605,7 @@ index 25c4e8f..d98c586 100644
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..775adac 100644
+index 38f1868..65df61f 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
 @@ -2621,10 +2621,12 @@ ivec4 pair(int x,int y){
@@ -1672,6 +1672,33 @@ index 38f1868..775adac 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
+@@ -3800,7 +3813,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+     bool done;
+     {
+         sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
+-        done = q.done.wait_for(lock, std::chrono::seconds(2), [&] { return arrived() || q.failure; });
++        done = q.done.wait_for(lock, std::chrono::seconds(20), [&] { return arrived() || q.failure; });
+     }
+     if (q.failure) std::rethrow_exception(q.failure);
+     if (!done) throw std::runtime_error(timeout);
+@@ -3808,7 +3821,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+ void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
+     wait_collected([&] { collect_write_backs(sequence); },
+                    [&] { return read_write_backs.load(std::memory_order_acquire) >= sequence; },
+-                   "texture-copy write-back did not arrive within two seconds");
++                   "texture-copy write-back did not arrive within 20 seconds");
+ }
+ void GlesRenderer::release_resident(std::uint32_t token, std::size_t bytes) {
+     STARLET_GX_TRACE_RENDERER(release_resident, [&](trace::Encoder& e) {
+@@ -4157,7 +4170,7 @@ void GlesRenderer::wait_snapshot(int index) {
+ }
+ void GlesRenderer::Impl::wait_readback(int index) {
+     wait_collected([&] { collect_snapshots(index); }, [&] { return snapshot_ready(index); },
+-                   "EFB snapshot readback did not arrive within two seconds");
++                   "EFB snapshot readback did not arrive within 20 seconds");
+ }
+ namespace {
+ std::uint32_t packed_depth(const std::uint8_t* p) {
 diff --git a/src/gx/raster.cpp b/src/gx/raster.cpp
 index bdc6cd1..06d5898 100644
 --- a/src/gx/raster.cpp

@@ -49,8 +49,8 @@ enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kSetti
 bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe; }
 Setting settings[kSettings] = {
     {"picture", "Picture", {"Sharp", "Faster"}, 0, "Faster draws at half the size: blurrier, less work for the graphics chip.", true},
-    {"speed_boost", "Speed boost", {"Off", "On"}, 1, "A second helper shows the finished pictures. Turn it off if the picture misbehaves.", true},
-    {"frame_skip", "Frame skip", {"Off", "1 in 2", "1 in 3", "1 in 4", "1 in 5", "1 in 6"}, 0, nullptr, true}, // skip_help()
+    {"speed_boost", "Speed boost", {"Off", "On"}, 1, "The game waits less for the graphics chip. Turn it off if the picture misbehaves.", true},
+    {"skip", "Frame skip", {"Auto", "Off", "1 in 2", "1 in 3", "1 in 4", "1 in 5", "1 in 6"}, 0, nullptr, true}, // skip_help()
     {"show_fps", "Show FPS", {"Off", "On"}, 0, "The speed, at the top of this screen."},
     {"show_temp", "Show temp", {"Off", "On"}, 0, "The processor's temperature, beside the FPS."},
     {"cstick_position", "C-stick position", {"Left", "Middle", "Right"}, 2, "Where the touch C-stick is on this screen."},
@@ -134,6 +134,12 @@ std::string conf_dir() {
 }
 void load_settings() {
     reset_controls();
+    static const std::vector<int> normal = [] {
+        std::vector<int> values;
+        for (const Setting& s : settings) values.push_back(s.value);
+        return values;
+    }();
+    for (int n = 0; n < kSettings; ++n) settings[n].value = normal[std::size_t(n)];
     FILE* f = std::fopen((conf_dir() + "/settings.ini").c_str(), "r");
     if (!f) return;
     char key[64];
@@ -142,6 +148,13 @@ void load_settings() {
     std::fclose(f);
     // Up to test 18 there was only a choice for L2 (up to 16, for L1).
     std::erase_if(saved, [](const auto& s) { return s.first.ends_with(".l1_button") || s.first.ends_with(".l2_button"); });
+    // Up to test 30: Off, which was the normal choice, or 1 in 2 and so on. Off makes way for Auto.
+    for (auto at = saved.begin(); at != saved.end();) {
+        const std::size_t dot = at->first.rfind(".frame_skip");
+        if (dot == std::string::npos) { ++at; continue; }
+        if (at->second > 0) saved.emplace(at->first.substr(0, dot) + ".skip", at->second + 1);
+        at = saved.erase(at);
+    }
     for (int n = 0; n < kControls; ++n)
         if (const auto at = saved.find(game_id + "." + controls[n].key); at != saved.end())
             keys_of[n] = unsigned(at->second) & 0xffff;
@@ -185,14 +198,19 @@ void wake_up() {
 }
 
 // One picture in this many is not drawn; 0 draws them all. The game keeps its speed when drawing is what takes too long.
-unsigned skip_one_in() { return settings[kSkip].value ? unsigned(settings[kSkip].value) + 1 : 0; }
+// The engine itself decides with Auto.
+unsigned skip_one_in() {
+    const int n = settings[kSkip].value;
+    return n == 0 ? gcrt::kAutoSkip : n == 1 ? 0 : unsigned(n);
+}
 void set_skip() {
     std::printf("Settings: frame skip %s\n", settings[kSkip].choices[std::size_t(settings[kSkip].value)]);
     gcrt::set_draw_skip(skip_one_in());
 }
 std::string skip_help() {
     const unsigned n = skip_one_in();
-    if (!n) return "Leaves out pictures so that the game itself runs faster.";
+    if (n == gcrt::kAutoSkip) return "Leaves out pictures only where drawing slows the game down.";
+    if (!n) return "Draws every picture, also where that slows the game down.";
     return "Draws " + std::to_string(60 - 60 / n) + " of 60 pictures. 1 in 6 looks smoothest, 1 in 2 helps most.";
 }
 
@@ -345,7 +363,7 @@ private:
         std::string speed, heat;
         if (settings[kFps].value) {
             speed = std::to_string(fps) + " fps";
-            if (settings[kSkip].value) speed += ", " + std::to_string(drawn) + " drawn";
+            if (settings[kSkip].value > 1 || (!settings[kSkip].value && drawn + 1 < fps)) speed += ", " + std::to_string(drawn) + " drawn";
         }
         if (settings[kTemp].value) {
             const int now = temperature();

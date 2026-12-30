@@ -13,7 +13,7 @@ bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
 // Reads the settings, those of one game included. Before the game starts.
 struct Video {
     bool half_size, present_thread;
-    unsigned skip_one_in; // of the pictures; 0 draws them all
+    unsigned skip_one_in; // of the pictures; 0 draws them all, gcrt::kAutoSkip lets the engine decide
     bool safe_drawing;
 };
 Video load(const std::string& game_id);

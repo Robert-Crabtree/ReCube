@@ -54,7 +54,7 @@ int main() {
     mkfifo((dir + "/touch").c_str(), 0600); mkfifo((dir + "/keys").c_str(), 0600);
     touch = open((dir + "/touch").c_str(), O_RDWR); keys = open((dir + "/keys").c_str(), O_RDWR);
     signal(SIGTERM, [](int) { quits = quits + 1; });
-    { const auto v = lower_screen::load("GTST01"); check(!v.half_size && !v.skip_one_in && v.present_thread, "full picture, every frame at first"); }
+    { const auto v = lower_screen::load("GTST01"); check(!v.half_size && v.skip_one_in == kAutoSkip && v.present_thread, "full picture, automatic frame skip at first"); }
     lower_screen::open(nullptr); usleep(400000);
     shot("1-stick");
     PadState p = read_pad(PAD_A, 200);
@@ -68,9 +68,9 @@ int main() {
     key(BTN_Z); shot("3-menu");
     p = read_pad(PAD_A | PAD_START, 255); check(!p.buttons && p.stick_x == 128 && p.connected, "menu open: the game gets nothing"); 
     settle(); read_pad();
-    press(PAD_A); shot("4-fast"); check(!skip, "every picture at first"); press(PAD_A); check(skip == 2, "frame skip works at once"); shot("4-skip2");
+    press(PAD_A); shot("4-fast"); check(!skip, "nothing changed yet"); press(PAD_A); check(!skip, "off"); press(PAD_A); check(skip == 2, "frame skip works at once"); shot("4-skip2");
     for (unsigned n : {3u, 4u, 5u, 6u}) { press(PAD_RIGHT); check(skip == n, "one in more"); } shot("4-skip6");
-    press(PAD_RIGHT); check(!skip, "round to off"); press(PAD_LEFT); check(skip == 6, "and back"); press(PAD_LEFT); press(PAD_LEFT); press(PAD_LEFT); check(skip == 3, "1 in 3");
+    press(PAD_RIGHT); check(skip == kAutoSkip, "round to automatic"); press(PAD_LEFT); check(skip == 6, "and back"); press(PAD_LEFT); press(PAD_LEFT); press(PAD_LEFT); check(skip == 3, "1 in 3");
     press(PAD_DOWN); press(PAD_A); press(PAD_DOWN); press(PAD_A); shot("4-video");
     tap(500, kFpsY); shot("4-fps-row"); press(PAD_B); check(!read_pad(PAD_X).buttons, "B goes back a page, not to the game"); read_pad(); shot("4-back");
     press(PAD_DOWN); press(PAD_A); shot("5-controls"); press(PAD_UP); press(PAD_UP); press(PAD_UP); press(PAD_RIGHT); shot("5-large"); press(PAD_DOWN); press(PAD_DOWN); shot("5-back-row"); press(PAD_A); shot("5-menu");
@@ -181,10 +181,10 @@ int main() {
     { const auto v = lower_screen::load("GTST01"); check(v.half_size && v.skip_one_in == 3 && !v.present_thread, "the game's own settings are kept"); }
     {
         char exe[512]{}; (void)!readlink("/proc/self/exe", exe, 500); std::string conf(exe); conf = conf.substr(0, conf.rfind('/')) + "/conf/settings.ini";
-        FILE* f = fopen(conf.c_str(), "w"); fputs("GOLD01.l1_button=1\n", f); fclose(f);
-        lower_screen::load("GOLD01"); key(BTN_Z); read_pad(); key(BTN_Z); read_pad(); // closing saves
+        FILE* f = fopen(conf.c_str(), "w"); fputs("GOLD01.l1_button=1\nGOLD01.frame_skip=0\nGOLD02.frame_skip=1\n", f); fclose(f);
+        check(lower_screen::load("GOLD02").skip_one_in == 2, "an older frame skip is kept"); check(lower_screen::load("GOLD01").skip_one_in == kAutoSkip, "an older Off becomes automatic"); key(BTN_Z); read_pad(); key(BTN_Z); read_pad(); // closing saves
         f = fopen(conf.c_str(), "r"); std::string all; char line[128]; while (fgets(line, sizeof line, f)) all += line; fclose(f);
-        check(all.find("_button") == all.npos && all.find("map_") == all.npos, "an older half-press choice makes way for the new controls");
+        check(all.find("_button") == all.npos && all.find("map_") == all.npos && all.find("frame_skip") == all.npos, "an older half-press choice makes way for the new controls");
     }
     std::printf("%d failures\n", failures); std::fflush(stdout); _exit(failures != 0);
 }
