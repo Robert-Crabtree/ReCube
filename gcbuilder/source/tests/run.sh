@@ -16,7 +16,9 @@ $CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.
 A=$!; $CXX $I tests/library_test.cpp library.cpp $DISC -lpthread -o "$S/libtest" & B=$!
 $CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp \
     $DISC -o "$S/hometest" $SDL -l:libGLESv2.so.2 & C=$!
-wait $A && wait $B && wait $C || exit 1
+$CXX $I tests/driver_memory_test.cpp driver_memory.cpp -o "$S/drivertest" -lpthread -ldl & D=$!
+wait $A && wait $B && wait $C && wait $D || exit 1
+"$S/drivertest" || exit 1
 rm -rf "$S/touch" "$S/keys" "$S/pad" "$S/conf" "$S/gc"
 python3 -I tests/make-discs.py "$S/gc" && "$S/libtest" "$S/gc" || exit 1
 SHIM="$S" LD_PRELOAD="$S/shim.so" "$S/lstest" || exit 1

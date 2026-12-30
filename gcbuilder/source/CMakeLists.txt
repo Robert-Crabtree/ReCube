@@ -11,7 +11,7 @@ set(SDL2_LIBRARY /usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0 CACHE FILEPATH "")
 # The lower screen has its own menu; the overlay also rewrites this pad's mapping.
 set(SPO_DIR "none" CACHE PATH "")
 add_subdirectory("${ENGINE}" engine)
-add_executable(gcbuilder main.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp)
+add_executable(gcbuilder main.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver_memory.cpp)
 target_compile_features(gcbuilder PRIVATE cxx_std_20)
 target_compile_options(gcbuilder PRIVATE -Wall -Wextra)
 target_include_directories(gcbuilder PRIVATE "${SDL2_INCLUDE_DIR}")

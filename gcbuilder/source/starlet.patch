@@ -45,10 +45,10 @@ index 0ca0127..1ac9f85 100644
  ### Menu options
  
 diff --git a/docs/DSP-microcode.md b/docs/DSP-microcode.md
-index 997d899..57fcc17 100644
+index 997d899..61eda5c 100644
 --- a/docs/DSP-microcode.md
 +++ b/docs/DSP-microcode.md
-@@ -16,6 +16,8 @@ CPU's mails to `Microcode::mail` in order. The model answers through `Host` with
+@@ -16,13 +16,15 @@ CPU's mails to `Microcode::mail` in order. The model answers through `Host` with
  | The SDK's AX library, Resident Evil 4 (GRBE08, 7936 bytes) | `3ea5d488` | `src/dsp/ax.cpp` |
  | Early AX, as MusyX uploads it, Mario Party 4 (GMPE01, 6624 bytes) | `64bc6168` | `src/dsp/ax.cpp` |
  
@@ -57,6 +57,25 @@ index 997d899..57fcc17 100644
  The JAudio models share `src/dsp/jaudio_dsp.cpp`, which keeps the microcode's data memory and arithmetic. The AX model also uses the
  mixing routines and coefficients of the free DSP ROM (`include/starlet/dsp/coef_rom.hpp`).
  
+ ## Host contract
+ 
+-- `send_mail` and `raise_interrupt` run on the thread that delivers the CPU's mails, except that the later JASystem and Wii AX
+-  models send mails from their render thread.
++- `send_mail` and `raise_interrupt` run on the thread that delivers the CPU's mails, except that the later JASystem and both AX
++  models send mails from their render thread. A mail that arrives after the port has reset the DSP has to be dropped.
+ - `post_interrupt` runs on the render thread. The host raises the interrupt on the CPU side.
+ - `read_main` and `write_main` do every DMA with main memory, also on the render thread. They get the address the microcode uses and
+   what the words hold (`DmaData`). By default they take `address & 0x01FFFFFF` as physical and use big-endian `main_memory` and
+@@ -38,8 +40,7 @@ Models render on a thread of their own, parallel to the CPU as on the console:
+ | Early JAudio | Renders each sub-frame |
+ | JASystem | Renders the bus side of each block, at least one block behind |
+ | Later JASystem | Runs the whole protocol. `SCHED_BATCH` on Linux, so that it does not preempt the guest |
+-| Wii AX | Renders each list and sends the end-of-list mail. `SCHED_BATCH` too |
+-| GameCube AX | None: a list is rendered when its address arrives |
++| GameCube and Wii AX | Renders each list and sends the end-of-list mail. `SCHED_BATCH` too |
+ 
+ - `Options::render_inline` keeps all work on the mail thread. [Recording](DSP-replay.md), comparisons with Dolphin's LLE and
+   deterministic runs need it.
 diff --git a/docs/GLES-renderer.md b/docs/GLES-renderer.md
 index 92cb966..a0aa0cc 100644
 --- a/docs/GLES-renderer.md
@@ -123,9 +142,18 @@ index 45bed2d..07ec1bc 100644
  std::unique_ptr<DiscImage> open_disc_image(const std::string& path);
  
 diff --git a/include/starlet/dsp/microcode.hpp b/include/starlet/dsp/microcode.hpp
-index 9c44c63..931bb2c 100644
+index 9c44c63..c87e901 100644
 --- a/include/starlet/dsp/microcode.hpp
 +++ b/include/starlet/dsp/microcode.hpp
+@@ -35,7 +35,7 @@ class Host {
+ public:
+     virtual ~Host() = default;
+     // With `interrupt` the DSP interrupt rises when the mail reaches the mailbox. The later JASystem model calls this
+-    // from its render thread, the Wii AX model for its end-of-list mail.
++    // from its render thread, the AX models for their end-of-list mail.
+     virtual void send_mail(std::uint32_t mail, bool interrupt) = 0;
+     virtual void raise_interrupt() = 0;
+     // From the render thread.
 @@ -82,6 +82,9 @@ public:
  
  // FNV-1a over the IRAM image as the boot ROM uploads it.
@@ -1075,10 +1103,73 @@ index 604120b..f85ca10 100644
      if (ends_with_lower(path, ".wia") || ends_with_lower(path, ".rvz")) return std::make_unique<WiaImage>(path);
      if (ends_with_lower(path, ".iso") || ends_with_lower(path, ".gcm")) return std::make_unique<IsoImage>(path);
 diff --git a/src/dsp/ax.cpp b/src/dsp/ax.cpp
-index 2b62aad..6526997 100644
+index 2b62aad..f0eeafc 100644
 --- a/src/dsp/ax.cpp
 +++ b/src/dsp/ax.cpp
-@@ -211,6 +211,7 @@ private:
+@@ -4,9 +4,13 @@
+ // Mails: DCD10000 greets. A list is BABE plus its length in bytes, then its address. DCD10002 ends
+ // it and waits for a mail whose low half is 0 (answered with DCD10001, then the next list), 3 (the
+ // next list), 1 (task switch) or 2 (boot ROM).
++//
++// The SDK touches the voices, the buses and the output of a list only after its DCD10002, so a list renders on a thread
++// of its own while the CPU goes on.
+ #include "accelerator.hpp"
+ #include "ax_mix_arm.hpp"
+ #include "jaudio.hpp"
++#include "render_thread.hpp"
+ #include "starlet/dsp/coef_rom.hpp"
+ 
+ #include <cstdarg>
+@@ -116,12 +120,14 @@ s64 rounded_product(s64 prod) {
+ template <bool Early> class Ax final : public Microcode {
+ public:
+     Ax(Host& host, const Options& options)
+-        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), coef_(coef_rom()) {
++        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), inline_(options.render_inline),
++          coef_(coef_rom()) {
+         accel_.memory.bytes = host.aram();
+     }
+     const char* name() const override { return v_.name; }
+ 
+     void start() override {
++        thread_.drain();
+         std::memset(dram_, 0, sizeof dram_);
+         accel_ = Accelerator<AramMemory>{};
+         accel_.memory.bytes = host_.aram();
+@@ -131,6 +137,8 @@ public:
+     }
+ 
+     void mail(u32 value) override {
++        // The SDK sends nothing before DCD10002, so this waits only after a reset.
++        thread_.drain();
+         switch (wait_) {
+         case Wait::list_length:
+             if ((value >> 16) != 0xBABE) {
+@@ -142,8 +150,9 @@ public:
+             return;
+         case Wait::list_address:
+             wait_ = Wait::list_length;
+-            dma_in(kList, value & 0x7FFFFFFFu, list_bytes_, DmaData::samples);
+-            run_list(kList);
++            list_ = value & 0x7FFFFFFFu;
++            if (inline_) render();
++            else thread_.submit();
+             return;
+         case Wait::resume:
+             switch (value & 0xFFFF) {
+@@ -199,6 +208,11 @@ private:
+         if (!host_.write_main(main, dram_ + index, words, data)) logf(host_, "DSP: AX DMA to %08x failed", main);
+     }
+ 
++    void render() {
++        dma_in(kList, list_, list_bytes_, DmaData::samples);
++        run_list(kList);
++    }
++
+     u16 next_word() { return dram_[ar0_++ & (kDramWords - 1)]; }
+     u32 next_address() {
+         const u16 hi = next_word();
+@@ -211,6 +225,7 @@ private:
              const u16 command = next_word();
              if (verbosity_ > 1) logf(host_, "DSP: AX command %x", command);
              if (command > v_.last_command) {
@@ -1086,7 +1177,30 @@ index 2b62aad..6526997 100644
                  host_.send_mail(0xBAAD0000u | command, false);
                  wait_ = Wait::stalled;
                  return;
-@@ -863,6 +864,28 @@ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
+@@ -841,14 +856,21 @@ private:
+ 
+     Host& host_;
+     const int verbosity_;
+-    const bool skip_voices_;
++    const bool skip_voices_, inline_;
+     const s16* coef_;
++    // Of the thread that renders, and between its lists of the mail thread.
+     u16 dram_[kDramWords] = {};
+     Accelerator<AramMemory> accel_;
+     Wait wait_ = Wait::stalled;
++    u32 list_ = 0;
+     u16 list_bytes_ = 0;
+     u16 ar0_ = 0;
+     int reported_ = 0;
++    RenderThread thread_{[this] {
++                             render();
++                             return true;
++                         },
++                         true};
+ };
+ 
+ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
+@@ -863,6 +885,28 @@ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
  
  } // namespace
  
@@ -2302,13 +2416,31 @@ index 577593e..c0e5eb3 100644
          a_copy_destination_is_not_read();
          versions_advance_the_generation();
 diff --git a/tests/dsp/ax_tests.cpp b/tests/dsp/ax_tests.cpp
-index 9a9069c..4086eda 100644
+index 9a9069c..90ba050 100644
 --- a/tests/dsp/ax_tests.cpp
 +++ b/tests/dsp/ax_tests.cpp
-@@ -90,6 +90,31 @@ void coefficients() {
+@@ -1,6 +1,7 @@
+ #include "starlet/dsp/coef_rom.hpp"
+ #include "starlet/dsp/microcode.hpp"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <mutex>
+@@ -28,7 +29,7 @@ struct FakeHost : Host {
+     std::vector<std::uint8_t> mem2;
+     std::vector<std::uint8_t> aram_bytes = std::vector<std::uint8_t>(kAramBytes);
+     Mails mails;
+-    std::mutex mails_mutex; // the Wii AX model's render thread sends mails too
++    std::mutex mails_mutex; // the render thread sends mails too
+     std::vector<std::string> lines;
+ 
+     void send_mail(std::uint32_t mail, bool interrupt) override {
+@@ -90,9 +91,40 @@ void coefficients() {
      check(microcode_hash(bytes, sizeof bytes) == 0x497DE88Eu, "coef ROM: equals Dolphin's dsp_coef.bin");
  }
  
+-void protocol() {
 +// Builds of the SDK's AX that aren't in the table by hash are told apart by the parameter block they load.
 +void other_builds() {
 +    const auto image = [](std::uint16_t pb_bytes, std::uint16_t greeting) {
@@ -2334,26 +2466,173 @@ index 9a9069c..4086eda 100644
 +          "ax: reads only the image");
 +}
 +
- void protocol() {
++Options options_for(bool render_inline) {
++    Options options;
++    options.render_inline = render_inline;
++    return options;
++}
++
++void protocol(bool render_inline) {
      FakeHost host;
-     auto m = create_microcode(kAxHash, host);
-@@ -110,7 +135,7 @@ void protocol() {
-     check(host.take() == Mails{{0xBAAD0014u, false}}, "ax: an unknown command sends BAAD and stops");
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, options_for(render_inline));
+     check(m && std::string(m->name()) == "AX", "ax: the AX hash selects the model");
+     m->start();
+     check(host.take() == Mails{{0xDCD10000u, true}}, "ax: boots with DCD10000");
+@@ -101,20 +133,57 @@ void protocol() {
+     m->mail(0xBABE0004u);
+     check(host.take().empty(), "ax: a list waits for its address");
+     m->mail(0x00001000u);
+-    check(host.take() == Mails{{0xDCD10002u, true}}, "ax: command F ends the list with DCD10002");
++    check(host.take(1) == Mails{{0xDCD10002u, true}}, "ax: command F ends the list with DCD10002");
+     m->mail(0xCDD10000u);
+     check(host.take() == Mails{{0xDCD10001u, true}}, "ax: resume 0 answers DCD10001");
+     host.put16(0x1000, 0x14);
+     m->mail(0xBABE0002u);
+     m->mail(0x00001000u);
+-    check(host.take() == Mails{{0xBAAD0014u, false}}, "ax: an unknown command sends BAAD and stops");
++    check(host.take(1) == Mails{{0xBAAD0014u, false}}, "ax: an unknown command sends BAAD and stops");
      m->mail(0xBABE0004u);
      m->mail(0x00001000u);
 -    check(host.take().empty() && host.lines.empty(), "ax: a stopped microcode ignores mails");
 +    check(host.take().empty() && host.lines.size() == 1, "ax: a stopped microcode ignores mails, and says why it stopped");
++}
++
++// The CPU goes on while a list renders. A start and the model's end wait for it.
++void parallel() {
++    struct SlowHost final : FakeHost {
++        std::atomic<bool> go{false}, reading{false};
++        bool read_main(std::uint32_t address, std::uint16_t* words, std::uint32_t count, DmaData data) override {
++            reading = true;
++            while (!go) std::this_thread::yield();
++            return Host::read_main(address, words, count, data);
++        }
++        std::thread go_later() {
++            return std::thread([this] {
++                std::this_thread::sleep_for(std::chrono::milliseconds(20));
++                go = true;
++            });
++        }
++    } host;
++    host.put16(0x1000, 0xF);
++    auto m = create_microcode(kAxHash, host);
++    m->start();
++    host.take();
++    m->mail(0xBABE0002u);
++    m->mail(0x00001000u);
++    while (!host.reading) std::this_thread::yield();
++    check(host.take().empty(), "ax parallel: a list renders beside the CPU");
++    std::thread later = host.go_later();
++    m->start();
++    check(host.take() == Mails{{0xDCD10002u, true}, {0xDCD10000u, true}}, "ax parallel: a start waits for the list");
++    later.join();
++    host.go = false;
++    m->mail(0xBABE0002u);
++    m->mail(0x00001000u);
++    later = host.go_later();
++    m = nullptr;
++    check(host.take() == Mails{{0xDCD10002u, true}}, "ax parallel: the model's end waits for the list");
++    later.join();
  }
  
  // One PCM16 voice from ARAM through resampling, ramp, low-pass, aux A, compressor and output.
-@@ -549,6 +574,7 @@ void wii_compressor() {
+-void workload() {
++void workload(bool render_inline) {
+     FakeHost host;
+     std::uint32_t state = 0x2468;
+     for (std::uint32_t i = 0; i < 0x10000; ++i) {
+@@ -176,7 +245,7 @@ void workload() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, options_for(render_inline));
+     m->start();
+     for (int frame = 0; frame < 8; ++frame) {
+         m->mail(0xBABE0000u | static_cast<std::uint32_t>(sizeof words));
+@@ -194,7 +263,7 @@ void workload() {
+ }
+ 
+ // Random volumes, ramps and mixers. The delays between the ears also place a voice's input inside its buses.
+-void mixing() {
++void mixing(bool render_inline) {
+     FakeHost host;
+     std::uint32_t state = 0x7531;
+     const auto random = [&] {
+@@ -253,10 +322,11 @@ void mixing() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, options_for(render_inline));
+     m->start();
+     m->mail(0xBABE0000u | static_cast<std::uint32_t>(sizeof words));
+     m->mail(list);
++    m = nullptr;
+     const std::uint32_t got = microcode_hash(host.main.data(), static_cast<std::uint32_t>(host.main.size()));
+     const std::uint32_t expected = 0xC5F83B2Bu; // recorded from the scalar mixer
+     if (got != expected) std::fprintf(stderr, "ax mixing hash %08x, expected %08x\n", got, expected);
+@@ -264,7 +334,7 @@ void mixing() {
+ }
+ 
+ // Short enough to cross frame headers and reload the loop context several times in eight frames.
+-void adpcm_loop() {
++void adpcm_loop(bool render_inline) {
+     FakeHost host;
+     std::uint32_t state = 0x1357;
+     for (std::uint32_t i = 0; i < 0x2000; ++i) {
+@@ -308,7 +378,7 @@ void adpcm_loop() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, options_for(render_inline));
+     m->start();
+     std::uint32_t loops = 0, last = 0;
+     for (int frame = 0; frame < 8; ++frame) {
+@@ -326,11 +396,7 @@ void adpcm_loop() {
+     check(got == expected && host.lines.empty(), "ax adpcm: a looping ADPCM voice renders as before");
+ }
+ 
+-Options inline_options() {
+-    Options options;
+-    options.render_inline = true;
+-    return options;
+-}
++Options inline_options() { return options_for(true); }
+ 
+ void wii_protocol() {
+     FakeHost host;
+@@ -446,9 +512,7 @@ void wii_mix(bool render_inline) {
+     for (std::uint32_t i = 0; i < 96; ++i) host.put16(pcm + i * 2, static_cast<std::uint16_t>(1000 + i));
+     for (std::uint32_t i = 0; i < 3 * 96; ++i) host.put32(receive + i * 4, 100);
+ 
+-    Options options;
+-    options.render_inline = render_inline;
+-    auto m = create_microcode(kAxWiiHash, host, options);
++    auto m = create_microcode(kAxWiiHash, host, options_for(render_inline));
+     m->start();
+     host.take();
+     m->mail(0xBABE0028u);
+@@ -549,10 +613,14 @@ void wii_compressor() {
  
  int main() {
      coefficients();
+-    protocol();
+-    workload();
+-    mixing();
+-    adpcm_loop();
 +    other_builds();
-     protocol();
-     workload();
-     mixing();
++    for (bool render_inline : {true, false}) {
++        protocol(render_inline);
++        workload(render_inline);
++        mixing(render_inline);
++        adpcm_loop(render_inline);
++    }
++    parallel();
+     wii_protocol();
+     wii_voices();
+     wii_mix(true);
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
 index 03d0da0..a804aa0 100644
 --- a/tests/gx/draw_tests.cpp

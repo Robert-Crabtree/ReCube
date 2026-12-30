@@ -1,6 +1,8 @@
 // ReCube: the home screen, and the player for one recomp. Games run through gekko-recomp.
 #include "canvas.hpp"
+#include "driver_memory.hpp"
 #include "gcrt/frontend.hpp"
+#include "gcrt/gx_starlet.hpp"
 #include "gl_canvas.hpp"
 #include "home.hpp"
 #include "library.hpp"
@@ -96,7 +98,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.learn_layout = true;
     static std::string playing;
     playing = id;
-    game.stuck = [](const std::string& state) { report::save_stuck(".", playing, state); };
+    game.stuck = [](const std::string& state, bool crashed) { report::save_stuck(".", playing, state, crashed); };
     game.display_ready = [] {
         show_credits();
         lower_screen::open(SDL_GL_GetCurrentWindow());
@@ -105,6 +107,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.retrace = [](std::uint64_t field) {
         quit_buttons();
         lower_screen::field(field);
+        if (field % 1200 == 600) driver_memory::log(gcrt::gx_stats().display_copies);
     };
     return game;
 }
@@ -121,11 +124,26 @@ std::string read_choice(const char* path) {
     return folder;
 }
 
+// What the crash that just ended the game left beside the log.
+std::string crash_report() {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (const auto& f : std::filesystem::directory_iterator(".", ec)) {
+        const std::string name = f.path().filename();
+        if (name.starts_with("stuck-") && name.ends_with(".zip") && now - f.last_write_time(ec) < std::chrono::minutes(2))
+            return name;
+    }
+    return {};
+}
+
 // home LAST-EXIT-CODE CHOICE-FILE ROMS-GC...
 int run_home(int argc, char** argv) {
-    const char* message = argv[2] == std::string("0")
-                              ? ""
-                              : "The game stopped because of an error. The details are in gcbuilder/log.txt.";
+    std::string message;
+    if (argv[2] != std::string("0")) {
+        const std::string report = crash_report();
+        message = "The game stopped because of an error. The details are in gcbuilder/log.txt" +
+                  (report.empty() ? "." : " and gcbuilder/" + report + ".");
+    }
     std::string folder = read_choice(argv[3]);
     if (home::run({argv + 4, argv + argc}, message, folder) != home::Result::play) return 0;
     FILE* f = std::fopen(argv[3], "w");
@@ -145,7 +163,9 @@ int run_play(int argc, char** argv) {
                 std::string disc = r.disc, cache = r.folder;
                 std::vector<char*> args{argv[0], disc.data(), argv[3], cache.data()};
                 args.insert(args.end(), argv + 4, argv + argc);
-                return gcrt::run_frontend(game_info(r.id, lower_screen::load(r.id)), int(args.size()), args.data());
+                const lower_screen::Video video = lower_screen::load(r.id);
+                driver_memory::keep(video.present_thread);
+                return gcrt::run_frontend(game_info(r.id, video), int(args.size()), args.data());
             }
     std::printf("No recomp at %s\n", path.c_str());
     return 1;

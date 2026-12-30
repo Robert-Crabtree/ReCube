@@ -209,7 +209,7 @@ void set_skip() {
 }
 std::string skip_help() {
     const unsigned n = skip_one_in();
-    if (n == gcrt::kAutoSkip) return "Leaves out pictures only where drawing slows the game down.";
+    if (n == gcrt::kAutoSkip) return "Leaves out pictures only where the game itself would run in slow motion.";
     if (!n) return "Draws every picture, also where that slows the game down.";
     return "Draws " + std::to_string(60 - 60 / n) + " of 60 pictures. 1 in 6 looks smoothest, 1 in 2 helps most.";
 }

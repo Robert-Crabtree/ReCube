@@ -17,9 +17,10 @@ ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com
 - Uses the lower screen for a touch C-stick, a touch Z button and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
 - Learns which code a game uses most while you play, and places it together at a later start (one short recompile), so the processor waits less for it.
-- Leaves out pictures by itself when drawing would slow a game down (frame skip: Auto, Off, or a fixed 1 in 2 to 1 in 6).
-- Can save a report when a picture looks wrong (Anbernic button, "Picture looks wrong?"). A report holds parts of the game, so never
-  post one in public.
+- Leaves out pictures by itself, but only where drawing would make a game run in slow motion, and aims to keep 30 a second on the screen
+  (frame skip: Auto, Off, or a fixed 1 in 2 to 1 in 6).
+- Can save a report when a picture looks wrong (Anbernic button, "Picture looks wrong?"), and saves one by itself when a game hangs or crashes
+  (`gcbuilder/stuck-….zip`). Reports hold parts of the game, so never post one in public.
 
 ## Games
 
@@ -32,9 +33,9 @@ ReCube is early. These games are known to run on the handheld:
 | Super Mario Sunshine | Mostly 30 fps, its full speed; about 22-25 fps in busy parts of Delfino Plaza |
 | Metroid Prime | Mostly 60 fps; 18-26 fps in heavy places; not played through |
 | The Legend of Zelda: The Wind Waker | Mostly 30 fps, its full speed; not played through |
-| The Simpsons: Hit & Run | Runs and is playable; 17-60 fps, depending on the place |
+| The Simpsons: Hit & Run | Runs and is playable; about 37-60 fps, depending on the place |
 
-Other games are untested, and many may not work yet.
+Known not to start yet: Star Wars Rogue Squadron II: Rogue Leader and, until test 31, XIII. Other games are untested, and many may not work yet.
 
 ## You need your own games
 

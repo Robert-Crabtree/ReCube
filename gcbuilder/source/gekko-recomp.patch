@@ -433,7 +433,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..3bb23a3 100644
+index ad423d9..ac73119 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -441,7 +441,7 @@ index ad423d9..3bb23a3 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 50u
++#define GCBE_TRANSLATOR 51u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -491,10 +491,32 @@ index 5f69ed5..7fb181c 100644
  uint32_t gcbe_flags(const gcbe_program*);
  void gcbe_dol_sha1(const gcbe_program*, uint8_t out[20]);
 diff --git a/backend/loader.cpp b/backend/loader.cpp
-index 6af3a75..e761104 100644
+index 6af3a75..ce1c91a 100644
 --- a/backend/loader.cpp
 +++ b/backend/loader.cpp
-@@ -138,6 +138,7 @@ struct Region {
+@@ -47,6 +47,10 @@ struct gcbe_registers {
+     std::uint64_t v[32][2];
+ };
+ void gcbe_io_stub();
++void gcbe_dequantize1();
++void gcbe_dequantize2();
++void gcbe_quantize1();
++void gcbe_quantize2();
+ void gcbe_io_access(gcbe_registers* r, const std::uint32_t* word);
+ 
+ } // extern "C"
+@@ -102,6 +106,10 @@ const Symbol kRuntime[] = {
+     {"gc_io_write64", (const void*)&gc_io_write64},
+     {"gcbe_psq_l", (const void*)&gcbe_psq_l},
+     {"gcbe_psq_st", (const void*)&gcbe_psq_st},
++    {"gcbe_dequantize1", (const void*)&gcbe_dequantize1},
++    {"gcbe_dequantize2", (const void*)&gcbe_dequantize2},
++    {"gcbe_quantize1", (const void*)&gcbe_quantize1},
++    {"gcbe_quantize2", (const void*)&gcbe_quantize2},
+     {"gc_call_site", (const void*)&gc_call_site},
+     {"gc_gp", (const void*)&gc_gp},
+     {"gc_gather_burst", (const void*)&gc_gather_burst},
+@@ -138,6 +146,7 @@ struct Region {
      std::size_t size;
      std::uint8_t* stubs;
      std::size_t room, used;
@@ -502,7 +524,7 @@ index 6af3a75..e761104 100644
      Region* next;
  };
  std::atomic<Region*> regions{nullptr}; // images are never unmapped
-@@ -206,7 +207,7 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
+@@ -206,7 +215,7 @@ bool patch_access(std::uint8_t* pc, const std::uint64_t* x) {
      sys_icache_invalidate(stub, kStub);
      sys_icache_invalidate(pc, 4);
  #else
@@ -511,7 +533,7 @@ index 6af3a75..e761104 100644
      auto protect = [&](std::uint8_t* at, int protection) {
          return mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(at) & ~(page - 1)), page,
                          protection) == 0;
-@@ -233,12 +234,27 @@ bool on_fault(void* context) {
+@@ -233,12 +242,27 @@ bool on_fault(void* context) {
      return patch_access(reinterpret_cast<std::uint8_t*>(pc), x);
  }
  
@@ -541,7 +563,85 @@ index 6af3a75..e761104 100644
                    std::memory_order_release);
  }
  
-@@ -356,13 +372,18 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+@@ -284,6 +308,77 @@ asm(".text\n.p2align 2\n.globl " GCBE_NAME(gcbe_io_stub) "\n" GCBE_NAME(gcbe_io_
+                                                       "msr nzcv, x1\n" GCBE_PAIRS("ldp") "add sp, sp, #768\n"
+                                                                                          "ret\n");
+ 
++// psq_l and psq_st in any format, called from translated code in the middle of a function. In: x16 the host address, w17
++// the GQR. The value or pair is in v30.2s. They change only x14, x16, x17, x30, v30 and v31.
++#define GCBE_ROUTINE(name) ".p2align 4\n.globl " GCBE_NAME(name) "\n" GCBE_NAME(name) ":\n"
++#define GCBE_DEQUANTIZE(bytes, halfwords, words)                                                                       \
++    "tbz w17, #18, 5f\n"                                                                                               \
++    "sbfx w14, w17, #24, #6\n"                                                                                         \
++    "tbz w17, #16, 2f\n"                                                                                               \
++    "ldr " halfwords ", [x16]\n"                                                                                       \
++    "rev16 v30.8b, v30.8b\n"                                                                                           \
++    "tbz w17, #17, 1f\n"                                                                                               \
++    "0: sshll v30.4s, v30.4h, #0\n"                                                                                    \
++    "b 4f\n"                                                                                                           \
++    "1: ushll v30.4s, v30.4h, #0\n"                                                                                    \
++    "b 4f\n"                                                                                                           \
++    "2: ldr " bytes ", [x16]\n"                                                                                        \
++    "tbz w17, #17, 3f\n"                                                                                               \
++    "sshll v30.8h, v30.8b, #0\n"                                                                                       \
++    "b 0b\n"                                                                                                           \
++    "3: ushll v30.8h, v30.8b, #0\n"                                                                                    \
++    "ushll v30.4s, v30.4h, #0\n"                                                                                       \
++    "4: mov w16, #127\n" /* 2 to the power of minus the scale */                                                       \
++    "scvtf v30.2s, v30.2s\n"                                                                                           \
++    "sub w16, w16, w14\n"                                                                                              \
++    "lsl w16, w16, #23\n"                                                                                              \
++    "fmov s31, w16\n"                                                                                                  \
++    "fmul v30.2s, v30.2s, v31.s[0]\n"                                                                                  \
++    "ret\n"                                                                                                            \
++    "5: tst w17, #0x70000\n"                                                                                           \
++    "b.ne 6f\n"                                                                                                        \
++    "ldr " words ", [x16]\n"                                                                                           \
++    "rev32 v30.8b, v30.8b\n"                                                                                           \
++    "ret\n"                                                                                                            \
++    "6: ldr " halfwords ", [x16]\n" /* a reserved type: the halfword's bits */                                         \
++    "rev16 v30.8b, v30.8b\n"                                                                                           \
++    "ushll v30.4s, v30.4h, #0\n"                                                                                       \
++    "ret\n"
++#define GCBE_QUANTIZE(bytes, halfwords, words)                                                                         \
++    "tbz w17, #2, 5f\n"                                                                                                \
++    "sbfx w14, w17, #8, #6\n"                                                                                          \
++    "add w14, w14, #127\n" /* 2 to the power of the scale */                                                           \
++    "lsl w14, w14, #23\n"                                                                                              \
++    "fmov s31, w14\n"                                                                                                  \
++    "fmul v30.2s, v30.2s, v31.s[0]\n"                                                                                  \
++    "tbz w17, #1, 2f\n"                                                                                                \
++    "fcvtzs v30.2s, v30.2s\n" /* saturates, and a NaN gives 0 */                                                       \
++    "sqxtn v30.4h, v30.4s\n"                                                                                           \
++    "tbz w17, #0, 1f\n"                                                                                                \
++    "0: rev16 v30.8b, v30.8b\n"                                                                                        \
++    "str " halfwords ", [x16]\n"                                                                                       \
++    "ret\n"                                                                                                            \
++    "1: sqxtn v30.8b, v30.8h\n"                                                                                        \
++    "str " bytes ", [x16]\n"                                                                                           \
++    "ret\n"                                                                                                            \
++    "2: fcvtzu v30.2s, v30.2s\n"                                                                                       \
++    "uqxtn v30.4h, v30.4s\n"                                                                                           \
++    "tbnz w17, #0, 0b\n"                                                                                               \
++    "uqxtn v30.8b, v30.8h\n"                                                                                           \
++    "str " bytes ", [x16]\n"                                                                                           \
++    "ret\n"                                                                                                            \
++    "5: tst w17, #7\n"                                                                                                 \
++    "b.ne 6f\n"                                                                                                        \
++    "rev32 v30.8b, v30.8b\n"                                                                                           \
++    "str " words ", [x16]\n"                                                                                           \
++    "ret\n"                                                                                                            \
++    "6: xtn v30.4h, v30.4s\n" /* a reserved type */                                                                    \
++    "b 0b\n"
++asm(".text\n" GCBE_ROUTINE(gcbe_dequantize1) GCBE_DEQUANTIZE("b30", "h30", "s30") //
++    GCBE_ROUTINE(gcbe_dequantize2) GCBE_DEQUANTIZE("h30", "s30", "d30")           //
++    GCBE_ROUTINE(gcbe_quantize1) GCBE_QUANTIZE("b30", "h30", "s30")               //
++    GCBE_ROUTINE(gcbe_quantize2) GCBE_QUANTIZE("h30", "s30", "d30"));
++
+ extern "C" void gcbe_io_access(gcbe_registers* r, const std::uint32_t* word) {
+     Access a;
+     if (!decode_access(*word, r->x, a)) {
+@@ -356,13 +451,18 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
          }
          imports.push_back(a);
      }
@@ -563,7 +663,7 @@ index 6af3a75..e761104 100644
  #endif
      if (mem == MAP_FAILED) {
          fail(error, error_size, "cannot map memory for translated code");
-@@ -394,7 +415,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
+@@ -394,7 +494,7 @@ gcbe_program* gcbe_load(const char* path, char* error, size_t error_size) {
      }
      __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + h.code_size));
  #endif
@@ -572,7 +672,7 @@ index 6af3a75..e761104 100644
      auto* p = new gcbe_program;
      p->code = code;
      p->mapped = mapped;
-@@ -419,6 +440,10 @@ unsigned gcbe_function_count(const gcbe_program* p) { return static_cast<unsigne
+@@ -419,6 +519,10 @@ unsigned gcbe_function_count(const gcbe_program* p) { return static_cast<unsigne
  const gc_func_entry* gcbe_functions(const gcbe_program* p) { return p->functions.data(); }
  unsigned gcbe_part_count(const gcbe_program* p) { return static_cast<unsigned>(p->parts.size()); }
  const gc_func_entry* gcbe_parts(const gcbe_program* p) { return p->parts.data(); }
@@ -583,8 +683,21 @@ index 6af3a75..e761104 100644
  uint64_t gcbe_dol_hash(const gcbe_program* p) { return p->dol_hash; }
  uint32_t gcbe_flags(const gcbe_program* p) { return p->flags; }
  void gcbe_dol_sha1(const gcbe_program* p, uint8_t out[20]) { std::memcpy(out, p->dol_sha1, 20); }
+diff --git a/cmake/Profile.cmake b/cmake/Profile.cmake
+index 3c227cb..f73594e 100644
+--- a/cmake/Profile.cmake
++++ b/cmake/Profile.cmake
+@@ -8,6 +8,8 @@ if(GC_PROFILE_GENERATE OR GC_PROFILE_USE)
+     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+         message(FATAL_ERROR "Profile-guided optimization needs Clang")
+     endif()
++    # File-local functions go by file name, so that a profile fits a build in any folder.
++    add_compile_options("SHELL:-mllvm -static-func-full-module-prefix=false")
+ endif()
+ if(GC_PROFILE_GENERATE)
+     if(NOT EXISTS "${GC_PROFILE_RUNTIME}")
 diff --git a/cmake/gcbe.cmake b/cmake/gcbe.cmake
-index 9af98e2..1661c8a 100644
+index 9af98e2..44cab64 100644
 --- a/cmake/gcbe.cmake
 +++ b/cmake/gcbe.cmake
 @@ -23,7 +23,8 @@ add_library(gcbe_loader STATIC ${gcbe_root}/backend/loader.cpp)
@@ -597,7 +710,15 @@ index 9af98e2..1661c8a 100644
  target_link_libraries(gcbe_modules PUBLIC gcbe_loader gcbe_translator)
  
  add_executable(gc-headless-gcbe ${gcbe_root}/tools/headless.cpp)
-@@ -132,6 +133,14 @@ if(GC_TESTS)
+@@ -124,6 +125,7 @@ if(GC_TESTS)
+         --layout "${gcbe_fuzz}/layout.list")
+     add_executable(gc-gcbe-fuzz ${gcbe_root}/tests/gcbe_fuzz_run.cpp)
+     target_link_libraries(gc-gcbe-fuzz PRIVATE gc_gcbe_fuzz_code gcbe_loader)
++    target_compile_definitions(gc_gcbe_fuzz_code PRIVATE GC_TEST_FUSED_SINGLE)
+     add_dependencies(gc-gcbe-fuzz gcbe_fuzz_image gcbe_fuzz_layout_image)
+     gcbe_add_layout_tests(gcbe_differential "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz.gcbe;${GCBE_FUZZ_SEED}"
+         "gc-gcbe-fuzz;${gcbe_fuzz}/fuzz-base.gcbe;${GCBE_FUZZ_SEED}")
+@@ -132,6 +134,14 @@ if(GC_TESTS)
      add_executable(gc-layout-fallback ${gcbe_root}/tests/layout_fallback_run.cpp)
      target_link_libraries(gc-layout-fallback PRIVATE gcbe_translator)
      add_test(NAME layout_fallback COMMAND gc-layout-fallback "${CMAKE_CURRENT_BINARY_DIR}/layout-fallback")
@@ -612,8 +733,16 @@ index 9af98e2..1661c8a 100644
      find_package(Python3 COMPONENTS Interpreter)
      if(Python3_FOUND)
          add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
+@@ -142,6 +152,7 @@ if(GC_TESTS)
+     add_executable(gc-gcbe-fuzz-exact ${gcbe_root}/tests/gcbe_fuzz_run.cpp)
+     target_link_libraries(gc-gcbe-fuzz-exact PRIVATE gc_gcbe_fuzz_exact gcbe_loader)
+     target_compile_definitions(gc-gcbe-fuzz-exact PRIVATE GCBE_FUZZ_EXACT)
++    target_compile_definitions(gc_gcbe_fuzz_exact PRIVATE GC_TEST_FUSED_SINGLE)
+     add_dependencies(gc-gcbe-fuzz-exact gcbe_fuzz_exact_image)
+     gcbe_add_layout_tests(gcbe_differential_exact "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact.gcbe;${GCBE_FUZZ_SEED}"
+         "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact-base.gcbe;${GCBE_FUZZ_SEED}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..2771b53 100644
+index a491a07..eaa0270 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -625,7 +754,7 @@ index a491a07..2771b53 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,45 @@ struct GameInfo {
+@@ -26,18 +28,46 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
@@ -653,8 +782,9 @@ index a491a07..2771b53 100644
 +    bool learn_layout = false;
 +    unsigned draw_skip = 0; // StarletOptions::draw_skip
 +    bool late_reads = false; // gx_late_reads
-+    // Guest thread, once: no new picture came for 15 seconds. The text holds the registers and where the code went round.
-+    void (*stuck)(const std::string& state) = nullptr;
++    // Once each: no new picture came for 15 seconds (guest thread), or the program is about to end by a crash, which waits
++    // up to 20 seconds for this to return. The text holds the registers and where the code went round, or the reason.
++    void (*stuck)(const std::string& state, bool crashed) = nullptr;
  };
  
 +// Translates the disc's executable to cache/<ID>.gcbe, as run_frontend would at the first launch. progress is called
@@ -672,7 +802,7 @@ index a491a07..2771b53 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..134f5e9 100644
+index c582959..71e89ee 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -700,7 +830,67 @@ index c582959..134f5e9 100644
  #include "gcbe/loader.h"
  #include "gcbe/modules.hpp"
  #include "module_entries.hpp"
-@@ -256,6 +260,7 @@ public:
+@@ -48,6 +52,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <pthread.h>
++#include <semaphore.h>
+ #include <string>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+@@ -66,23 +71,40 @@ std::uint64_t thread_cpu_ns() {
+     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+     return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
+ }
+-// Starlet's GL submission thread, known once it binds the context.
+-std::atomic<bool> gl_known{false};
+-pthread_t gl_pthread;
+-clockid_t gl_clock;
+-std::uint64_t gl_cpu_ns() {
+-    if (!gl_known) return 0;
+-    timespec t;
+-    clock_gettime(gl_clock, &t);
+-    return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
+-}
++// The CPU time of another thread, 0 until that one has called start().
++struct ThreadClock {
++    std::atomic<bool> known{false};
++    pthread_t thread;
++    clockid_t clock;
++    void start() {
++        thread = pthread_self();
++        pthread_getcpuclockid(thread, &clock);
++        known = true;
++    }
++    std::uint64_t ns() const {
++        if (!known) return 0;
++        timespec t;
++        clock_gettime(clock, &t);
++        return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    }
++};
++ThreadClock gl_clock; // Starlet's GL submission thread, from when it binds the context
++ThreadClock gx_clock;
+ std::uint64_t process_cpu_ns() {
+     timespec t;
+     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+     return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
+ }
+ 
+-std::atomic<std::uint64_t> gx_cpu_ns{0};
++// Without a GX thread, the part of the guest thread's time.
++std::uint64_t gx_inline_ns = 0;
++std::uint64_t gx_cpu_ns() { return gx_clock.known ? gx_clock.ns() : gx_inline_ns; }
++template <class Work> void time_gx(Work work) {
++    if (gx_clock.known) return work();
++    const std::uint64_t t = thread_cpu_ns();
++    work();
++    gx_inline_ns += thread_cpu_ns() - t;
++}
+ 
+ #ifdef GCRT_PROFILE_GENERATE
+ extern "C" int __llvm_profile_write_file(void);
+@@ -256,6 +278,7 @@ public:
      // GCRT_EFB_DUMP=DIR writes the EFB before every 120th display copy.
      std::string efb_dump;
      unsigned copies = 0;
@@ -708,7 +898,7 @@ index c582959..134f5e9 100644
      void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          try {
              r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
-@@ -264,6 +269,7 @@ public:
+@@ -264,6 +287,7 @@ public:
              // the run.
              static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
              const bool fatal_error = r_.failed();
@@ -716,7 +906,7 @@ index c582959..134f5e9 100644
              if (rejected_[e.what()]++ && !strict && !fatal_error) return;
              log("draw failed: %s\n", e.what());
              log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
-@@ -306,6 +312,7 @@ public:
+@@ -306,6 +330,7 @@ public:
          return r_.snapshot_efb(starlet::gx::EfbRegion{x, y, width, height});
      }
      void release_snapshot(int index) override { r_.release_snapshot(index); }
@@ -724,7 +914,17 @@ index c582959..134f5e9 100644
      bool snapshot_ready(int index) const override { return r_.snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return depth ? r_.peek_depth_snapshot(index, x, y, value) : r_.peek_color_snapshot(index, x, y, value);
-@@ -354,6 +361,9 @@ public:
+@@ -345,15 +370,16 @@ public:
+         if (on_attach) on_attach();
+     }
+     void feed(const std::uint8_t* bytes, std::size_t size) override {
+-        std::uint64_t t = thread_cpu_ns();
+-        inner_->feed(bytes, size);
+-        gx_cpu_ns += thread_cpu_ns() - t;
++        time_gx([&] { inner_->feed(bytes, size); });
+     }
+     std::uint32_t peek(bool depth, int x, int y) override { return inner_->peek(depth, x, y); }
+     void poke(bool depth, int x, int y, std::uint32_t v) override { inner_->poke(depth, x, y, v); }
      int snapshot() override { return inner_->snapshot(); }
      int snapshot(int x, int y, int width, int height) override { return inner_->snapshot(x, y, width, height); }
      void release_snapshot(int index) override { inner_->release_snapshot(index); }
@@ -734,7 +934,7 @@ index c582959..134f5e9 100644
      bool snapshot_ready(int index) const override { return inner_->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return inner_->peek_snapshot(index, depth, x, y, value);
-@@ -697,9 +707,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -697,9 +723,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -748,7 +948,7 @@ index c582959..134f5e9 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +730,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +746,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -768,7 +968,7 @@ index c582959..134f5e9 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +782,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +798,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -778,7 +978,7 @@ index c582959..134f5e9 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +796,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +812,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -798,7 +998,7 @@ index c582959..134f5e9 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +816,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +832,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -807,7 +1007,7 @@ index c582959..134f5e9 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -798,8 +829,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -798,8 +845,78 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  // threads inherit the priority, so call it once the others exist.
  void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
@@ -818,6 +1018,40 @@ index c582959..134f5e9 100644
 +    std::lock_guard<std::mutex> lock(capture_mutex);
 +    capture_path = path;
 +}
++
++// A crash leaves its report through a thread that waits for one: the thread that crashed may be in a signal handler, on a
++// small stack, or hold any lock.
++namespace crash {
++enum { none, asked, done };
++std::atomic<int> step{none};
++sem_t wake;
++char reason[600];
++void (*report)(const std::string&, bool) = nullptr;
++
++void hook(const char* what) {
++    static std::atomic<bool> first{true};
++    if (first.exchange(false)) {
++        std::strncpy(reason, what, sizeof reason - 1);
++        step = asked;
++        sem_post(&wake);
++    }
++    // Another thread that crashes meanwhile waits too, or it would end the process.
++    for (int n = 0; n < 2000 && step != done; ++n) {
++        const timespec pause{0, 10000000};
++        nanosleep(&pause, nullptr);
++    }
++}
++void prepare(void (*to)(const std::string&, bool)) {
++    report = to;
++    sem_init(&wake, 0, 0);
++    std::thread([] {
++        while (step != asked) sem_wait(&wake);
++        report(std::string("crash ") + reason + "\n" + machine_state(true), true);
++        step = done;
++    }).detach();
++    crash_hook = hook;
++}
++} // namespace crash
 +
  } // namespace
  
@@ -852,7 +1086,7 @@ index c582959..134f5e9 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +947,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +997,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -860,7 +1094,7 @@ index c582959..134f5e9 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +967,24 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1017,24 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -889,7 +1123,7 @@ index c582959..134f5e9 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1007,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1057,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -899,7 +1133,7 @@ index c582959..134f5e9 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,23 +1018,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,32 +1068,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -928,10 +1162,14 @@ index c582959..134f5e9 100644
                                        if (presenter) display.bind_without_window();
                                        else SDL_GL_MakeCurrent(display.window, display.gl);
  #ifdef PORT_HAS_OVERLAY
-@@ -971,6 +1046,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
-                                           gl_pthread = pthread_self();
-                                           pthread_getcpuclockid(gl_pthread, &gl_clock);
-                                           gl_known = true;
+                                       if (!presenter) overlay::init(game.title, game.overlay_ready);
+ #endif
+-                                      if (!gl_known) {
+-                                          gl_pthread = pthread_self();
+-                                          pthread_getcpuclockid(gl_pthread, &gl_clock);
+-                                          gl_known = true;
++                                      if (!gl_clock.known) {
++                                          gl_clock.start();
 +                                          counters_start("GL");
 +#ifdef GCRT_WITH_GCBE
 +                                          if (learns) gcbe::profile_this_thread("GL");
@@ -939,7 +1177,15 @@ index c582959..134f5e9 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -995,6 +1074,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -978,6 +1105,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     if (gx_thread) {
+         SDL_GL_MakeCurrent(display.window, nullptr);
+         backend.on_attach = [submission, &display] {
++            gx_clock.start();
+             if (std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, display.gl);
+             renderer.adopt_thread();
+             submission();
+@@ -995,6 +1123,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -947,7 +1193,16 @@ index c582959..134f5e9 100644
      options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
          return audio.push(s, frames, rate);
      };
-@@ -1015,6 +1095,43 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1136,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
+                       process = process_cpu_ns();
+         IdleTime idle = idle_time();
+-        std::uint64_t gl = gl_cpu_ns();
++        std::uint64_t gl = gl_clock.ns();
+         sg::GlesStats gles;
+         std::uint64_t faults = 0;
+         std::uint64_t start = now_ns();
+@@ -1015,49 +1144,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -984,14 +1239,17 @@ index c582959..134f5e9 100644
 +        places = gcbe::hot_code_recent();
 +#endif
 +        if (static bool reported = false; still == 3 && game.stuck && !std::exchange(reported, true))
-+            game.stuck(machine_state() + "places\n" + places);
++            game.stuck(machine_state() + "places\n" + places, false);
 +        schedule_in(5000000000ull, watch);
 +    };
 +    if (!std::getenv("GCRT_VIRTUAL_TIME")) schedule_in(5000000000ull, watch);
      options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx,
                         profile_gl](std::uint32_t xfb, std::uint64_t field) {
          if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
-@@ -1024,19 +1141,31 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             // The sampler follows the thread that starts it.
+-            if (profile_gl && gl_known) sampler_start_thread(gl_pthread, 1000);
++            if (profile_gl && gl_clock.known) sampler_start_thread(gl_clock.thread, 1000);
+             else if (profile_gx && gx_thread) gx_post([] { sampler_start(1000); });
              else sampler_start(1000);
              sampling = true;
          }
@@ -1012,10 +1270,34 @@ index c582959..134f5e9 100644
 +        if (static bool automatic = false; auto_skip()) {
 +            static std::unique_ptr<AutoSkip> skip;
 +            if (!std::exchange(automatic, true)) skip = std::make_unique<AutoSkip>();
-+            const bool pal = (read16(0xCC002002u) >> 8 & 3) == 1;
 +            const GxStats& gx = gx_stats();
-+            if (skip->field({now_ns(), pal ? 20000000ull : 16683350ull, gx.display_copies, gx_waited_ns(), gx.new_copies}))
-+                set_draw_pattern(skip->pattern().skipped, skip->pattern().of);
++            const IdleTime idle = idle_time();
++            AutoSkip::Input in;
++            in.now_ns = now_ns();
++            if ((read16(0xCC002002u) >> 8 & 3) == 1) in.field_ns = 20000000; // PAL
++            in.frames = gx.display_copies;
++            in.drawn = gx.drawn_frames;
++            in.waited_ns = gx_waited_ns();
++            in.idle_ns = idle.total_ns - idle.gx_busy_ns;
++            in.gx_ns = gx_cpu_ns();
++            in.gl_ns = gl_clock.ns();
++            in.new_copies = gx.new_copies;
++            const bool skipped = skip->pattern().skipped;
++            if (skip->field(in)) {
++                const AutoSkip::Pattern p = skip->pattern();
++                const AutoSkip::Report& r = skip->report();
++                set_draw_pattern(p.skipped, p.of);
++                const double pictures = 1e9 / double(in.field_ns);
++                if (!p.skipped)
++                    log("auto skip: off after %.1f s, %s: %.0f%% of its speed before, now %.0f%%; %.1f pictures a second "
++                        "before, now %.1f\n",
++                        r.seconds, r.why, 100 * r.speed_before, 100 * r.speed, pictures * r.pictures_before,
++                        pictures * r.pictures);
++                else if (skipped) log("auto skip: %u pictures in %u\n", p.skipped, p.of);
++                else
++                    log("auto skip: %u pictures in %u, %s: %.0f%% of its speed, waiting for drawing %.0f%% of the time\n",
++                        p.skipped, p.of, r.why, 100 * r.speed, 100 * r.waited);
++            }
 +        } else {
 +            automatic = false;
 +        }
@@ -1029,7 +1311,61 @@ index c582959..134f5e9 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1127,7 +1256,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         SDL_GL_GetDrawableSize(display.window, &dw, &dh);
+         // On the renderer's thread, after the commands queued so far.
+         gx_post([vi_xfb = xfb, dw, dh] {
+-            std::uint64_t t = thread_cpu_ns();
+-            const std::uint32_t xfb = shown_xfb(vi_xfb);
+-            int w = 0, h = 0;
+-            std::size_t stride = 0;
+-            if (xfb_info(xfb, w, h, stride)) {
+-                sg::FramebufferView view{
+-                    {phys(xfb), (static_cast<std::size_t>(h) - 1) * stride + static_cast<std::size_t>(w) * 2},
+-                    static_cast<unsigned>(w),
+-                    static_cast<unsigned>(h),
+-                    stride};
+-                renderer.present_framebuffer(view, dw, dh);
+-            } else {
+-                renderer.present_framebuffer({}, dw, dh, true);
+-            }
+-            gx_cpu_ns += thread_cpu_ns() - t;
++            time_gx([&] {
++                const std::uint32_t xfb = shown_xfb(vi_xfb);
++                int w = 0, h = 0;
++                std::size_t stride = 0;
++                if (xfb_info(xfb, w, h, stride)) {
++                    sg::FramebufferView view{
++                        {phys(xfb), (static_cast<std::size_t>(h) - 1) * stride + static_cast<std::size_t>(w) * 2},
++                        static_cast<unsigned>(w),
++                        static_cast<unsigned>(h),
++                        stride};
++                    renderer.present_framebuffer(view, dw, dh);
++                } else {
++                    renderer.present_framebuffer({}, dw, dh, true);
++                }
++            });
+         });
+         // Fields between new display copies, as the screen shows them.
+         static std::uint64_t paced_copies = 0, paced_field = 0;
+@@ -1082,7 +1284,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             std::uint64_t cpu = thread_cpu_ns();
+             double secs = (now - stats.wall) / 1e9;
+             double frames = static_cast<double>(s.display_copies - stats.copies);
+-            const std::uint64_t gx_now = gx_cpu_ns;
++            const std::uint64_t gx_now = gx_cpu_ns();
+             double gx_ms = (gx_now - stats.gx) / 1e6;
+             double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
+             const std::uint64_t process = process_cpu_ns();
+@@ -1090,7 +1292,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             const IdleTime idle = idle_time();
+             const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
+                          idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
+-            const std::uint64_t gl = gl_cpu_ns();
++            const std::uint64_t gl = gl_clock.ns();
+             const sg::GlesStats r = renderer.stats();
+             const double f = frames ? frames : 1.0;
+             log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
+@@ -1127,7 +1329,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1043,7 +1379,7 @@ index c582959..134f5e9 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1270,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1343,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1063,11 +1399,82 @@ index c582959..134f5e9 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
+@@ -1150,6 +1371,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     };
+     std::string error;
+     pads.start = now_ns();
++    if (game.stuck) crash::prepare(game.stuck);
+     boot(options, error);
+     log("%s: %s\n", game.title, error.c_str());
+     return 1;
+diff --git a/recompiler/a64_asm.hpp b/recompiler/a64_asm.hpp
+index 20aec06..4922efe 100644
+--- a/recompiler/a64_asm.hpp
++++ b/recompiler/a64_asm.hpp
+@@ -202,8 +202,8 @@ public:
+     void smull(unsigned xd, unsigned wn, unsigned wm) { emit(0x9B200000u | (wm << 16) | (ZR << 10) | (wn << 5) | xd); }
+     void umull(unsigned xd, unsigned wn, unsigned wm) { emit(0x9BA00000u | (wm << 16) | (ZR << 10) | (wn << 5) | xd); }
+ 
+-    void csel(unsigned rd, unsigned rn, unsigned rm, Cond c) {
+-        emit(0x1A800000u | (rm << 16) | (c << 12) | (rn << 5) | rd);
++    void csel(unsigned rd, unsigned rn, unsigned rm, Cond c, bool x = false) {
++        emit((x ? 0x9A800000u : 0x1A800000u) | (rm << 16) | (c << 12) | (rn << 5) | rd);
+     }
+     void csinc(unsigned rd, unsigned rn, unsigned rm, Cond c) {
+         emit(0x1A800400u | (rm << 16) | (c << 12) | (rn << 5) | rd);
+@@ -308,13 +308,15 @@ public:
+     void fcvt_sd(unsigned s, unsigned d) { emit(0x1E624000u | (d << 5) | s); } // Sd <- Dn
+     void fcvt_ds(unsigned d, unsigned s) { emit(0x1E22C000u | (s << 5) | d); } // Dd <- Sn
+     // FMADD a+n*m, FMSUB a-n*m, FNMADD -a-n*m, FNMSUB -a+n*m
+-    void fp3(unsigned o1, unsigned o0, unsigned d, unsigned n, unsigned m, unsigned a) {
+-        emit(0x1F400000u | (o1 << 21) | (m << 16) | (o0 << 15) | (a << 10) | (n << 5) | d);
++    void fp3(unsigned o1, unsigned o0, unsigned d, unsigned n, unsigned m, unsigned a, bool single = false) {
++        emit((single ? 0x1F000000u : 0x1F400000u) | (o1 << 21) | (m << 16) | (o0 << 15) | (a << 10) | (n << 5) | d);
+     }
+     void fmadd(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(0, 0, d, n, m, a); }
+     void fmsub(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(0, 1, d, n, m, a); }
+     void fnmadd(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(1, 0, d, n, m, a); }
+     void fnmsub(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(1, 1, d, n, m, a); }
++    void fmadd_s(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(0, 0, d, n, m, a, true); }
++    void fnmsub_s(unsigned d, unsigned n, unsigned m, unsigned a) { fp3(1, 1, d, n, m, a, true); }
+     void fcmp(unsigned n, unsigned m) { emit(0x1E602000u | (m << 16) | (n << 5)); }
+     void fcmp_zero(unsigned n) { emit(0x1E602008u | (n << 5)); }
+     void fcsel(unsigned d, unsigned n, unsigned m, Cond c) { emit(0x1E600C00u | (m << 16) | (c << 12) | (n << 5) | d); }
+@@ -334,6 +336,8 @@ public:
+     void fcvtl_2d(unsigned d, unsigned n) { emit(0x0E617800u | (n << 5) | d); }
+     void fcvtn_2s(unsigned d, unsigned n) { emit(0x0E616800u | (n << 5) | d); }
+     void dup_d1(unsigned d, unsigned n) { emit(0x5E180400u | (n << 5) | d); } // Dd <- Vn.D[1]
++    void dup_s1(unsigned d, unsigned n) { emit(0x5E0C0400u | (n << 5) | d); } // Sd <- Vn.S[1]
++    void zip1_2s(unsigned d, unsigned n, unsigned m) { emit(0x0E803800u | (m << 16) | (n << 5) | d); }
+     void zip1_2d(unsigned d, unsigned n, unsigned m) { emit(0x4EC03800u | (m << 16) | (n << 5) | d); }
+     void ins_d1(unsigned d, unsigned n) { emit(0x6E180400u | (n << 5) | d); } // Vd.D[1] <- Vn.D[0]
+     void rev16_8b(unsigned d, unsigned n) { emit(0x0E201800u | (n << 5) | d); }
 diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
-index 90d1a0f..af166cc 100644
+index 90d1a0f..8d508ac 100644
 --- a/recompiler/a64_backend.cpp
 +++ b/recompiler/a64_backend.cpp
-@@ -234,6 +234,7 @@ struct FunctionCode {
+@@ -183,6 +183,10 @@ enum Import : unsigned {
+     I_IO_W64,
+     I_PSQ_L,
+     I_PSQ_ST,
++    I_DEQUANTIZE1,
++    I_DEQUANTIZE2,
++    I_QUANTIZE1,
++    I_QUANTIZE2,
+     I_CALL_SITE,
+     I_HOT,
+     I_COUNT
+@@ -193,7 +197,8 @@ const char* const kImportNames[I_COUNT] = {
+     "gc_mtspr",     "gc_mftb",        "gc_sc",        "gc_rfi",           "gc_trap",       "gc_illegal",
+     "gcrt_setjmp",  "gc_resume_slot", "gc_mtfsf",     "gc_fctiw",         "gc_io_read8",   "gc_io_read16",
+     "gc_io_read32", "gcbe_io_read64", "gc_io_write8", "gc_io_write16",    "gc_io_write32", "gc_io_write64",
+-    "gcbe_psq_l",   "gcbe_psq_st",    "gc_call_site", "gc_hot",
++    "gcbe_psq_l",   "gcbe_psq_st",    "gcbe_dequantize1", "gcbe_dequantize2", "gcbe_quantize1", "gcbe_quantize2",
++    "gc_call_site", "gc_hot",
+ };
+ 
+ struct Summary {
+@@ -234,6 +239,7 @@ struct FunctionCode {
      std::map<std::string, std::vector<std::uint32_t>> loads;
      std::uint32_t entry = 0;
      std::vector<std::uint32_t> blocks;
@@ -1075,7 +1482,18 @@ index 90d1a0f..af166cc 100644
      std::size_t spilled = 0, instructions = 0, invalid = 0, spin_loops = 0;
  };
  
-@@ -526,7 +527,8 @@ private:
+@@ -336,8 +342,8 @@ private:
+     unsigned rf_d(unsigned v, int into = -1);
+     unsigned wf(unsigned v, int into = -1);
+     void cf(unsigned v, unsigned r);
+-    bool is_s(unsigned f) const { return !analyzing_ && rep_in_[k_][f] == REP_S; }
+-    void widen_home(unsigned f);
++    bool is_s(unsigned v) const { return !analyzing_ && rep_in_[k_][v] == REP_S; }
++    void widen_home(unsigned v);
+     void widen_for(std::size_t target);
+     void widen_after_call();
+     void set_i(unsigned v, unsigned src) {
+@@ -526,7 +532,8 @@ private:
      // TBZ and TBNZ reach 32 KiB.
      bool short_branches_ = true;
      void io_check(unsigned ea, int cold, unsigned tmp = kT1) {
@@ -1085,7 +1503,7 @@ index 90d1a0f..af166cc 100644
          if (short_branches_) {
              fix(cold, F_IMM14);
              a_.tbz(ea, 27, 0, true);
-@@ -536,6 +538,12 @@ private:
+@@ -536,6 +543,12 @@ private:
          a_.cmp_imm(tmp, 25);
          jcc(a64::EQ, cold);
      }
@@ -1098,7 +1516,251 @@ index 90d1a0f..af166cc 100644
      void cold(std::function<void()> fn);
      void logic_imm32(unsigned opc, unsigned rd, unsigned rn, std::uint32_t imm);
  
-@@ -2718,7 +2726,7 @@ void Compiler::emit_lmw(std::uint32_t pc, Insn i, bool load) {
+@@ -634,8 +647,16 @@ private:
+     bool ended_ = false, has_calls_ = false;
+     // Undefined, binary32 in sN, or binary64 in dN.
+     enum Rep : std::uint8_t { REP_U = 0, REP_S = 1, REP_D = 2 };
+-    std::vector<std::array<std::uint8_t, 32>> rep_in_, rep_out_;
+-    std::uint32_t widened_ = 0;
++    using Reps = std::array<std::uint8_t, NF>;
++    std::vector<Reps> rep_in_, rep_out_;
++    std::uint64_t widened_ = 0;
++    // The function computes with second halves. Elsewhere they only pass through, as binary64, which every exit needs.
++    bool pairs_ = false;
++    bool widened(unsigned v) const { return (widened_ >> v) & 1; }
++    void widen_now(unsigned v) {
++        widen_home(v);
++        widened_ |= std::uint64_t{1} << v;
++    }
+     std::size_t packed_store_ = 0;
+ 
+     int ireg_[NI], islot_[NI], freg_[NF], fslot_[NF];
+@@ -1415,24 +1436,38 @@ void Compiler::liveness() {
+     }
+ }
+ 
++// Second halves used as values. Prologues also store them, to preserve the caller's.
++static bool reads_pair(Op op, Insn i) {
++    switch (op) {
++    case Op::psq_st:
++    case Op::psq_stu: return !i.psq_w() && i.ra() != 1;
++    case Op::psq_stx:
++    case Op::psq_stux: return !i.psqx_w();
++    default: return op >= Op::ps_sum0 && op <= Op::ps_merge11;
++    }
++}
++
+ void Compiler::compute_fp_rep() {
+     rep_in_.assign(n_ + 1, {});
+     rep_out_.assign(n_, {});
+     std::vector<char> reached(n_ + 1, 0);
+     reached[0] = 1;
+-    for (unsigned f = 0; f < 32; ++f)
+-        if (info_[0].live_in.has_f(V_F + f)) rep_in_[0][f] = REP_D;
+-    auto send = [&](std::size_t t, const std::array<std::uint8_t, 32>& state, bool& changed) {
++    auto op_at = [&](std::size_t k) { return site(pcs_[k]) ? gcr::decode(insns_[k]) : ops_[k]; };
++    pairs_ = false;
++    for (std::size_t k = 0; k < n_ && !pairs_; ++k) pairs_ = !dropped(k) && reads_pair(op_at(k), insns_[k]);
++    for (unsigned v = 0; v < NF; ++v)
++        if (info_[0].live_in.has_f(v)) rep_in_[0][v] = REP_D;
++    auto send = [&](std::size_t t, const Reps& state, bool& changed) {
+         if (!reached[t]) {
+             reached[t] = 1;
+             changed = true;
+         }
+         const VSet& live = info_[t].live_in;
+-        for (unsigned f = 0; f < 32; ++f) {
+-            if (!live.has_f(V_F + f)) continue;
+-            std::uint8_t v = state[f] ? state[f] : static_cast<std::uint8_t>(REP_D);
+-            if (v > rep_in_[t][f]) {
+-                rep_in_[t][f] = v;
++        for (unsigned v = 0; v < NF; ++v) {
++            if (!live.has_f(v)) continue;
++            const std::uint8_t rep = state[v] ? state[v] : static_cast<std::uint8_t>(REP_D);
++            if (rep > rep_in_[t][v]) {
++                rep_in_[t][v] = rep;
+                 changed = true;
+             }
+         }
+@@ -1443,10 +1478,14 @@ void Compiler::compute_fp_rep() {
+             if (!reached[k]) continue;
+             const Info& in = info_[k];
+             const Insn i = insns_[k];
+-            const Op op = site(pcs_[k]) ? gcr::decode(i) : ops_[k];
+-            std::array<std::uint8_t, 32> out = rep_in_[k];
++            const Op op = op_at(k);
++            Reps out = rep_in_[k];
+             if (!dropped(k)) {
+                 const unsigned d = i.rd();
++                const auto single = [&](unsigned v) { return rep_in_[k][v] == REP_S; };
++                const auto define = [&](unsigned v, bool narrow) {
++                    if (in.defs.has_f(v)) out[v] = narrow ? REP_S : REP_D;
++                };
+                 switch (op) {
+                 case Op::lfs:
+                 case Op::lfsu:
+@@ -1462,7 +1501,8 @@ void Compiler::compute_fp_rep() {
+                 case Op::fmsubs:
+                 case Op::fnmadds:
+                 case Op::fnmsubs:
+-                    if (in.defs.has_f(V_F + d)) out[d] = REP_S;
++                    define(V_F + d, true);
++                    define(V_P + d, pairs_);
+                     break;
+                 case Op::psq_l:
+                 case Op::psq_lu:
+@@ -1470,22 +1510,54 @@ void Compiler::compute_fp_rep() {
+                 case Op::psq_lux: {
+                     bool idx = op == Op::psq_lx || op == Op::psq_lux;
+                     unsigned w = idx ? i.psqx_w() : i.psq_w();
+-                    if (in.defs.has_f(V_F + d)) out[d] = (w || !in.after.has_f(V_P + d)) ? REP_S : REP_D;
++                    define(V_F + d, pairs_ || w || !in.after.has_f(V_P + d));
++                    define(V_P + d, pairs_);
+                     break;
+                 }
+                 case Op::fneg:
+                 case Op::fabs:
+                 case Op::fnabs:
+-                case Op::fmr:
+-                    if (in.defs.has_f(V_F + d)) out[d] = rep_in_[k][i.rb()] == REP_S ? REP_S : REP_D;
++                case Op::fmr: define(V_F + d, single(V_F + i.rb())); break;
++                case Op::fsel: define(V_F + d, single(V_F + i.rb()) && single(V_F + i.rc())); break;
++                case Op::ps_add:
++                case Op::ps_sub:
++                case Op::ps_mul:
++                case Op::ps_div:
++                case Op::ps_madd:
++                case Op::ps_msub:
++                case Op::ps_nmadd:
++                case Op::ps_nmsub:
++                case Op::ps_madds0:
++                case Op::ps_madds1:
++                case Op::ps_muls0:
++                case Op::ps_muls1:
++                case Op::ps_sum0:
++                case Op::ps_sum1:
++                case Op::ps_res:
++                case Op::ps_rsqrte:
++                case Op::ps_sel:
++                    define(V_F + d, true);
++                    define(V_P + d, true);
++                    break;
++                case Op::ps_neg:
++                case Op::ps_abs:
++                case Op::ps_nabs:
++                case Op::ps_mr:
++                    define(V_F + d, single(V_F + i.rb()));
++                    define(V_P + d, single(V_P + i.rb()));
+                     break;
+-                case Op::fsel:
+-                    if (in.defs.has_f(V_F + d))
+-                        out[d] = (rep_in_[k][i.rb()] == REP_S && rep_in_[k][i.rc()] == REP_S) ? REP_S : REP_D;
++                case Op::ps_merge00:
++                case Op::ps_merge01:
++                case Op::ps_merge10:
++                case Op::ps_merge11: {
++                    const bool from_p = op == Op::ps_merge10 || op == Op::ps_merge11;
++                    const bool to_p = op == Op::ps_merge01 || op == Op::ps_merge11;
++                    define(V_F + d, single((from_p ? V_P : V_F) + i.ra()));
++                    define(V_P + d, single((to_p ? V_P : V_F) + i.rb()));
+                     break;
++                }
+                 default:
+-                    for (unsigned f = 0; f < 32; ++f)
+-                        if (in.defs.has_f(V_F + f)) out[f] = REP_D;
++                    for (unsigned v = 0; v < NF; ++v) define(v, false);
+                     break;
+                 }
+             }
+@@ -1494,14 +1566,14 @@ void Compiler::compute_fp_rep() {
+             for (const Path& p : in.paths) {
+                 if (p.target == kExit) continue;
+                 std::size_t t = p.target == kFall ? k + 1 : static_cast<std::size_t>(p.target);
+-                std::array<std::uint8_t, 32> po = out;
++                Reps po = out;
+                 if (p.flags & P_RELOAD_ALL) {
+                     po.fill(REP_D);
+                 } else if (p.flags & P_RELOAD) {
+                     VSet clob = p.defs;
+                     if (p.callee >= 0) clob |= sums_[static_cast<std::size_t>(p.callee)].out;
+-                    for (unsigned f = 0; f < 32; ++f)
+-                        if (clob.has_f(V_F + f)) po[f] = REP_D;
++                    for (unsigned v = 0; v < NF; ++v)
++                        if (clob.has_f(v)) po[v] = REP_D;
+                 } else if (op == Op::bcctr && !i.lk()) {
+                     po.fill(REP_D);
+                 }
+@@ -1703,7 +1775,7 @@ unsigned Compiler::rf(unsigned v, int into) {
+ 
+ unsigned Compiler::rf_d(unsigned v, int into) {
+     unsigned r = rf(v, into);
+-    if (!analyzing_ && v < V_P && rep_in_[k_][v] == REP_S) {
++    if (is_s(v)) {
+         unsigned dst = freg_[v] < 0 ? r : (into >= 0 ? static_cast<unsigned>(into) : scratch_f());
+         a_.fcvt_ds(dst, r);
+         return dst;
+@@ -1711,20 +1783,20 @@ unsigned Compiler::rf_d(unsigned v, int into) {
+     return r;
+ }
+ 
+-void Compiler::widen_home(unsigned f) {
+-    if (freg_[V_F + f] >= 0) {
+-        unsigned r = static_cast<unsigned>(freg_[V_F + f]);
++void Compiler::widen_home(unsigned v) {
++    if (freg_[v] >= 0) {
++        unsigned r = static_cast<unsigned>(freg_[v]);
+         a_.fcvt_ds(r, r);
+-    } else if (fslot_[V_F + f] >= 0) {
+-        a_.ldrd(31, a64::SP, static_cast<unsigned>(fslot_[V_F + f]));
++    } else if (fslot_[v] >= 0) {
++        a_.ldrd(31, a64::SP, static_cast<unsigned>(fslot_[v]));
+         a_.fcvt_ds(31, 31);
+-        a_.strd(31, a64::SP, static_cast<unsigned>(fslot_[V_F + f]));
++        a_.strd(31, a64::SP, static_cast<unsigned>(fslot_[v]));
+     }
+ }
+ 
+ void Compiler::widen_for(std::size_t target) {
+-    for (unsigned f = 0; f < 32; ++f)
+-        if (rep_out_[k_][f] == REP_S && rep_in_[target][f] == REP_D && !((widened_ >> f) & 1)) widen_home(f);
++    for (unsigned v = 0; v < NF; ++v)
++        if (rep_out_[k_][v] == REP_S && rep_in_[target][v] == REP_D && !widened(v)) widen_home(v);
+ }
+ 
+ void Compiler::widen_after_call() {
+@@ -1739,9 +1811,8 @@ void Compiler::widen_after_call() {
+             if (p.callee >= 0) clob |= sums_[static_cast<std::size_t>(p.callee)].out;
+         }
+     }
+-    for (unsigned f = 0; f < 32; ++f)
+-        if (!clob.has_f(V_F + f) && rep_out_[k_][f] == REP_S && rep_in_[k_ + 1][f] == REP_D && !((widened_ >> f) & 1))
+-            widen_home(f);
++    for (unsigned v = 0; v < NF; ++v)
++        if (!clob.has_f(v) && rep_out_[k_][v] == REP_S && rep_in_[k_ + 1][v] == REP_D && !widened(v)) widen_home(v);
+ }
+ 
+ unsigned Compiler::wf(unsigned v, int into) {
+@@ -1836,7 +1907,7 @@ void Compiler::flush(const VSet& s, bool lr_imm, std::uint32_t lr_value) {
+     context_end();
+     for (unsigned v = 0; v < NF; ++v) {
+         if (!s.has_f(v)) continue;
+-        if (v < V_P && rep_in_[k_][v] == REP_S && !((widened_ >> v) & 1)) {
++        if (rep_in_[k_][v] == REP_S && !widened(v)) {
+             const unsigned tmp = run_.reg == 31 ? 30u : 31u;
+             if (freg_[v] >= 0) {
+                 a_.fcvt_ds(tmp, static_cast<unsigned>(freg_[v]));
+@@ -1941,8 +2012,8 @@ void Compiler::arg_moves(const VSet& s, bool to_regs) {
+     if (to_regs) {
+         for (auto& [r, off] : si) a_.ldrw(r, a64::SP, off);
+         for (auto& [r, off] : sf) a_.ldrd(r, a64::SP, off);
+-        for (unsigned v = 0; v < V_P; ++v)
+-            if (s.has_f(v) && rep_in_[k_][v] == REP_S && !((widened_ >> v) & 1)) {
++        for (unsigned v = 0; v < NF; ++v)
++            if (s.has_f(v) && rep_in_[k_][v] == REP_S && !widened(v)) {
+                 unsigned a = static_cast<unsigned>(arg_reg_f(v));
+                 a_.fcvt_ds(a, a);
+             }
+@@ -2718,7 +2789,7 @@ void Compiler::emit_lmw(std::uint32_t pc, Insn i, bool load) {
      unsigned ea = ea_d(a, i.simm(), true);
      int bad = new_label();
      bool check = needs_io_check(a, false, i.simm());
@@ -1107,7 +1769,454 @@ index 90d1a0f..af166cc 100644
      if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, ea);
      const std::uint8_t rk =
          static_cast<std::uint8_t>(a64::kHostRef | (!check && a != 1 && a != 2 && a != 13 ? a64::kUnknownRef : 0));
-@@ -5128,7 +5136,7 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -2919,7 +2990,8 @@ void Compiler::emit_fload(Insn i, Op op) {
+         cf(V_F + d, fd);
+         if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
+             unsigned pd = wf(V_P + d, 30);
+-            a_.fcvt_ds(pd, fd);
++            if (pairs_) a_.fmov_s(pd, fd);
++            else a_.fcvt_ds(pd, fd);
+             cf(V_P + d, pd);
+         }
+         if (update) set_i(V_R + a, ea);
+@@ -2950,8 +3022,8 @@ void Compiler::emit_fload(Insn i, Op op) {
+             a_.fmov_to_s(31, kT1);
+             set_f(V_F + d, 31);
+             if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
+-                a_.fcvt_ds(30, 31);
+-                set_f(V_P + d, 30);
++                if (!pairs_) a_.fcvt_ds(30, 31);
++                set_f(V_P + d, pairs_ ? 31 : 30);
+             }
+         } else {
+             a_.fmov_to_d(31, kT1);
+@@ -3145,13 +3217,14 @@ void Compiler::emit_psq(Insn i, Op op) {
+     unsigned d = i.rd(), a = i.ra();
+     bool check = needs_io_check(a, indexed, indexed ? 0 : i.psq_d(), i.rb());
+     const bool packed = !analyzing_ && k_ && k_ == packed_store_;
++    const bool narrow = !analyzing_ && !load && is_s(V_F + d) && (packed || is_s(V_P + d));
+     unsigned f0 = 0, f1 = 0;
+     if (!load) {
+-        f0 = w ? rf(V_F + d, 30) : rf_d(V_F + d, 30);
+-        if (!w && !packed) f1 = rf(V_P + d, 31);
++        f0 = w || narrow ? rf(V_F + d, 30) : rf_d(V_F + d, 30);
++        if (!w && !packed) f1 = narrow ? rf(V_P + d, 31) : rf_d(V_P + d, 31);
+     }
+     const Ref at = indexed ? ref_x(a, i.rb(), update, check) : ref_d(a, i.psq_d(), w ? 4 : 8, update, check);
+-    int generic = new_label(), cont = new_label();
++    int generic = new_label(), slow = new_label(), cont = new_label();
+     // The SDK keeps its integer casts in GQR2-5 (OSFastCast: u8, u16, s8, s16, unscaled). GQR0 is always float (mtspr
+     // checks).
+     const bool cast = w && q >= 2 && q <= 5;
+@@ -3165,7 +3238,7 @@ void Compiler::emit_psq(Insn i, Op op) {
+         a_.tst_imm(kT1, load ? 0x70000u : 0x7u);
+         jcc(a64::NE, generic);
+     }
+-    if (check) io_check(at.reg, generic);
++    if (check) io_check(at.reg, slow);
+     if (update) set_i(V_R + a, at.reg);
+     if (cast) {
+         const bool wide = q & 1, is_signed = q >= 4;
+@@ -3179,7 +3252,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+             cf(V_F + d, fd);
+             if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
+                 unsigned pd = wf(V_P + d, 31);
+-                a_.fmov_imm(pd, 0x70);
++                if (pairs_) a_.fmov_imm_s(pd, 0x70);
++                else a_.fmov_imm(pd, 0x70);
+                 cf(V_P + d, pd);
+             }
+         } else {
+@@ -3198,7 +3272,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+             cf(V_F + d, fd);
+             if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
+                 unsigned pd = wf(V_P + d, 31);
+-                a_.fmov_imm(pd, 0x70);
++                if (pairs_) a_.fmov_imm_s(pd, 0x70);
++                else a_.fmov_imm(pd, 0x70);
+                 cf(V_P + d, pd);
+             }
+         } else {
+@@ -3206,7 +3281,7 @@ void Compiler::emit_psq(Insn i, Op op) {
+                 unsigned fd = wf(V_F + d, 30);
+                 access(at, 3, true, true, fd);
+                 a_.rev32_8b(fd, fd);
+-                a_.fcvtl_2d(fd, fd);
++                if (!pairs_) a_.fcvtl_2d(fd, fd);
+                 bool split = true;
+                 if (!analyzing_ && !site_ && op == Op::psq_l && !q && !check && freg_[V_F + d] >= 0 && k_ + 1 < n_ &&
+                     ops_[k_ + 1] == Op::psq_st && !site(pcs_[k_ + 1]) &&
+@@ -3220,7 +3295,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+                 }
+                 if (split) {
+                     unsigned pd = wf(V_P + d, 31);
+-                    a_.dup_d1(pd, fd);
++                    if (pairs_) a_.dup_s1(pd, fd);
++                    else a_.dup_d1(pd, fd);
+                     cf(V_P + d, pd);
+                 }
+                 cf(V_F + d, fd);
+@@ -3240,31 +3316,79 @@ void Compiler::emit_psq(Insn i, Op op) {
+         }
+         access(at, 2, false, true, 29);
+     } else {
+-        if (!packed) a_.zip1_2d(29, f0, f1);
+-        a_.fcvtn_2s(29, packed ? f0 : 29);
+-        a_.rev32_8b(29, 29);
++        if (narrow) {
++            if (!packed) a_.zip1_2s(29, f0, f1);
++            a_.rev32_8b(29, packed ? f0 : 29);
++        } else {
++            if (!packed) a_.zip1_2d(29, f0, f1);
++            a_.fcvtn_2s(29, packed ? f0 : 29);
++            a_.rev32_8b(29, 29);
++        }
+         access(at, 3, false, true, 29);
+     }
+     if (!q && !check) return;
+     bind(cont);
+     std::size_t k = k_;
+-    cold([=] {
+-        k_ = k;
+-        iscr_ = fscr_ = 0;
+-        bind(generic);
++    const auto address = [=] {
+         if (!indexed && (at.off || (at.host && !opt_.zero_mem))) {
+             if (a) add_imm32(kT0, ri(V_R + a), i.psq_d());
+             else a_.mov32(kT0, static_cast<std::uint32_t>(i.psq_d()));
+         } else if (at.reg != kT0) {
+             a_.mov(kT0, at.reg);
+         }
++    };
++    const bool hardware = check || at.unknown;
++    // Another format than the one above. The routines leave every value where it is.
++    if (q) cold([=] {
++        k_ = k;
++        iscr_ = fscr_ = 0;
++        bind(generic);
++        address();
++        if (hardware) io_check(kT0, slow);
++        if (update) set_i(V_R + a, kT0);
++        if (!load) {
++            const unsigned x0 = rf(V_F + d, 30);
++            if (is_s(V_F + d)) a_.fmov_s(30, x0);
++            else a_.fcvt_sd(30, x0);
++            if (!w) {
++                const unsigned x1 = rf(V_P + d, 31);
++                if (is_s(V_P + d)) a_.fmov_s(31, x1);
++                else a_.fcvt_sd(31, x1);
++                a_.zip1_2s(30, 30, 31);
++            }
++        }
++        if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, kT0);
++        a_.ldrw(kT1, xc_, offsetof(gc_ctx, gqr) + 4 * q);
++        if (leaf_) a_.movx(kScrI[3], a64::LR);
++        load_import(kScrI[2], load ? (w ? I_DEQUANTIZE1 : I_DEQUANTIZE2) : (w ? I_QUANTIZE1 : I_QUANTIZE2));
++        a_.blr(kScrI[2]);
++        if (leaf_) a_.movx(a64::LR, kScrI[3]);
++        if (load) {
++            const bool second = analyzing_ || info_[k_].after.has_f(V_P + d);
++            if (second) {
++                if (w) a_.fmov_imm_s(31, 0x70);
++                else a_.dup_s1(31, 30);
++                if (!pairs_) a_.fcvt_ds(31, 31);
++            }
++            if (second && !w && !pairs_) a_.fcvt_ds(30, 30);
++            set_f(V_F + d, 30);
++            if (second) set_f(V_P + d, 31);
++        }
++        jmp(cont);
++    });
++    if (!hardware && !analyzing_) return;
++    cold([=] {
++        k_ = k;
++        iscr_ = fscr_ = 0;
++        bind(slow);
++        address();
+         if (update) set_i(V_R + a, kT0);
+         VSet keep = keep_set();
+         if (!load) {
+             unsigned x0 = rf_d(V_F + d, 30);
+             a_.fmov(30, x0);
+             if (!w) {
+-                unsigned x1 = rf(V_P + d, 31);
++                unsigned x1 = rf_d(V_P + d, 31);
+                 a_.fmov(31, x1);
+             }
+             int io = new_label();
+@@ -3296,9 +3420,10 @@ void Compiler::emit_psq(Insn i, Op op) {
+         a_.movz(3, q);
+         if (load) {
+             call_import(I_PSQ_L);
+-            if (w || !info_[k_].after.has_f(V_P + d)) a_.fcvt_sd(30, 0);
++            if (pairs_ || w || !info_[k_].after.has_f(V_P + d)) a_.fcvt_sd(30, 0);
+             else a_.fmov(30, 0);
+-            a_.fmov(31, 1);
++            if (pairs_) a_.fcvt_sd(31, 1);
++            else a_.fmov(31, 1);
+             restore(keep);
+             set_f(V_F + d, 30);
+             if (analyzing_ || info_[k_].after.has_f(V_P + d)) set_f(V_P + d, 31);
+@@ -3582,7 +3707,8 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
+         cf(V_F + d, r);
+         if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
+             unsigned p = wf(V_P + d, 30);
+-            a_.fcvt_ds(p, r);
++            if (pairs_) a_.fmov_s(p, r);
++            else a_.fcvt_ds(p, r);
+             cf(V_P + d, p);
+         }
+     };
+@@ -3666,6 +3792,15 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
+     case Op::fmsubs:
+     case Op::fnmadds:
+     case Op::fnmsubs: {
++        // Rounds once, as the console does. Through binary64 a result next to a tie could be rounded twice.
++        if (is_s(a) && is_s(b) && is_s(c)) {
++            unsigned x = A_s(), y = B_s(), z = C_s(), r = dst();
++            if (op == Op::fmadds || op == Op::fnmadds) a_.fmadd_s(r, x, z, y);
++            else a_.fnmsub_s(r, x, z, y);
++            if (op == Op::fnmadds || op == Op::fnmsubs) a_.fneg_s(r, r);
++            single_done_s(r);
++            break;
++        }
+         unsigned x = A_d(), y = B_d(), z = C_d(), r = dst();
+         switch (op) {
+         case Op::fmadds: a_.fmadd(31, x, z, y); break;
+@@ -3868,6 +4003,41 @@ void Compiler::emit_ps(Insn i, Op op) {
+     unsigned d = i.rd(), a = i.ra(), b = i.rb(), c = i.rc();
+     enum Kind { ADD, SUB, MUL, DIV, MADD, MSUB, NMADD, NMSUB, RES, RSQRTE, SEL, COPY_RS, NEG, ABS, NABS, COPY };
+     auto exact = [](Kind k) { return k == NEG || k == ABS || k == NABS || k == COPY; };
++    auto lane_s = [&](unsigned out, Kind kind, unsigned xa, unsigned xb, unsigned xc) {
++        switch (kind) {
++        case ADD: a_.fadd_s(out, xa, xb); break;
++        case SUB: a_.fsub_s(out, xa, xb); break;
++        case MUL: a_.fmul_s(out, xa, xc); break;
++        case DIV: a_.fdiv_s(out, xa, xb); break;
++        case MADD: a_.fmadd_s(out, xa, xc, xb); break;
++        case MSUB: a_.fnmsub_s(out, xa, xc, xb); break;
++        case NMADD:
++            a_.fmadd_s(out, xa, xc, xb);
++            a_.fneg_s(out, out);
++            break;
++        case NMSUB:
++            a_.fnmsub_s(out, xa, xc, xb);
++            a_.fneg_s(out, out);
++            break;
++        case RES:
++            a_.fmov_imm_s(28, 0x70);
++            a_.fdiv_s(out, 28, xb);
++            break;
++        case RSQRTE: break; // two roundings, so in binary64
++        case SEL:
++            a_.fcmp_zero_s(xa);
++            a_.fcsel_s(out, xc, xb, a64::GE);
++            break;
++        case COPY_RS:
++        case COPY: a_.fmov_s(out, xb); break;
++        case NEG: a_.fneg_s(out, xb); break;
++        case ABS: a_.fabs_s(out, xb); break;
++        case NABS:
++            a_.fabs_s(out, xb);
++            a_.fneg_s(out, out);
++            break;
++        }
++    };
+     auto lane = [&](unsigned out, Kind kind, unsigned xa, unsigned xb, unsigned xc) {
+         switch (kind) {
+         case ADD: a_.fadd(out, xa, xb); break;
+@@ -3897,7 +4067,7 @@ void Compiler::emit_ps(Insn i, Op op) {
+             a_.fcmp_zero(xa);
+             a_.fcsel(out, xc, xb, a64::GE);
+             break;
+-        case COPY_RS:
++        case COPY_RS: break;
+         case COPY: a_.fmov(out, xb); break;
+         case NEG: a_.fneg(out, xb); break;
+         case ABS: a_.fabs(out, xb); break;
+@@ -3906,7 +4076,7 @@ void Compiler::emit_ps(Insn i, Op op) {
+             a_.fneg(out, out);
+             break;
+         }
+-        if (!exact(kind)) a_.fcvt_sd(out, out);
++        if (!exact(kind)) a_.fcvt_sd(out, kind == COPY_RS ? xb : out);
+     };
+     auto uses_a = [](Kind k) {
+         return k != RES && k != RSQRTE && k != COPY_RS && k != COPY && k != NEG && k != ABS && k != NABS;
+@@ -3916,25 +4086,39 @@ void Compiler::emit_ps(Insn i, Op op) {
+     struct Lane {
+         Kind kind;
+         unsigned va, vb, vc;
++        bool reads(unsigned v, bool a, bool b, bool c) const { return (a && va == v) || (b && vb == v) || (c && vc == v); }
+     };
++    // Results are binary32, except those of exact operations on a binary64.
+     auto run = [&](Lane l0, Lane l1) {
+         auto one = [&](unsigned out, Lane l) {
+-            unsigned xa = uses_a(l.kind) ? rf_d(l.va, 28) : 28;
+-            unsigned xb = uses_b(l.kind) ? rf_d(l.vb, 29) : 29;
+-            unsigned xc = uses_c(l.kind) ? rf_d(l.vc, 30) : 30;
+-            lane(out, l.kind, xa, xb, xc);
++            const bool ua = uses_a(l.kind), ub = uses_b(l.kind), uc = uses_c(l.kind);
++            const bool narrow = l.kind != RSQRTE && (!ua || is_s(l.va)) && (!ub || is_s(l.vb)) && (!uc || is_s(l.vc));
++            auto in = [&](bool used, unsigned v, unsigned scratch) {
++                return !used ? scratch : narrow ? rf(v, scratch) : rf_d(v, scratch);
++            };
++            const unsigned xa = in(ua, l.va, 28), xb = in(ub, l.vb, 29), xc = in(uc, l.vc, 30);
++            if (narrow) lane_s(out, l.kind, xa, xb, xc);
++            else lane(out, l.kind, xa, xb, xc);
+         };
++        // Both lanes read before either writes: a use noted after a definition would not count as one.
++        for (const Lane& l : {l0, l1}) {
++            if (!analyzing_) break;
++            if (uses_a(l.kind)) rf(l.va);
++            if (uses_b(l.kind)) rf(l.vb);
++            if (uses_c(l.kind)) rf(l.vc);
++        }
+         const bool need_p = analyzing_ || info_[k_].after.has_f(V_P + d);
+-        one(31, l0);
+-        if (need_p) one(30, l1);
+-        auto finish = [&](unsigned v, unsigned out, Kind k) {
+-            unsigned h = wf(v, static_cast<int>(out));
+-            if (exact(k)) a_.fmov(h, out);
+-            else a_.fcvt_ds(h, out);
+-            cf(v, h);
+-        };
+-        finish(V_F + d, 31, l0.kind);
+-        if (need_p) finish(V_P + d, 30, l1.kind);
++        // The second lane may still read the first one's destination.
++        const bool apart = need_p && l1.reads(V_F + d, uses_a(l1.kind), uses_b(l1.kind), uses_c(l1.kind));
++        const unsigned h0 = wf(V_F + d, 31), first = apart ? 31 : h0;
++        one(first, l0);
++        if (need_p) {
++            const unsigned h1 = wf(V_P + d, 30);
++            one(h1, l1);
++            cf(V_P + d, h1);
++        }
++        if (first != h0) a_.fmov(h0, first);
++        cf(V_F + d, h0);
+     };
+     unsigned fa = V_F + a, pa = V_P + a, fb = V_F + b, pb = V_P + b, fc = V_F + c, pc = V_P + c;
+     switch (op) {
+@@ -3968,8 +4152,14 @@ void Compiler::emit_ps(Insn i, Op op) {
+     case Op::ps_cmpu1:
+     case Op::ps_cmpo1: {
+         bool one = op == Op::ps_cmpu1 || op == Op::ps_cmpo1;
+-        unsigned x = rf_d(one ? pa : fa, 28), y = rf_d(one ? pb : fb, 29);
+-        a_.fcmp(x, y);
++        const unsigned va = one ? pa : fa, vb = one ? pb : fb;
++        if (is_s(va) && is_s(vb)) {
++            unsigned x = rf(va, 28), y = rf(vb, 29);
++            a_.fcmp_s(x, y);
++        } else {
++            unsigned x = rf_d(va, 28), y = rf_d(vb, 29);
++            a_.fcmp(x, y);
++        }
+         set_field_from_flags(i.crfd(), a64::MI, a64::GT, a64::EQ, true);
+         return;
+     }
+@@ -4531,8 +4721,23 @@ void Compiler::indirect_call(std::uint32_t pc, unsigned target_value) {
+     lr.add_i(V_LR);
+     flush(flush_here() | lr, true, pc + 4);
+     a_.mov(1, target_value);
+-    a_.movx(0, xc_);
+-    call_import(I_CALL);
++    if (opt_.zero_mem) {
++        // The function, if gc_hot has it, else gc_call. A branch of its own for each site is easier to predict than the one
++        // in gc_call.
++        constexpr unsigned call = offsetof(gc_hot_state, call), targets = offsetof(gc_hot_state, targets);
++        static_assert(sizeof(gc_target) == 16 && targets % 16 == 0 && targets <= 504);
++        a_.ubfx(kT0, 1, 2, GC_TARGET_BITS);
++        a_.addsub_reg(true, false, false, kT0, kXM, kT0, 4);
++        a_.ldstp(3, true, false, 2, kT1, kT0, kT0, targets);
++        a_.ldrx(0, kXM, call);
++        a_.cmp(kT1, 1);
++        a_.csel(kT0, kT0, 0, a64::EQ, true);
++        a_.movx(0, xc_);
++        a_.blr(kT0);
++    } else {
++        a_.movx(0, xc_);
++        call_import(I_CALL);
++    }
+     reload_external();
+     widen_after_call();
+ }
+@@ -4549,17 +4754,10 @@ void Compiler::emit_switch(std::uint32_t pc) {
+     unsigned tv = ri(V_CTR);
+     if (analyzing_) return;
+     if (!cases.empty()) {
+-        std::uint32_t need_s = 0;
+-        for (auto c : cases) {
+-            const VSet& clive = info_[static_cast<std::size_t>((c - f_.start) / 4)].live_in;
+-            for (unsigned f = 0; f < 32; ++f)
+-                if (rep_out_[k_][f] == REP_S && clive.has_f(V_F + f)) need_s |= 1u << f;
+-        }
+-        for (unsigned f = 0; f < 32; ++f)
+-            if ((need_s >> f) & 1) {
+-                widen_home(f);
+-                widened_ |= 1u << f;
+-            }
++        VSet live;
++        for (auto c : cases) live |= info_[static_cast<std::size_t>((c - f_.start) / 4)].live_in;
++        for (unsigned v = 0; v < NF; ++v)
++            if (rep_out_[k_][v] == REP_S && live.has_f(v)) widen_now(v);
+         std::uint32_t lo = cases.front(), hi = cases.back();
+         std::uint32_t count = (hi - lo) / 4 + 1;
+         if (cases.size() <= 4 || count > 16 * cases.size() + 64) {
+@@ -4613,11 +4811,8 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+     auto index = [&](std::uint32_t t) { return static_cast<int>((t - f_.start) / 4); };
+     auto widen_before_cond_call = [&] {
+         if (analyzing_ || !info_[k_].falls) return;
+-        for (unsigned f = 0; f < 32; ++f)
+-            if (rep_out_[k_][f] == REP_S && rep_in_[k_ + 1][f] == REP_D) {
+-                widen_home(f);
+-                widened_ |= 1u << f;
+-            }
++        for (unsigned v = 0; v < NF; ++v)
++            if (rep_out_[k_][v] == REP_S && rep_in_[k_ + 1][v] == REP_D) widen_now(v);
+     };
+     VSet r1;
+     r1.add_i(V_R + 1);
+@@ -4670,23 +4865,20 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+                 const VSet& tlive = info_[ti].live_in;
+                 for (unsigned n = 0; n < 32; ++n)
+                     if (pend_[n] && tlive.has_i(V_R + n)) resolve(n);
+-                std::uint32_t need_t = 0;
++                std::uint64_t need_t = 0;
+                 bool can_before = !info_[k_].falls;
+-                for (unsigned f = 0; f < 32; ++f)
+-                    if (rep_out_[k_][f] == REP_S && rep_in_[ti][f] == REP_D) need_t |= 1u << f;
++                for (unsigned v = 0; v < NF; ++v)
++                    if (rep_out_[k_][v] == REP_S && rep_in_[ti][v] == REP_D) need_t |= std::uint64_t{1} << v;
+                 if (need_t && !can_before) {
+                     can_before = true;
+-                    for (unsigned f = 0; f < 32; ++f)
+-                        if (((need_t >> f) & 1) && rep_in_[k_ + 1][f] == REP_S) can_before = false;
++                    for (unsigned v = 0; v < NF; ++v)
++                        if (((need_t >> v) & 1) && rep_in_[k_ + 1][v] == REP_S) can_before = false;
+                 }
+                 if (!need_t) {
+                     branch_if(true, bo, bi, true, guest_label(target));
+                 } else if (can_before) {
+-                    for (unsigned f = 0; f < 32; ++f)
+-                        if ((need_t >> f) & 1) {
+-                            widen_home(f);
+-                            widened_ |= 1u << f;
+-                        }
++                    for (unsigned v = 0; v < NF; ++v)
++                        if ((need_t >> v) & 1) widen_now(v);
+                     branch_if(true, bo, bi, true, guest_label(target));
+                 } else {
+                     int skip = new_label();
+@@ -4737,7 +4929,7 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+             unsigned t = ri(V_CTR);
+             indirect_call(pc, t);
+         } else {
+-            const std::uint32_t saved_w = widened_;
++            const std::uint64_t saved_w = widened_;
+             branch_if(false, bo, bi, false, skip);
+             emit_switch(pc);
+             widened_ = saved_w;
+@@ -5128,7 +5320,7 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          unsigned ea = ea_x(a, b, false);
          int skip = new_label();
          a_.logic_imm(false, 0, kT0, ea, ~31u);
@@ -1116,7 +2225,7 @@ index 90d1a0f..af166cc 100644
          if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, kT0);
          if (opt_.zero_mem && !analyzing_) refs_.push_back({a_.pos(), a64::kHostRef});
          a_.ldstp(3, false, false, 2, a64::ZR, a64::ZR, kT0, 0);
-@@ -5154,9 +5162,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -5154,9 +5346,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          flush(flush_here());
          a_.movx(0, xc_);
          a_.mov32(1, pc);
@@ -1130,7 +2239,18 @@ index 90d1a0f..af166cc 100644
          return;
      case Op::tw:
      case Op::twi: emit_trap(pc, i, op); return;
-@@ -5677,6 +5687,10 @@ bool Compiler::finish() {
+@@ -5520,8 +5714,8 @@ void Compiler::generate() {
+         if (!dead && !keeps_pending(ops_[k], insns_[k])) resolve_all();
+         if (!dead) emit_insn(pcs_[k], insns_[k], ops_[k]);
+         if (in.falls) {
+-            for (unsigned f = 0; f < 32; ++f)
+-                if (rep_out_[k][f] == REP_S && rep_in_[k + 1][f] == REP_D && !((widened_ >> f) & 1)) widen_home(f);
++            for (unsigned v = 0; v < NF; ++v)
++                if (rep_out_[k][v] == REP_S && rep_in_[k + 1][v] == REP_D && !widened(v)) widen_home(v);
+         }
+         track(k);
+     }
+@@ -5677,6 +5871,10 @@ bool Compiler::finish() {
              a_.emit(0);
          }
      }
@@ -1141,7 +2261,7 @@ index 90d1a0f..af166cc 100644
      for (auto& fx : fixes_) {
          int target = label_pos_[static_cast<std::size_t>(fx.label)];
          if (target < 0) throw std::runtime_error("unbound label");
-@@ -6237,6 +6251,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6237,6 +6435,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
          import_index[kImportNames[i]] = i;
          imports.push_back(kImportNames[i]);
      }
@@ -1149,7 +2269,7 @@ index 90d1a0f..af166cc 100644
      std::vector<gcbe_reloc> relocs;
      for (auto off : adapters.hot_slots) relocs.push_back({off, I_HOT});
      stats = Stats{};
-@@ -6268,6 +6283,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6268,6 +6467,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              function_error(functions[n], e, error);
              return false;
          }
@@ -1160,7 +2280,7 @@ index 90d1a0f..af166cc 100644
          for (auto word : fc.entries) {
              if (!branch(word + 1, stubs[n].first) || !branch(word + 3, stubs[n].second)) return false;
          }
-@@ -6314,6 +6333,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6314,6 +6517,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              return false;
          }
      }
@@ -1193,6 +2313,57 @@ index 7919ebb..b157333 100644
  };
  
  struct Stats {
+diff --git a/recompiler/a64_sched.cpp b/recompiler/a64_sched.cpp
+index cf62feb..2373ad4 100644
+--- a/recompiler/a64_sched.cpp
++++ b/recompiler/a64_sched.cpp
+@@ -380,7 +380,7 @@ Info decode(std::uint32_t w, bool zero_mem) {
+         d.rv = vx(rn) | (((w >> 30) & 1) ? vx(rd) : 0u);
+         d.wv = vx(rd);
+         fp(U_FPALU, 6);
+-    } else if ((w & 0xFFE0FC00u) == 0x4EC03800u) { // ZIP1 (2D)
++    } else if ((w & 0xFFE0FC00u) == 0x4EC03800u || (w & 0xFFE0FC00u) == 0x0E803800u) { // ZIP1 (2D, 2S)
+         fsimd(0);
+         fsimd(5);
+         fsimd(16);
+diff --git a/recompiler/emit.cpp b/recompiler/emit.cpp
+index 581237a..aa21d63 100644
+--- a/recompiler/emit.cpp
++++ b/recompiler/emit.cpp
+@@ -591,10 +591,10 @@ void Emitter::emit_fp(std::uint32_t pc, Insn i, Op op) {
+     case Op::fadds: single(A + " + " + B); break;
+     case Op::fmuls: single(A + " * " + C); break;
+     case Op::fres: single("1.0 / " + B); break;
+-    case Op::fmadds: single("fma(" + A + ", " + C + ", " + B + ")"); break;
+-    case Op::fmsubs: single("fma(" + A + ", " + C + ", -" + B + ")"); break;
+-    case Op::fnmadds: single("gc_fnma(" + A + ", " + C + ", " + B + ")"); break;
+-    case Op::fnmsubs: single("gc_fnma(" + A + ", " + C + ", -" + B + ")"); break;
++    case Op::fmadds: single("gc_fmas(" + A + ", " + C + ", " + B + ")"); break;
++    case Op::fmsubs: single("gc_fmas(" + A + ", " + C + ", -" + B + ")"); break;
++    case Op::fnmadds: single("gc_fnmas(" + A + ", " + C + ", " + B + ")"); break;
++    case Op::fnmsubs: single("gc_fnmas(" + A + ", " + C + ", -" + B + ")"); break;
+     case Op::fdiv: dbl(A + " / " + B); break;
+     case Op::fsub: dbl(A + " - " + B); break;
+     case Op::fadd: dbl(A + " + " + B); break;
+@@ -662,12 +662,12 @@ void Emitter::emit_ps(Insn i, Op op) {
+     case Op::ps_sub: lanes("a0 - b0", "a1 - b1"); break;
+     case Op::ps_mul: lanes("a0 * c0", "a1 * c1"); break;
+     case Op::ps_div: lanes("a0 / b0", "a1 / b1"); break;
+-    case Op::ps_madd: lanes("fma(a0, c0, b0)", "fma(a1, c1, b1)"); break;
+-    case Op::ps_msub: lanes("fma(a0, c0, -b0)", "fma(a1, c1, -b1)"); break;
+-    case Op::ps_nmadd: lanes("gc_fnma(a0, c0, b0)", "gc_fnma(a1, c1, b1)"); break;
+-    case Op::ps_nmsub: lanes("gc_fnma(a0, c0, -b0)", "gc_fnma(a1, c1, -b1)"); break;
+-    case Op::ps_madds0: lanes("fma(a0, c0, b0)", "fma(a1, c0, b1)"); break;
+-    case Op::ps_madds1: lanes("fma(a0, c1, b0)", "fma(a1, c1, b1)"); break;
++    case Op::ps_madd: lanes("gc_fmas(a0, c0, b0)", "gc_fmas(a1, c1, b1)"); break;
++    case Op::ps_msub: lanes("gc_fmas(a0, c0, -b0)", "gc_fmas(a1, c1, -b1)"); break;
++    case Op::ps_nmadd: lanes("gc_fnmas(a0, c0, b0)", "gc_fnmas(a1, c1, b1)"); break;
++    case Op::ps_nmsub: lanes("gc_fnmas(a0, c0, -b0)", "gc_fnmas(a1, c1, -b1)"); break;
++    case Op::ps_madds0: lanes("gc_fmas(a0, c0, b0)", "gc_fmas(a1, c0, b1)"); break;
++    case Op::ps_madds1: lanes("gc_fmas(a0, c1, b0)", "gc_fmas(a1, c1, b1)"); break;
+     case Op::ps_muls0: lanes("a0 * c0", "a1 * c0"); break;
+     case Op::ps_muls1: lanes("a0 * c1", "a1 * c1"); break;
+     case Op::ps_sum0: lanes("a0 + b1", "c1"); break;
 diff --git a/recompiler/gcbe_main.cpp b/recompiler/gcbe_main.cpp
 index 9047d89..cf02079 100644
 --- a/recompiler/gcbe_main.cpp
@@ -1234,10 +2405,10 @@ index 336d40f..35919f4 100644
      src/wii/boot.cpp
 diff --git a/runtime/include/gcrt/auto_skip.hpp b/runtime/include/gcrt/auto_skip.hpp
 new file mode 100644
-index 0000000..0ad077f
+index 0000000..5e25ed7
 --- /dev/null
 +++ b/runtime/include/gcrt/auto_skip.hpp
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,255 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1246,10 +2417,11 @@ index 0000000..0ad077f
 +
 +namespace gcrt {
 +
-+// Leaves out the drawing of some frames while drawing keeps the game below its own pace, so that the game itself keeps
-+// its speed. Skipping can't help a game whose own code is too slow, so it starts only while the game waits for the GX
-+// thread, and stays only where the game gains enough from it. A game's pace is one frame in 1, 2 or 3 fields: the
-+// fastest it has held.
++// Leaves out the drawing of some frames where drawing slows the game itself down, to give the game its speed back. It
++// takes as few frames as that needs, never brings the pictures shown below 30 a second, or noticeably below what they
++// were, and leaves a game alone that is a little slow, or that its own code holds up: skipping doesn't help there.
++//
++// A game's pace is one frame in 1, 2 or 3 fields: the fastest it has held. Times are in fields per frame.
 +class AutoSkip {
 +public:
 +    // `skipped` frames in every `of` aren't drawn.
@@ -1259,9 +2431,11 @@ index 0000000..0ad077f
 +    };
 +    struct Input {
 +        std::uint64_t now_ns = 0, field_ns = 16683350;
-+        std::uint64_t frames = 0;     // display copies
-+        std::uint64_t waited_ns = 0;  // by the game's thread for the GX thread
-+        std::uint64_t new_copies = 0; // GxStats::new_copies: skipping a frame would lose such a copy
++        std::uint64_t frames = 0, drawn = 0;    // display copies
++        std::uint64_t waited_ns = 0;            // by the game's thread for the GX thread
++        std::uint64_t idle_ns = 0;              // by the game's thread for anything else
++        std::uint64_t gx_ns = 0, gl_ns = 0;     // the GX thread's and the GL thread's own time
++        std::uint64_t new_copies = 0;           // GxStats::new_copies: skipping a frame would lose such a copy
 +    };
 +
 +    // Guest thread, at every retrace. True when the pattern changed.
@@ -1272,112 +2446,221 @@ index 0000000..0ad077f
 +        }
 +        if (in.frames != frames_) {
 +            frames_ = in.frames;
++            drawn_ = in.drawn;
 +            frame_at_ = in.now_ns;
 +        }
-+        const std::uint64_t span = frame_at_ - begin_.now_ns;
 +        if (begin_.now_ns && in.now_ns - begin_.now_ns < kWindowNs) return false;
-+        const Input since = begin_;
-+        const std::uint64_t until = frame_at_;
-+        begin_ = in;
-+        begin_.now_ns = until;
++        const Input since = std::exchange(begin_, in);
++        const std::uint64_t until = begin_.now_ns = frame_at_;
 +        begin_.frames = frames_;
++        begin_.drawn = drawn_;
 +        // No frames for so long: loading, or the first call.
 +        if (!since.now_ns || until <= since.now_ns || in.now_ns - since.now_ns > 2 * kWindowNs) {
 +            begin_.now_ns = in.now_ns;
++            slow_ = 0;
 +            return false;
 +        }
-+        const double rate = (frames_ - since.frames) * double(in.field_ns) / double(span);
-+        const double waited = double(in.waited_ns - since.waited_ns) / double(span);
++        const double frames = double(frames_ - since.frames), drawn = double(drawn_ - since.drawn);
++        const auto per_frame = [&](std::uint64_t to, std::uint64_t from) {
++            return double(to - from) / double(in.field_ns) / frames;
++        };
++        Window w;
++        w.time = per_frame(until, since.now_ns);
++        w.waited = std::min(1.0, per_frame(in.waited_ns, since.waited_ns) / w.time);
++        w.idle = per_frame(in.idle_ns, since.idle_ns);
++        w.pictures = drawn / frames / w.time;
++        const double skipped = 1 - drawn / frames;
++        if (skipped < 0.9) {
++            w.gx = per_frame(in.gx_ns, since.gx_ns) / (1 - skipped * (1 - kSkippedCost));
++            w.gl = per_frame(in.gl_ns, since.gl_ns) / (1 - skipped);
++        }
++        fewest_ = kFewest * double(in.field_ns) / 1e9;
 +        const unsigned before = level_;
-+        const bool copies_repeat = in.now_ns - copies_at_ > kCopiesNs;
-+        window(rate, waited, copies_repeat);
++        window(w, in.now_ns - copies_at_ > kCopiesNs);
 +        return level_ != before;
 +    }
 +    Pattern pattern() const { return kPatterns[level_]; }
 +    unsigned pace() const { return pace_; } // fields per frame; 0 while unknown
 +
++    // Of the latest change. Speeds are shares of the game's full speed, pictures are per field.
++    struct Report {
++        const char* why = "";
++        double speed_before = 0, speed = 0, pictures_before = 0, pictures = 0, waited = 0;
++        double seconds = 0; // that it skipped
++    };
++    const Report& report() const { return report_; }
++
 +private:
 +    static constexpr std::uint64_t kWindowNs = 500000000, kCopiesNs = 5000000000;
-+    static constexpr Pattern kPatterns[] = {{0, 1}, {1, 4}, {1, 3}, {1, 2}, {2, 3}};
-+    static constexpr unsigned kLevels = 5, kFirstHold = 4, kMostHold = 16, kLongestBar = 64, kSteady = 10;
-+    static constexpr double kSlow = 0.9, kOnPace = 0.94, kWaits = 0.06;
++    static constexpr double kWindow = 0.5;
++    static constexpr Pattern kPatterns[] = {{0, 1}, {1, 4}, {1, 3}, {2, 5}, {1, 2}, {3, 5}, {2, 3}};
++    static constexpr unsigned kLevels = 7;
++    static constexpr double kSlow = 0.7;         // starts below this share of full speed
++    static constexpr double kEnough = 0.8;       // and ends where the game would reach this without
++    static constexpr double kFull = 0.95;        // good enough while skipping
++    static constexpr double kWorth = 1.25;       // the least gain
++    static constexpr double kFewest = 29;        // pictures a second
++    static constexpr double kSkippedCost = 0.2;  // for the GX thread, which still reads a skipped frame's commands
++    static constexpr double kWaits = 0.04;       // drawing is what holds the game up
++    static constexpr unsigned kStart = 2, kCalm = 4, kMostCalm = 32, kEase = 12, kMostEase = 48, kBar = 40,
++                              kLongestBar = 1280, kSteady = 10;
 +
-+    // Two frames skipped in a row only where a frame is one field.
-+    unsigned most() const { return pace_ == 1 ? kLevels - 1 : kLevels - 2; }
++    struct Window {
++        double time = 1;     // of a frame
++        double waited = 0;   // share of it that the game waited for drawing
++        double idle = 0;     // and for something else
++        double pictures = 0; // per field
++        double gx = 0, gl = 0; // of a frame that is drawn
++    };
 +
-+    // rate: frames per field. waited: share of the time.
-+    void window(double rate, double waited, bool copies_repeat) {
-+        learn_pace(rate);
++    double drawing(unsigned level) const {
++        const double s = kPatterns[level].share();
++        return std::max(gx_ * (1 - s * (1 - kSkippedCost)), gl_ * (1 - s));
++    }
++    double expected(unsigned level) const { return std::max({double(pace_), own_, scale_ * drawing(level)}); }
++    double fewest(double before) const { return std::min(fewest_, 0.87 * before); }
++    // The least skipping that gives the game its speed, or else what gains the most. 0 where it isn't worth it.
++    unsigned wanted() const {
++        const double now = expected(0), least = fewest(1 / now);
++        unsigned best = 0;
++        double time = now / kWorth;
++        for (unsigned level = 1; level < kLevels; ++level) {
++            const double t = expected(level);
++            if ((1 - kPatterns[level].share()) / t < least) continue;
++            if (t < time) best = level, time = t * 0.97;
++            if (best && t <= std::max(pace_ / kFull, own_ * 1.03)) break;
++        }
++        return best;
++    }
++
++    void window(const Window& w, bool copies_repeat) {
++        learn_pace(w);
 +        if (!pace_) return;
-+        const double speed = rate * pace_; // 1: its own pace
-+        if (level_ && !copies_repeat) {
-+            level_ = trial_from_ = 0;
++        const double speed = pace_ / w.time;
++        const bool held_up = w.waited > kWaits;
++        if (since_stop_ < kMostCalm) ++since_stop_;
++        else calm_needed_ = kCalm;
++        if (barred_left_) --barred_left_;
++        if (!level_) {
++            own_ = w.time * (1 - w.waited);
++            gx_ = w.gx, gl_ = w.gl;
++            scale_ = w.time / std::max(1e-3, drawing(0));
++            // A steady 30 may be what the game wants; learn_pace decides that first.
++            slow_ = speed < kSlow && held_up && !steady_ && copies_repeat && !barred_left_ && wanted() ? slow_ + 1 : 0;
++            if (slow_ < kStart) return;
++            before_ = w;
++            skipped_ = calm_ = more_ = less_ = ease_ = 0;
++            trial_from_ = 0;
++            most_ = kLevels - 1;
++            ease_needed_ = kEase;
++            proved_ = false;
++            tell("the game is too slow", w);
++            set(wanted());
 +            return;
 +        }
++        ++skipped_;
++        if (!copies_repeat) return stop("the game makes a picture only once", w);
 +        if (settling_) {
 +            --settling_;
 +            return;
 +        }
-+        if (hold_) --hold_;
-+        if (barred_left_) --barred_left_;
-+        if (trial_from_) { // one level less, on trial
++        if (!proved_) {
++            const bool good = before_.time / w.time >= 1.12 && w.pictures >= fewest(before_.pictures) - 0.02;
++            if (!good && !doubted_) {
++                doubted_ = true;
++                return;
++            }
++            if (!good) {
++                barred_left_ = barred_;
++                barred_ = std::min(2 * barred_, kLongestBar);
++                return stop("it doesn't help here", w);
++            }
++            proved_ = true;
++            barred_ = kBar;
++        }
++        own_ = w.time * (1 - w.waited);
++        gx_ = (gx_ + w.gx) / 2, gl_ = (gl_ + w.gl) / 2;
++        // How much longer drawing takes than the threads work. The game no longer waits for it: at most this.
++        if (!held_up) scale_ = std::min(scale_, w.time / std::max(1e-3, drawing(level_)));
++        const unsigned want = wanted();
++        if (trial_from_) { // on trial with less, or with more
 +            const unsigned from = std::exchange(trial_from_, 0u);
-+            if (speed < kOnPace) {
-+                set(from);
-+                calm_ = std::min(2 * calm_, kMostHold);
-+                hold_ = calm_;
-+                return;
++            const bool less = from > level_;
++            if (less ? speed < 0.93 : speed < 1.05 * trial_speed_) {
++                if (less) ease_needed_ = std::min(2 * ease_needed_, kMostEase);
++                else most_ = from;
++                return set(from);
 +            }
-+            hold_ = 1;
++            if (less) ease_needed_ = kEase / 2;
 +        }
-+        if (speed >= kOnPace) {
-+            if (!level_) {
-+                if (!hold_) calm_ = kFirstHold;
-+                if (!barred_left_) barred_ = kFirstHold;
-+                return;
-+            }
-+            if (hold_) return;
++        const double without = pace_ / expected(0);
++        calm_ = !want || without >= kEnough ? calm_ + 1 : 0;
++        if (calm_ >= (without > kFull ? 2 : calm_needed_)) return stop("the game keeps its speed without", w);
++        less_ = want && want < level_ ? less_ + 1 : 0;
++        if (less_ >= 4) {
++            most_ = kLevels - 1;
++            return set(want);
++        }
++        const bool room = level_ < most_ && (1 - kPatterns[level_ + 1].share()) / pace_ >= fewest(1 / expected(0));
++        more_ = held_up && speed < 0.93 && room ? more_ + 1 : 0;
++        if (more_ >= 2) {
 +            trial_from_ = level_;
-+            set(level_ - 1);
-+            return;
++            trial_speed_ = speed;
++            return set(level_ + 1);
 +        }
-+        // Worth it: the game speeds up by at least half the share of pictures it gives up.
-+        if (level_ && rate < base_ * (1 + kPatterns[level_].share() / 2)) {
-+            set(0);
-+            barred_ = std::min(2 * barred_, kLongestBar);
-+            barred_left_ = barred_;
-+            return;
-+        }
-+        if (!level_) {
-+            if (barred_left_ || speed >= kSlow || waited < kWaits || !copies_repeat) return;
-+            base_ = rate;
-+            hold_ = calm_;
-+            set(speed < 0.6 ? 3 : speed < 0.75 ? 2 : 1);
-+            return;
-+        }
-+        if (level_ < most()) set(level_ + 1);
++        // The graphics chip's part of the drawing time doesn't show in the threads: try a little less now and then.
++        ease_ = speed >= 0.97 && !held_up ? ease_ + 1 : 0;
++        if (ease_ < ease_needed_) return;
++        if (level_ == 1) return stop("the game keeps its speed without", w);
++        trial_from_ = level_;
++        set(level_ - 1);
 +    }
 +    void set(unsigned level) {
-+        level_ = std::min(level, most());
++        level_ = level;
 +        settling_ = 1;
++        doubted_ = false;
++        more_ = less_ = ease_ = 0;
 +    }
-+    void learn_pace(double rate) {
++    void stop(const char* why, const Window& w) {
++        tell(why, w);
++        // Back again so soon: wait longer the next time.
++        calm_needed_ = since_stop_ < kMostCalm ? std::min(2 * calm_needed_, kMostCalm) : kCalm;
++        since_stop_ = 0;
++        set(0);
++        slow_ = 0;
++    }
++    void tell(const char* why, const Window& w) {
++        report_ = {why,        pace_ / before_.time, pace_ / w.time,      before_.pictures,
++                   w.pictures, w.waited,             skipped_ * kWindow};
++    }
++    void learn_pace(const Window& w) {
++        const double rate = 1 / w.time;
 +        unsigned held = 0;
 +        for (unsigned p = 1; p <= 3 && !held; ++p)
 +            if (rate * p > 0.96) held = p;
++        // Faster than 30 or 20 a second can only be a slow 60 or 30.
++        if (held > 1 && rate * held > 1.12) --held;
 +        const bool twice = held && held == std::exchange(held_, held);
 +        if (twice && (!pace_ || held < pace_)) pace_ = held;
-+        // A steady 30 or 20 a second, although nothing is skipped, is the game's own choice.
-+        steady_ = !level_ && held > pace_ && abs(rate * held - 1) < 0.02 ? steady_ + 1 : 0;
-+        if (pace_ && steady_ == kSteady) pace_ = held;
++        // A steady 30 or 20 a second, although nothing is skipped, is the game's own choice, unless it only ever waits for
++        // drawing; at once where it sat out a field.
++        const double off = rate * held - 1;
++        const bool steady =
++            !level_ && held > pace_ && off < 0.02 && off > -0.02 && (w.idle > 0.3 || w.waited < kWaits);
++        steady_ = steady ? steady_ + (w.idle > 0.95 ? kSteady / 2 : 1) : 0;
++        if (pace_ && steady_ >= kSteady) pace_ = held;
 +    }
-+    static double abs(double v) { return v < 0 ? -v : v; }
 +
 +    Input begin_;
-+    std::uint64_t frames_ = 0, frame_at_ = 0, copies_ = 0, copies_at_ = 0;
-+    unsigned level_ = 0, pace_ = 0, held_ = 0, steady_ = 0;
-+    unsigned settling_ = 0, hold_ = 0, trial_from_ = 0, calm_ = kFirstHold, barred_ = kFirstHold, barred_left_ = 0;
-+    double base_ = 0;
++    std::uint64_t frames_ = 0, drawn_ = 0, frame_at_ = 0, copies_ = 0, copies_at_ = 0;
++    unsigned level_ = 0, pace_ = 0, held_ = 0, steady_ = 0, slow_ = 0;
++    unsigned settling_ = 0, trial_from_ = 0, calm_ = 0, calm_needed_ = kCalm, since_stop_ = kMostCalm, more_ = 0,
++             less_ = 0, ease_ = 0, ease_needed_ = kEase, barred_ = kBar, barred_left_ = 0, skipped_ = 0,
++             most_ = kLevels - 1;
++    bool proved_ = false, doubted_ = false;
++    double own_ = 0, gx_ = 0, gl_ = 0, scale_ = 1, fewest_ = 0, trial_speed_ = 0;
++    Window before_;
++    Report report_;
 +};
 +
 +} // namespace gcrt
@@ -1398,14 +2681,15 @@ index 0000000..fed805c
 +
 +} // namespace gcrt
 diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
-index 547d13f..22ed53a 100644
+index 547d13f..c9fd218 100644
 --- a/runtime/include/gcrt/devices.hpp
 +++ b/runtime/include/gcrt/devices.hpp
-@@ -51,6 +51,7 @@ void memory_cards_flush();
+@@ -51,6 +51,8 @@ void memory_cards_flush();
  // Returns the frames queued before these, or -1 when nothing plays them.
  using AudioSink = std::function<int(const std::int16_t* stereo, std::size_t frames, unsigned rate)>;
  void dsp_init(AudioSink);
 +void dsp_state(std::string& text); // adds the registers, for machine_state
++void cpu_state(std::string& text); // likewise: segment and special registers
  struct AudioClock {
      std::uint64_t block_late_ns;
      int correction_ppm;
@@ -1529,10 +2813,32 @@ index 9e45a84..a465f25 100644
      std::uint32_t t = read32(kActiveQueueHead);
      for (int n = 0; n < kMaxThreads && in_ram(t, kSize); ++n, t = read32(t + kActiveNext))
 diff --git a/runtime/include/gcrt/recomp.h b/runtime/include/gcrt/recomp.h
-index f35a31e..69892d6 100644
+index f35a31e..cdb81d4 100644
 --- a/runtime/include/gcrt/recomp.h
 +++ b/runtime/include/gcrt/recomp.h
-@@ -165,8 +165,8 @@ void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value);
+@@ -50,11 +50,21 @@ typedef struct gc_gather {
+     uint8_t bytes[GC_GATHER_BATCH + GC_GATHER_RUN];
+     uint32_t fill; /* below GC_GATHER_BATCH between stores */
+ } gc_gather;
++/* Where indirect calls went, by bits 2-12 of the address: gc_call's function table has the entries for a few hundred hot
++   targets spread over megabytes, where they miss the cache and the TLB. */
++#define GC_TARGET_BITS 11u
++typedef struct gc_target {
++    uint64_t address;
++    gc_func func;
++} gc_target;
+ /* Translated code reaches it through one register; the gather bytes must come first. */
+ typedef struct gc_hot_state {
+     gc_gather gp;
+     uint32_t msr;
+     uint64_t steps, step_deadline;
++    void (*call)(gc_ctx*, uint32_t target); /* gc_call */
++    uint64_t unused;                        /* no target crosses a cache line */
++    gc_target targets[1u << GC_TARGET_BITS];
+ } gc_hot_state;
+ extern gc_hot_state gc_hot;
+ #define gc_gp gc_hot.gp
+@@ -165,8 +175,8 @@ void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value);
  #endif
  
  /* Hardware registers (0xCC000000, a Wii's 0xCD000000) and the EFB (0xC8000000) are the only mapped addresses with
@@ -1543,8 +2849,34 @@ index f35a31e..69892d6 100644
  
  void gc_gather_burst(void);
  /* Bytes past a completed burst open the next one. */
+@@ -272,6 +282,25 @@ static inline double gc_fneg(double x) {
+ }
+ static inline double gc_fnma(double a, double c, double b) { return gc_fneg(__builtin_fma(a, c, b)); }
+ 
++/* A multiply-add for a binary32 result. The console rounds it once. Going through binary64 rounds twice, which changes the
++   last bit when the first rounding ends on a tie. The backend still does so for operands it doesn't know to be binary32, so
++   the differential test asks for both. */
++#ifdef GC_TEST_FUSED_SINGLE
++#ifdef __cplusplus
++extern "C"
++#endif
++    extern int gc_fused_single;
++#define GC_FUSED_SINGLE gc_fused_single
++#else
++#define GC_FUSED_SINGLE 1
++#endif
++static inline double gc_fmas(double a, double c, double b) {
++    if (GC_FUSED_SINGLE && a == (float)a && c == (float)c && b == (float)b)
++        return __builtin_fmaf((float)a, (float)c, (float)b);
++    return __builtin_fma(a, c, b);
++}
++static inline double gc_fnmas(double a, double c, double b) { return gc_fneg(gc_fmas(a, c, b)); }
++
+ #define LD32(ea) gc_ld32(M, (ea))
+ #define LD16(ea) gc_ld16(M, (ea))
+ #define LDS16(ea) ((uint32_t)(int32_t)(int16_t)gc_ld16(M, (ea)))
 diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
-index 7602cc9..1e6d05f 100644
+index 7602cc9..5014c5e 100644
 --- a/runtime/include/gcrt/runtime.hpp
 +++ b/runtime/include/gcrt/runtime.hpp
 @@ -13,6 +13,7 @@ namespace gcrt {
@@ -1555,7 +2887,16 @@ index 7602cc9..1e6d05f 100644
  // Wii: mapped at 0x90000000 (cached) and 0xD0000000 (uncached).
  constexpr std::uint32_t kMem2Size = 64u * 1024 * 1024;
  constexpr std::uint32_t kMem2Physical = 0x10000000u;
-@@ -69,6 +70,11 @@ void advance_virtual_time(std::uint64_t to_ns);
+@@ -59,6 +60,8 @@ inline void write8(std::uint32_t va, std::uint32_t v) { gc_st8(gc_mem, va, v); }
+ std::uint8_t* aram();
+ 
+ [[noreturn]] void fatal(const char* format, ...);
++// Called before the process ends, from fatal or from a signal handler, on whatever thread it is. It must not allocate.
++extern std::atomic<void (*)(const char* what)> crash_hook;
+ void log(const char* format, ...);
+ extern int verbosity;
+ 
+@@ -69,6 +72,11 @@ void advance_virtual_time(std::uint64_t to_ns);
  void set_virtual_deadline(std::uint64_t when_ns);
  std::uint64_t timebase();
  void set_timebase(std::uint64_t);
@@ -1567,14 +2908,15 @@ index 7602cc9..1e6d05f 100644
  std::uint64_t ns_to_ticks(std::uint64_t);
  std::uint64_t ticks_to_ns(std::uint64_t);
  // fn runs on the guest thread, at a safepoint at or after the given time.
-@@ -78,6 +84,10 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
+@@ -78,6 +86,11 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
  void cancel(EventId);
  // Guest thread; true if any ran.
  bool run_due_events();
 +// For a game that no longer shows pictures: what the hardware and each guest thread wait for (guest thread).
 +void log_stuck();
-+// The registers at the last safepoint and the state of the interrupts and the DSP, for a report (guest thread).
-+std::string machine_state();
++// The registers and the state of the interrupts and the DSP, for a report: at the last safepoint, or after a crash those of
++// the running thread as it left them. Guest thread, unless the program is about to end.
++std::string machine_state(bool crashed = false);
  // Blocks the guest until the next event or a wakeup, at most max_ns.
  void wait_for_event(std::uint64_t max_ns);
  // Any thread.
@@ -1663,10 +3005,47 @@ index 0000000..fd4e813
 +#endif
 +} // namespace gcrt
 diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
-index f579155..054e1db 100644
+index f579155..40db945 100644
 --- a/runtime/src/cpu.cpp
 +++ b/runtime/src/cpu.cpp
-@@ -40,6 +40,8 @@ void log(const char* format, ...) {
+@@ -1,5 +1,6 @@
+ #include <atomic>
+ #include "gcrt/runtime.hpp"
++#include "gcrt/sampler.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -10,7 +11,7 @@
+ #include <ctime>
+ #include <sys/mman.h>
+ 
+-alignas(64) gc_hot_state gc_hot = {{}, 0x00002032u, 0, ~0ull}; // MSR: FP, IR, DR, RI
++alignas(64) gc_hot_state gc_hot = {{}, 0x00002032u, 0, ~0ull, gc_call, 0, {}}; // MSR: FP, IR, DR, RI
+ uint32_t gc_sr[16];
+ volatile uint32_t gc_attn = 0;
+ 
+@@ -26,20 +27,26 @@ void log(const char* format, ...) {
+     std::fflush(stdout);
+ }
+ 
++std::atomic<void (*)(const char* what)> crash_hook{nullptr};
++
+ [[noreturn]] void fatal(const char* format, ...) {
++    char text[600];
+     va_list args;
+     va_start(args, format);
+-    std::fprintf(stderr, "gcrt: fatal: ");
+-    std::vfprintf(stderr, format, args);
+-    std::fprintf(stderr, "\n");
++    std::vsnprintf(text, sizeof text, format, args);
+     va_end(args);
++    std::fprintf(stderr, "gcrt: fatal: %s\n", text);
++    log_guest_stack("fatal");
+     std::fflush(nullptr);
++    if (auto* hook = crash_hook.load()) hook(text);
+     std::abort();
+ }
+ 
  namespace {
  enum Spr : std::uint32_t {
      SPR_DEC = 22,
@@ -1675,7 +3054,7 @@ index f579155..054e1db 100644
      SPR_TBL = 268,
      SPR_TBU = 269,
      SPR_TBL_WRITE = 284,
-@@ -57,6 +59,7 @@ constexpr std::uint32_t kDmaTrigger = 0x2, kDmaLoad = 0x10;
+@@ -57,6 +64,7 @@ constexpr std::uint32_t kDmaTrigger = 0x2, kDmaLoad = 0x10;
  std::uint32_t sprs[1024];
  std::uint64_t tb_offset = 0; // timebase = ticks(now) + offset
  std::uint64_t dec_written_tb = 0;
@@ -1683,7 +3062,25 @@ index f579155..054e1db 100644
  std::uint32_t dec_value = 0xFFFFFFFFu;
  bool dec_armed = false;
  EventId dec_event = 0;
-@@ -113,6 +116,26 @@ std::uint64_t ticks_to_ns(std::uint64_t t) {
+@@ -66,13 +74,10 @@ bool dec_fired = false;
+ gc_func* table = nullptr;
+ std::size_t table_size = 0, table_bytes = 0;
+ std::uint32_t table_base = 0;
+-// In front of the table, whose entries for a few hundred hot targets are spread over megabytes and miss the
+-// cache and the TLB.
+-struct Recent {
+-    std::uint32_t address;
+-    gc_func func;
+-};
+-Recent recent[2048];
++void forget_targets() {
++    std::memset(gc_hot.targets, 0, sizeof gc_hot.targets);
++    gc_hot.targets[0].address = 4; // belongs elsewhere, so that a call to address 0 finds nothing here
++}
+ std::function<void()> module_sync;
+ } // namespace
+ 
+@@ -113,6 +118,26 @@ std::uint64_t ticks_to_ns(std::uint64_t t) {
  std::uint64_t timebase() { return ns_to_ticks(now_ns()) + tb_offset; }
  void set_timebase(std::uint64_t value) { tb_offset = value - ns_to_ticks(now_ns()); }
  
@@ -1710,7 +3107,26 @@ index f579155..054e1db 100644
  namespace {
  std::atomic<gc_ctx*> attention_context{nullptr};
  }
-@@ -183,7 +206,9 @@ void cpu_init(const Program& program) {
+@@ -134,6 +159,18 @@ void set_attention_context(gc_ctx* c) {
+ }
+ 
+ std::uint32_t& spr(std::uint32_t n) { return sprs[n & 1023]; }
++void cpu_state(std::string& text) {
++    char line[32];
++    for (unsigned n = 0; n < 16; ++n) {
++        std::snprintf(line, sizeof line, "sr%u %08x\n", n, gc_sr[n]);
++        text += line;
++    }
++    for (unsigned n = 0; n < std::size(sprs); ++n) {
++        if (!sprs[n]) continue;
++        std::snprintf(line, sizeof line, "spr%u %08x\n", n, sprs[n]);
++        text += line;
++    }
++}
+ 
+ bool decrementer_pending() { return dec_fired; }
+ void clear_decrementer() { dec_fired = false; }
+@@ -183,7 +220,9 @@ void cpu_init(const Program& program) {
      sprs[SPR_PVR] = 0x00083214;  // Gekko
      sprs[SPR_HID0] = 0x0011C464; // as the IPL leaves it: caches and BHT enabled
      sprs[SPR_HID2] = 0xE0000000; // LSQE, WPE, PSE
@@ -1721,7 +3137,32 @@ index f579155..054e1db 100644
      std::uint32_t lo = 0x80000000u, hi = 0x80000000u + kRamSize;
      for (unsigned i = 0; i < program.count; ++i) {
          lo = std::min(lo, program.functions[i].start);
-@@ -277,12 +302,25 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
+@@ -206,13 +245,13 @@ void register_functions(const gc_func_entry* functions, unsigned count) {
+             fatal("function %08x outside the function table", functions[i].start);
+         table[index] = functions[i].func;
+     }
+-    std::memset(recent, 0, sizeof recent);
++    forget_targets();
+ }
+ 
+ void unregister_functions(std::uint32_t start, std::uint32_t end) {
+     for (std::uint32_t a = start & ~3u; a < end; a += 4)
+         if (std::uint32_t index = (a - table_base) / 4; index < table_size) table[index] = nullptr;
+-    std::memset(recent, 0, sizeof recent);
++    forget_targets();
+ }
+ 
+ void set_module_sync(std::function<void()> sync) { module_sync = std::move(sync); }
+@@ -230,7 +269,7 @@ static void modules_changed() {
+ }
+ 
+ gc_func lookup(std::uint32_t address) {
+-    Recent& r = recent[(address >> 2) % std::size(recent)];
++    gc_target& r = gc_hot.targets[(address >> 2) % std::size(gc_hot.targets)];
+     if (r.address == address && r.func) return r.func;
+     std::uint32_t index = (address - table_base) / 4;
+     if ((address & 3) || index >= table_size) return nullptr;
+@@ -277,12 +316,25 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
          c->gqr[0] = value;
          return;
      case SPR_DEC: write_dec(value); return;
@@ -1749,7 +3190,7 @@ index f579155..054e1db 100644
      default: sprs[n & 1023] = value; return;
      }
  }
-@@ -303,7 +341,30 @@ void gc_sc(gc_ctx*) {}
+@@ -303,7 +355,30 @@ void gc_sc(gc_ctx*) {}
  void hle_OSNotifyLink(gc_ctx*) { modules_changed(); }
  void hle_OSNotifyUnlink(gc_ctx*) { modules_changed(); }
  
@@ -1795,10 +3236,26 @@ index 7e374ce..0915ea0 100644
      if (!disc) return false;
      try {
 diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
-index e2c2474..11bc559 100644
+index e2c2474..9d717ef 100644
 --- a/runtime/src/dsp.cpp
 +++ b/runtime/src/dsp.cpp
-@@ -166,8 +166,14 @@ struct ModelDsp {
+@@ -96,6 +96,7 @@ struct ModelDsp {
+     starlet::dsp::Host* out = nullptr;
+     bool booted = false, running = false;
+     bool loaded_code = false;
++    unsigned resets = 0;
+     std::vector<std::uint32_t> boot_mails;
+     std::unique_ptr<Microcode> ucode;
+ 
+@@ -108,6 +109,7 @@ struct ModelDsp {
+         booted = false;
+         boot_mails.clear();
+         ucode = nullptr;
++        ++resets;
+     }
+     void control(std::uint16_t v, bool halted_before, bool halted, bool load) {
+         if (v & CR_RES) reset();
+@@ -166,8 +168,14 @@ struct ModelDsp {
          recorder.microcode(hash, iram_mmem, iram_length, static_cast<std::uint16_t>(init_vector));
          mail_thread = std::this_thread::get_id();
          ucode = starlet::dsp::create_microcode(hash, *out, model_options());
@@ -1815,7 +3272,7 @@ index e2c2474..11bc559 100644
          if (ucode) ucode->start();
      }
  };
-@@ -372,6 +378,7 @@ struct DspInterface final : Device {
+@@ -372,6 +380,7 @@ struct DspInterface final : Device {
          ai_window = now;
          ai_low = INT64_MAX;
      }
@@ -1823,7 +3280,7 @@ index e2c2474..11bc559 100644
      void start_ai() {
          stop_ai();
          ai_due = ai_window = now_ns();
-@@ -397,6 +404,7 @@ struct DspInterface final : Device {
+@@ -397,6 +406,7 @@ struct DspInterface final : Device {
              const std::uint8_t* p = phys(address);
              for (std::uint32_t i = 0; i < frames * 2; ++i)
                  samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
@@ -1831,7 +3288,7 @@ index e2c2474..11bc559 100644
              steer(now, sink(samples.data(), frames, rate()));
          }
          // The DMA runs on while the guest is late. The blocks it owes follow at up to twice the rate, which leaves the
-@@ -408,6 +416,9 @@ struct DspInterface final : Device {
+@@ -408,6 +418,9 @@ struct DspInterface final : Device {
          ai_period = std::max(ai_due, now + length / 2) - now;
          ai_event = schedule_at(now + ai_period, [this] {
              ai_event = 0;
@@ -1841,7 +3298,63 @@ index e2c2474..11bc559 100644
              regs[5] |= CR_AIDINT;
              interrupts_changed();
              if (regs[0x36 / 2] & 0x8000) play_block();
-@@ -529,6 +540,17 @@ void dsp_finish() {
+@@ -420,8 +433,11 @@ DspInterface dsp;
+ struct Api final : starlet::dsp::Host {
+     void send_mail(std::uint32_t mail, bool interrupt) override {
+         if (std::this_thread::get_id() != mail_thread && mail_thread != std::thread::id()) {
+-            // From a render thread (later JASystem, Wii AX); the mailbox belongs to the guest's.
+-            schedule_at(now_ns(), [this, mail, interrupt] { send_mail(mail, interrupt); });
++            // From a render thread (later JASystem, AX); the mailbox belongs to the guest's. A reset, which ends that
++            // thread first, drops it.
++            schedule_at(now_ns(), [this, mail, interrupt, resets = dsp.model.resets] {
++                if (resets == dsp.model.resets) send_mail(mail, interrupt);
++            });
+             wake_guest();
+             return;
+         }
+@@ -477,16 +493,22 @@ struct AudioInterface final : Device {
+     std::uint32_t scnt_base = 0;
+     std::uint64_t scnt_since = 0;
+     const char* name() const override { return "AI"; }
+-    unsigned stream_rate() const { return (dsp.ai_cr & AI_AFR) ? 48000 : 32000; }
+-    std::uint32_t counter() const {
++    // The sample clock runs on whatever is written here, and the counter counts its ticks. AIInit needs that: it changes the
++    // rate and measures how long the next tick takes until it likes the answer. If the clock started anew each time,
++    // a slow host would give the same wrong answer without end.
++    std::uint64_t ticks(std::uint64_t ns) const {
++        const unsigned rate = (dsp.ai_cr & AI_AFR) ? 48000 : 32000;
++        return ns / 1000000000ull * rate + ns % 1000000000ull * rate / 1000000000ull;
++    }
++    std::uint32_t counter(std::uint64_t now) const {
+         if (!(dsp.ai_cr & AI_PSTAT)) return scnt_base;
+-        return scnt_base + static_cast<std::uint32_t>((now_ns() - scnt_since) * stream_rate() / 1000000000ull);
++        return scnt_base + static_cast<std::uint32_t>(ticks(now) - ticks(scnt_since));
+     }
+     std::uint32_t read32(std::uint32_t o) override {
+         switch (o) {
+         case 0x00: return dsp.ai_cr;
+         case 0x04: return dsp.ai_vr;
+-        case 0x08: note_time_poll(); return counter();
++        case 0x08: note_time_poll(); return counter(now_ns());
+         case 0x0C: return dsp.ai_it;
+         default: return 0;
+         }
+@@ -498,11 +520,12 @@ struct AudioInterface final : Device {
+     void write32(std::uint32_t o, std::uint32_t v) override {
+         switch (o) {
+         case 0x00: {
+-            std::uint32_t current = counter();
++            const std::uint64_t now = now_ns();
++            const std::uint32_t current = counter(now);
+             std::uint32_t status = (dsp.ai_cr & AI_AIINT) & ~(v & AI_AIINT); // cleared by writing one
+             dsp.ai_cr = status | (v & ~(AI_AIINT | AI_SCRESET));
+             scnt_base = (v & AI_SCRESET) ? 0 : current;
+-            if (v & AI_PSTAT) scnt_since = now_ns();
++            scnt_since = now;
+             interrupts_changed();
+             break;
+         }
+@@ -529,6 +552,17 @@ void dsp_finish() {
      recorder.close();
  }
  
@@ -2615,10 +4128,86 @@ index feba461..b393933 100644
      d->write32(o, v);
  }
 diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
-index 65c63d0..4144c5d 100644
+index 65c63d0..b616309 100644
 --- a/runtime/src/memory.cpp
 +++ b/runtime/src/memory.cpp
-@@ -158,6 +158,11 @@ bool memory_init() {
+@@ -40,6 +40,9 @@ std::atomic<std::uint64_t>* page_generation = nullptr;
+ std::uint8_t* page_streak = nullptr;
+ std::uint64_t* page_last_written = nullptr;
+ std::uint64_t* page_untracked_until = nullptr;
++// Games rarely write through the uncached mirror. While tracking it stays read-only, except for the pages here, so that
++// protecting a page and a write to it change the cached mirror alone.
++bool* page_uncached_open = nullptr;
+ std::uint64_t queries = 0;
+ constexpr std::uint8_t kVolatileStreak = 3;
+ constexpr std::uint64_t kVolatileWindow = 2048, kVolatileQueries = 65536;
+@@ -56,7 +59,7 @@ void unlock() { tracking_lock.clear(std::memory_order_release); }
+ std::atomic<std::uint64_t> fault_count{0};
+ 
+ struct Region {
+-    std::uint32_t mirrors[2];
++    std::uint32_t mirrors[2]; // cached, uncached
+     std::size_t first, pages;
+ };
+ Region regions[2];
+@@ -76,29 +79,45 @@ bool page_range(std::uint32_t physical, std::uint32_t size, std::size_t& first,
+     return true;
+ }
+ // The pages must lie in one region.
+-void protect(std::size_t page, bool read_only, std::size_t pages = 1) {
++void set_access(std::size_t page, int mirror, bool read_only, std::size_t pages = 1) {
+     const Region& region = page < mem1_pages ? regions[0] : regions[1];
+-    for (std::uint32_t mirror : region.mirrors)
+-        mprotect(host(mirror) + (page - region.first) * page_size, pages * page_size,
+-                 read_only ? PROT_READ : PROT_READ | PROT_WRITE);
++    mprotect(host(region.mirrors[mirror]) + (page - region.first) * page_size, pages * page_size,
++             read_only ? PROT_READ : PROT_READ | PROT_WRITE);
++}
++void protect(std::size_t page, std::size_t pages) {
++    set_access(page, 0, true, pages);
++    for (const std::size_t end = page + pages; page < end; ++page) {
++        std::size_t open = 0;
++        while (page + open < end && page_uncached_open[page + open]) page_uncached_open[page + open++] = false;
++        if (open) set_access(page, 1, true, open);
++        page += open;
++    }
++}
++void written(std::size_t page) {
++    page_state[page] = kWritten;
++    set_access(page, 0, false);
+ }
+ void on_fault(int signal, siginfo_t* info, void* context) {
+     const auto at = reinterpret_cast<std::uintptr_t>(info->si_addr), base = reinterpret_cast<std::uintptr_t>(gc_mem);
+     if (tracking && at >= base) {
+         for (const Region& region : regions)
+-            for (std::uint64_t mirror : region.mirrors) {
+-                const std::uint64_t offset = at - base;
+-                if (!region.pages || offset < mirror || offset >= mirror + region.pages * page_size) continue;
+-                const std::size_t page = region.first + (offset - mirror) / page_size;
++            for (int mirror : {0, 1}) {
++                const std::uint64_t offset = at - base, start = region.mirrors[mirror];
++                if (!region.pages || offset < start || offset >= start + region.pages * page_size) continue;
++                const std::size_t page = region.first + (offset - start) / page_size;
+                 lock();
+                 const std::uint8_t state = page_state[page].load();
++                const bool open = mirror && !page_uncached_open[page];
+                 if (state == kProtected) {
+-                    page_state[page] = kWritten;
+-                    protect(page, false);
++                    written(page);
+                     fault_count.fetch_add(1, std::memory_order_relaxed);
+                 }
++                if (open) {
++                    page_uncached_open[page] = true;
++                    set_access(page, 1, false);
++                }
+                 unlock();
+-                if (state != kWritable) return;
++                if (state != kWritable || open) return;
+             }
+     }
+     const struct sigaction& previous = signal == SIGBUS ? previous_bus : previous_segv;
+@@ -158,6 +177,11 @@ bool memory_init() {
          if (p == MAP_FAILED) return false;
      }
      close(fd);
@@ -2630,8 +4219,51 @@ index 65c63d0..4144c5d 100644
      if (wii()) {
          fd = shared_memory(kMem2Size);
          if (fd < 0) return false;
+@@ -187,12 +211,15 @@ void ram_tracking_enable() {
+     page_streak = new std::uint8_t[page_count]();
+     page_last_written = new std::uint64_t[page_count]();
+     page_untracked_until = new std::uint64_t[page_count]();
++    page_uncached_open = new bool[page_count]();
+     struct sigaction action{};
+     action.sa_sigaction = on_fault;
+     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+     sigaction(SIGSEGV, &action, &previous_segv);
+     sigaction(SIGBUS, &action, &previous_bus);
+     tracking = true;
++    for (const Region& region : regions)
++        if (region.pages) set_access(region.first, 1, true, region.pages);
+ }
+ 
+ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
+@@ -228,12 +255,12 @@ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
+             page_generation[page] = next_generation++;
+         }
+         if (run_pages && (state == kProtected || state == kUntracked)) {
+-            protect(run, true, run_pages);
++            protect(run, run_pages);
+             run_pages = 0;
+         }
+         newest = std::max<std::uint64_t>(newest, page_generation[page]);
+     }
+-    if (run_pages) protect(run, true, run_pages);
++    if (run_pages) protect(run, run_pages);
+     unlock();
+     return untracked ? 0 : newest;
+ }
+@@ -245,10 +272,7 @@ void ram_will_write(std::uint32_t physical, std::uint32_t size) {
+     if (!tracking || !size || !page_range(physical, size, first, last)) return;
+     lock();
+     for (std::size_t page = first; page <= last; ++page)
+-        if (page_state[page] == kProtected) {
+-            page_state[page] = kWritten;
+-            protect(page, false);
+-        }
++        if (page_state[page] == kProtected) written(page);
+     unlock();
+ }
+ 
 diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
-index b515460..4d6ff00 100644
+index b515460..14fe425 100644
 --- a/runtime/src/os.cpp
 +++ b/runtime/src/os.cpp
 @@ -11,6 +11,7 @@
@@ -2642,13 +4274,25 @@ index b515460..4d6ff00 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -316,6 +317,43 @@ void load_jump(gc_ctx* c) {
+@@ -247,7 +248,10 @@ __attribute__((noinline)) void deliver(gc_ctx* c, std::uint32_t exception) {
+ }
+ 
+ bool deliver_pending(gc_ctx* c) {
+-    if (!(gc_msr & MSR_EE) || !interrupt_check.exchange(false, std::memory_order_acq_rel)) return false;
++    // Games switch interrupts on thousands of times a frame, nearly always with nothing to deliver.
++    if (!(gc_msr & MSR_EE) || !interrupt_check.load(std::memory_order_relaxed) ||
++        !interrupt_check.exchange(false, std::memory_order_acq_rel))
++        return false;
+     bool any = false;
+     for (int guard = 0;; ++guard) {
+         if (guard == 16 || !(gc_msr & MSR_EE)) {
+@@ -316,6 +320,44 @@ void load_jump(gc_ctx* c) {
  gc_ctx* current_context() { return &current->regs; }
  std::uint64_t fiber_count() { return fibers; }
  
 +const gc_ctx* safepoint_context = nullptr; // for machine_state
 +
-+std::string machine_state() {
++std::string machine_state(bool crashed) {
 +    std::string text;
 +    const auto add = [&](const char* format, auto... values) {
 +        char line[160];
@@ -2656,12 +4300,13 @@ index b515460..4d6ff00 100644
 +        text += line;
 +    };
 +    add("msr %08x\ncause %08x\nmask %08x\n", gc_msr, pi_cause(), pi_mask());
-+    if (const gc_ctx* c = safepoint_context) {
++    if (const gc_ctx* c = crashed ? current_context() : safepoint_context) {
 +        for (unsigned n = 0; n < 32; ++n) add("r%u %08x\n", n, c->r[n]);
 +        for (unsigned n = 0; n < 32; ++n) add("f%u %.17g %.17g\n", n, c->f[n], c->ps1[n]);
 +        for (unsigned n = 0; n < 8; ++n) add("gqr%u %08x\n", n, c->gqr[n]);
 +        add("cr %08x\nlr %08x\nctr %08x\n", pack_cr(c), c->lr, c->ctr);
 +    }
++    cpu_state(text);
 +    dsp_state(text);
 +    return text;
 +}
@@ -2686,7 +4331,7 @@ index b515460..4d6ff00 100644
  bool fiber_stack_range(std::uintptr_t& low, std::uintptr_t& high) {
      if (!current || !current->stack) return false;
      low = reinterpret_cast<std::uintptr_t>(current->stack);
-@@ -483,6 +521,7 @@ void hle_gclongjmp(gc_ctx* c) {
+@@ -483,6 +525,7 @@ void hle_gclongjmp(gc_ctx* c) {
  void hle_Nop(gc_ctx*) {}
  
  __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
@@ -2694,7 +4339,7 @@ index b515460..4d6ff00 100644
      gc_attn = 0;
      c->attn = 0;
      run_events();
-@@ -490,6 +529,7 @@ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
+@@ -490,6 +533,7 @@ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
  }
  
  __attribute__((noinline)) void gc_spin(gc_ctx* c) {
@@ -2703,7 +4348,7 @@ index b515460..4d6ff00 100644
      c->attn = 0;
      gx_flush();
 diff --git a/runtime/src/sampler.cpp b/runtime/src/sampler.cpp
-index 3729dd5..f47d959 100644
+index 3729dd5..b08ce69 100644
 --- a/runtime/src/sampler.cpp
 +++ b/runtime/src/sampler.cpp
 @@ -274,6 +274,15 @@ void fault(int signal, siginfo_t* info, void* context) {
@@ -2722,8 +4367,19 @@ index 3729dd5..f47d959 100644
      }
      if (const char* d = std::getenv("GCRT_HEAP_DUMP")) {
          if (gc_ctx* c = current_context()) {
+@@ -323,6 +332,10 @@ void fault(int signal, siginfo_t* info, void* context) {
+         else std::snprintf(line, sizeof line, "  host %p\n", frames[i]);
+         write(2, line, std::strlen(line));
+     }
++    if (auto* hook = crash_hook.load()) {
++        std::snprintf(line, sizeof line, "signal %d at %p", signal, info->si_addr);
++        hook(line);
++    }
+     std::signal(signal, SIG_DFL);
+     raise(signal);
+ }
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5f0d452..8b3069f 100644
+index 5f0d452..54fdbf0 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -17,6 +17,14 @@ add_test(NAME gx_lifetime COMMAND gc-gx-lifetime-test)
@@ -2760,7 +4416,18 @@ index 5f0d452..8b3069f 100644
  add_executable(gc-vi-slip-test vi_slip_run.cpp)
  target_link_libraries(gc-vi-slip-test PRIVATE gcrt)
  add_test(NAME vi_slip COMMAND gc-vi-slip-test)
-@@ -87,3 +107,6 @@ if(Python3_Interpreter_FOUND)
+@@ -34,6 +54,10 @@ add_executable(gc-dsp-poll-test dsp_poll_run.cpp)
+ target_link_libraries(gc-dsp-poll-test PRIVATE gcrt)
+ add_test(NAME dsp_poll COMMAND gc-dsp-poll-test)
+ 
++add_executable(gc-ax-thread-test ax_thread_run.cpp)
++target_link_libraries(gc-ax-thread-test PRIVATE gcrt)
++add_test(NAME ax_thread COMMAND gc-ax-thread-test)
++
+ add_executable(gc-ai-dma-test ai_dma_run.cpp)
+ target_link_libraries(gc-ai-dma-test PRIVATE gcrt)
+ add_test(NAME ai_dma COMMAND gc-ai-dma-test)
+@@ -87,3 +111,6 @@ if(Python3_Interpreter_FOUND)
      add_test(NAME compare_runs COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/compare_runs_test.py"
          "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compare_runs.py")
  endif()
@@ -2768,10 +4435,17 @@ index 5f0d452..8b3069f 100644
 +target_link_libraries(gc-auto-skip-test PRIVATE gcrt)
 +add_test(NAME auto_skip COMMAND gc-auto-skip-test)
 diff --git a/tests/ai_dma_run.cpp b/tests/ai_dma_run.cpp
-index f1e22d8..cd66b25 100644
+index f1e22d8..5c9ccac 100644
 --- a/tests/ai_dma_run.cpp
 +++ b/tests/ai_dma_run.cpp
-@@ -14,7 +14,7 @@ constexpr std::uint32_t kBlocks = 12, kBlockFrames = kBlocks * 32 / 4;
+@@ -1,4 +1,5 @@
+-// The audio DMA delivers the sample rate over time even when the guest takes its interrupts late.
++// The audio DMA delivers the sample rate over time even when the guest takes its interrupts late. The sample counter
++// runs on through writes to its control register.
+ #include "gcrt/devices.hpp"
+ #include "gcrt/io.hpp"
+ #include "gcrt/runtime.hpp"
+@@ -14,7 +15,7 @@ constexpr std::uint32_t kBlocks = 12, kBlockFrames = kBlocks * 32 / 4;
  constexpr double kBlockMs = kBlockFrames / 32.0;
  
  unsigned failures = 0;
@@ -2780,7 +4454,70 @@ index f1e22d8..cd66b25 100644
  
  void check(bool ok, const char* what, double got) {
      if (ok) return;
-@@ -104,8 +104,9 @@ int main() {
+@@ -100,12 +101,72 @@ double missing(double deaf_ms, int times) {
+ }
+ } // namespace
+ 
++constexpr std::uint32_t kAiCounter = 0xCC006C08u, kAiPlay = 0x1, kAi48kHzStream = 0x2, kAiCounterReset = 0x20;
++double access_us = 0;
++void access() { // takes a quarter more or less
++    static std::uint32_t random = 1;
++    random = random * 1103515245u + 12345u;
++    pass(access_us * (0.75 + (random >> 16 & 0x7FFF) / 65536.0) / 1000);
++}
++std::uint32_t control() {
++    access();
++    return gcrt::read32(kAiControl);
++}
++void control(std::uint32_t value) {
++    access();
++    gcrt::write32(kAiControl, value);
++}
++void next_sample() {
++    const auto count = [] {
++        access();
++        return gcrt::read32(kAiCounter);
++    };
++    for (const std::uint32_t first = count(); count() == first;) pass(0.0001);
++}
++// As AIInit does: the time from one sample at 32 kHz to one at 48 kHz, until it is one of those it can use.
++unsigned rounds_of_ai_init() {
++    for (unsigned round = 1; round <= 1000; ++round) {
++        control(control() | kAiCounterReset);
++        control(control() & ~kAi48kHzStream);
++        control((control() & ~kAiPlay) | kAiPlay);
++        next_sample();
++        const std::uint64_t since = gcrt::now_ns();
++        control(control() | kAi48kHzStream);
++        control((control() & ~kAiPlay) | kAiPlay);
++        next_sample();
++        const double us = static_cast<double>(gcrt::now_ns() - since) / 1000;
++        control(control() & ~kAi48kHzStream);
++        control(control() & ~kAiPlay);
++        if (us < 28.524 || (us >= 34.524 && us < 39.024)) return round;
++    }
++    return 0;
++}
++void sample_counter() {
++    for (access_us = 0.05; access_us < 6; access_us *= 1.7) {
++        const unsigned rounds = rounds_of_ai_init();
++        check(rounds && rounds < 100, "AIInit measures the sample clock without end, us per access", access_us);
++    }
++    access_us = 0;
++    control(kAi32kHz | kAiCounterReset);
++    control(kAi32kHz | kAiPlay | kAi48kHzStream);
++    for (int n = 0; n < 100000; ++n) {
++        pass(0.01);
++        control(control());
++    }
++    const double counted = gcrt::read32(kAiCounter);
++    check(counted >= 47999 && counted <= 48001, "samples counted in a second with 100,000 writes", counted);
++    control(kAi32kHz);
++    pass(5);
++    check(gcrt::read32(kAiCounter) == counted, "samples counted while the counter stands still", gcrt::read32(kAiCounter));
++}
++
+ int main() {
      if (!gcrt::memory_init()) return 1;
      gcrt::io_init();
      gcrt::virtual_time = true;
@@ -2791,7 +4528,15 @@ index f1e22d8..cd66b25 100644
          ++blocks;
          play();
          queued += static_cast<double>(count) / 32.0;
-@@ -142,6 +143,25 @@ int main() {
+@@ -115,6 +176,7 @@ int main() {
+         device.queued += static_cast<double>(count);
+         return before;
+     });
++    sample_counter();
+     gcrt::write32(kAiControl, kAi32kHz);
+     gcrt::write16(kAiDmaStart, 0x0010);
+     gcrt::write16(kAiDmaStart + 2, 0);
+@@ -142,6 +204,25 @@ int main() {
      steering();
      check(blocks - interrupts <= 1, "blocks without an interrupt of their own",
            static_cast<double>(blocks - interrupts));
@@ -2819,17 +4564,18 @@ index f1e22d8..cd66b25 100644
  }
 diff --git a/tests/auto_skip_run.cpp b/tests/auto_skip_run.cpp
 new file mode 100644
-index 0000000..f4003c2
+index 0000000..a58959b
 --- /dev/null
 +++ b/tests/auto_skip_run.cpp
-@@ -0,0 +1,146 @@
-+// AutoSkip against made-up games: how long their own code and the drawing of a frame take.
+@@ -0,0 +1,231 @@
++// AutoSkip against made-up games: how long their own code, the GX thread and the GL thread take for a frame.
 +#include "gcrt/auto_skip.hpp"
 +
 +#include <algorithm>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
++#include <utility>
 +
 +namespace {
 +unsigned failures = 0;
@@ -2841,55 +4587,93 @@ index 0000000..f4003c2
 +}
 +
 +struct Game {
-+    double code = 8, drawn = 12, skipped = 1; // ms
-+    unsigned fields = 1;                      // the pace it keeps to
++    double code = 8, gx = 9, gl = 11, chip = 0; // ms; the graphics chip's time shows in no thread
++    double skipped = 0.15;                      // of the GX thread's time, for a frame that isn't drawn
++    unsigned fields = 1;                        // the pace it keeps to
 +    bool new_copies = false;
 +    bool in_step = false; // waits for its own frame's drawing instead of the frame before
++    double noise = 0;     // of each time
 +
 +    static constexpr double kField = 16.68335;
-+    double now = 1000, waited = 0, drawing_done = 0;
-+    std::uint64_t frames = 0, copies = 0;
-+    unsigned owed = 0, changes = 0, in_a_row = 0, most_in_a_row = 0;
++    double now = 1000, waited = 0, idle = 0, gx_busy = 0, gl_busy = 0;
++    double gx_done[4] = {}, gl_done[4] = {}, chip_done[4] = {}; // of the latest frames
++    std::uint64_t frames = 4, drawn = 0, copies = 0;
++    unsigned owed = 0, last = 0, changes = 0, in_a_row = 0, most_in_a_row = 0;
++    std::uint32_t random = 1;
 +    gcrt::AutoSkip skip;
 +
++    double vary(double ms) {
++        random = random * 1664525u + 1013904223u;
++        return ms * (1 + noise * (double(random >> 16) / 32768 - 1));
++    }
 +    struct Result {
 +        double rate, pictures;
++        unsigned changes;
 +    };
 +    Result play(double seconds) {
 +        const double start = now;
-+        const std::uint64_t first = frames;
-+        std::uint64_t pictures = 0;
++        const std::uint64_t first = frames, first_drawn = drawn;
++        const unsigned changes_before = changes;
 +        while (now - start < seconds * 1000) {
 +            const gcrt::AutoSkip::Pattern p = skip.pattern();
++            if (std::exchange(last, p.skipped << 8 | p.of) != (p.skipped << 8 | p.of)) owed = 0; // as DrawRate
 +            owed += p.skipped;
 +            const bool draw = owed < p.of;
 +            if (!draw) owed -= p.of;
 +            owed = p.skipped ? owed : 0;
 +            in_a_row = draw ? 0 : in_a_row + 1;
 +            most_in_a_row = std::max(most_in_a_row, in_a_row);
-+            const double graphics = draw ? drawn : skipped;
-+            const double before = drawing_done;
-+            drawing_done = std::max(drawing_done, now) + graphics;
-+            const double ready = std::max(now + code, in_step ? drawing_done : before);
++            const double own = vary(code), x = vary(draw ? gx : gx * skipped), l = draw ? vary(gl) : 0,
++                         c = draw ? vary(chip) : 0;
++            // The GX thread works while the game does, and waits while the GL thread is two frames behind.
++            const std::size_t n = std::size_t(frames);
++            const auto at_frame = [n](const double (&done)[4], unsigned back) { return done[(n - back) % 4]; };
++            const double gx_start = std::max({at_frame(gx_done, 1), now + own * 0.2, at_frame(gl_done, 2)});
++            gx_done[n % 4] = std::max(gx_start + x, now + own);
++            const double gl_start = std::max({at_frame(gl_done, 1), gx_start + x * 0.2, at_frame(chip_done, 1)});
++            gl_done[n % 4] = std::max(gl_start + l, gx_done[n % 4]);
++            chip_done[n % 4] = std::max(at_frame(chip_done, 1), gl_done[n % 4] - l * 0.5) + c;
++            gx_busy += x, gl_busy += l;
++            // In step: the game waits until its own frame is drawn.
++            const double done = std::max({gx_done[n % 4], gl_done[n % 4], chip_done[n % 4]});
++            const double ready = std::max(now + own, in_step ? done : at_frame(gx_done, 1));
 +            const double end = std::max(ready, now + fields * kField);
-+            waited += ready - now - code;
-+            for (double at = std::ceil(now / kField) * kField; at < end; at += kField) {
++            // In step with the retrace, as a game with two pictures in memory.
++            const double next = in_step ? std::ceil(end / kField - 1e-6) * kField : end;
++            waited += ready - now - own;
++            idle += next - ready;
++            for (double at = std::ceil(now / kField + 1e-6) * kField; at <= next; at += kField) {
 +                gcrt::AutoSkip::Input in;
 +                in.now_ns = std::uint64_t(at * 1e6);
 +                in.frames = frames;
++                in.drawn = drawn;
 +                in.waited_ns = std::uint64_t(waited * 1e6);
++                in.idle_ns = std::uint64_t(idle * 1e6);
++                in.gx_ns = std::uint64_t(gx_busy * 1e6);
++                in.gl_ns = std::uint64_t(gl_busy * 1e6);
 +                in.new_copies = copies;
-+                changes += skip.field(in);
++                if (!skip.field(in)) continue;
++                ++changes;
++                const auto& r = skip.report();
++                if (std::getenv("SHOW"))
++                    std::printf("  %7.1f s: %u in %u (%s; speed %.0f%% -> %.0f%%, pictures %.1f -> %.1f, waited %.0f%%, %.1f s)\n",
++                                at / 1000, skip.pattern().skipped, skip.pattern().of, r.why, 100 * r.speed_before,
++                                100 * r.speed, 60 * r.pictures_before, 60 * r.pictures, 100 * r.waited, r.seconds);
 +            }
-+            now = end;
++            now = next;
 +            ++frames;
++            drawn += draw;
 +            copies += new_copies && frames % 100 == 0;
-+            pictures += draw;
 +        }
 +        const double s = (now - start) / 1000;
-+        if (std::getenv("SHOW")) std::printf("%.1f a second, %.1f drawn, pattern %u in %u, pace %u, %u changes\n", (frames - first) / s, pictures / s, skip.pattern().skipped, skip.pattern().of, skip.pace(), changes);
-+        return {(frames - first) / s, pictures / s};
++        const Result r{(frames - first) / s, (drawn - first_drawn) / s, changes - changes_before};
++        if (std::getenv("SHOW"))
++            std::printf("code %.1f gx %.1f gl %.1f chip %.1f: %.1f a second, %.1f drawn, pattern %u in %u, pace %u, %u changes\n",
++                        code, gx, gl, chip, r.rate, r.pictures, skip.pattern().skipped, skip.pattern().of, skip.pace(),
++                        r.changes);
++        return r;
 +    }
++    void costs(double c, double x, double l, double g = 0) { code = c, gx = x, gl = l, chip = g; }
 +};
 +} // namespace
 +
@@ -2898,75 +4682,223 @@ index 0000000..f4003c2
 +        Game g;
 +        const auto r = g.play(60);
 +        check(!g.changes && r.rate > 59 && g.skip.pace() == 1, "a game on its pace draws everything");
-+        g.drawn = 20; // 50 a second
-+        g.play(5);
++        g.costs(8, 9, 20); // 50 a second
 +        auto slow = g.play(60);
-+        check(slow.rate > 56.5 && slow.pictures > 40, "drawing a little too slow: the game keeps its speed");
-+        g.drawn = 34; // 29 a second
++        check(!slow.changes && slow.pictures == slow.rate, "50 a second is left alone");
++        g.costs(8, 9, 23.5); // 42.5
++        slow = g.play(60);
++        check(!slow.changes && slow.pictures == slow.rate, "and 43");
++        g.costs(8, 12, 26); // 38
 +        g.play(5);
 +        slow = g.play(60);
-+        check(slow.rate > 56 && slow.pictures > 19 && g.most_in_a_row <= 2, "drawing twice too slow");
-+        g.drawn = 12;
-+        g.play(20);
-+        const auto after = g.play(20);
-+        check(after.pictures > 59, "every picture again once drawing is fast enough");
-+    }
-+    {
-+        Game g;
-+        g.play(3);
-+        g.drawn = 21;
++        check(slow.rate > 55 && slow.pictures > 34 && slow.changes < 8, "38: the game gets its speed, and loses few pictures");
++        g.costs(8, 12, 34); // 29
++        g.play(5);
++        slow = g.play(60);
++        check(slow.rate > 53 && slow.pictures > 26.5 && slow.changes < 8, "29: every other picture");
++        g.costs(8, 12, 50); // 20
++        g.play(5);
++        slow = g.play(60);
++        check(slow.rate > 50 && slow.pictures > 17 && g.most_in_a_row <= 2, "20: never more than two in a row");
++        g.costs(8, 9, 12);
 +        g.play(4);
-+        g.changes = 0;
-+        g.play(120);
-+        check(g.changes < 30, "the pattern is steady");
++        const auto after = g.play(20);
++        check(after.pictures > 59 && !after.changes, "every picture again soon after drawing is fast enough");
++        g.costs(8, 12, 34);
++        g.play(5);
++        g.costs(8, 9, 20);
++        g.play(8);
++        const auto decent = g.play(60);
++        check(!decent.changes && decent.pictures == decent.rate, "and where the game would run at 50 without");
 +    }
 +    {
 +        Game g;
 +        g.play(3);
-+        g.code = 24;
-+        g.drawn = 22;
-+        g.changes = 0;
-+        const auto r = g.play(30);
-+        check(!g.changes && r.pictures == r.rate, "a game whose own code is too slow draws everything");
-+        g.drawn = 26;
-+        g.play(20);
-+        const auto s = g.play(60);
-+        check(s.pictures > s.rate * 0.9, "and where skipping gains little");
++        g.costs(8, 10, 12, 34); // only the graphics chip is slow
++        g.play(6);
++        const auto slow = g.play(60);
++        check(slow.rate > 57 && slow.pictures > 23 && slow.changes < 8, "a slow graphics chip");
++        g.costs(8, 10, 12, 12);
++        g.play(60);
++        const auto after = g.play(30);
++        check(after.pictures == after.rate && !after.changes, "which got fast without the threads showing it");
++    }
++    {
++        // Hit & Run in the owner's log of test 31: its own code is the limit, or close to it.
++        const double seen[][3] = {{17.37, 10, 9},      {17.31, 11, 10},     {23.6, 18.03, 17.66}, {21.86, 15.75, 18.22},
++                                  {20.53, 15.19, 17.44}, {19.08, 18.89, 21.43}, {18.89, 18.79, 21.74}, {20.63, 15.71, 18.83},
++                                  {17.0, 17.29, 16.86}, {21.87, 16.63, 19.25}, {22.03, 17.74, 19.03}, {19.02, 20.23, 21.77}};
++        Game g;
++        g.noise = 0.15;
++        g.play(5);
++        for (int round = 0; round < 3; ++round)
++            for (const auto& s : seen) {
++                g.costs(s[0], s[1], s[2]);
++                g.play(10);
++            }
++        check(!g.changes, "a game that its own code holds up draws everything");
++    }
++    {
++        Game g;
++        g.play(3);
++        g.costs(27, 12, 31); // 32 a second; without drawing 37
++        const auto r = g.play(120);
++        check(r.pictures > r.rate * 0.95, "no skipping where it gains little");
 +    }
 +    {
 +        Game g; // a 60 a second menu, then 30 a second with drawing that waits a little
 +        g.play(3);
 +        g.fields = 2;
-+        g.code = 12;
-+        g.drawn = 16;
-+        g.play(6);
++        g.costs(12, 14, 16);
 +        const auto r = g.play(60);
-+        check(r.pictures > 29 && g.skip.pace() == 2, "a game that chooses 30 a second is left alone");
-+        g.drawn = 42;
++        check(!g.changes && r.pictures > 29 && g.skip.pace() == 2, "a game that chooses 30 a second is left alone");
++        g.costs(12, 20, 38); // 26
++        const auto close = g.play(60);
++        check(!close.changes, "and at 26");
++        g.costs(12, 20, 50); // 20
 +        g.play(5);
-+        const auto s = g.play(30);
-+        check(s.rate > 27.5 && s.pictures > 13.5, "and keeps 30 where drawing is too slow");
-+        check(g.most_in_a_row <= 2, "never two in a row at 30");
++        const auto s = g.play(60);
++        check(s.rate > 28 && s.pictures > 17 && s.changes < 6, "at 20 it gets its 30 back and shows about 20 pictures");
++        check(g.most_in_a_row <= 1, "never two in a row there");
 +    }
 +    {
 +        Game g;
 +        g.in_step = true;
 +        g.play(3);
-+        g.drawn = 20;
++        g.costs(6, 9, 18);
 +        g.play(20);
 +        const auto r = g.play(60);
-+        check(r.pictures > r.rate * 0.9, "skipping can't make up a late frame of a game in step with its drawing");
++        check(r.pictures > r.rate * 0.97, "skipping can't make up a late frame of a game in step with its drawing");
 +    }
 +    {
 +        Game g;
 +        g.new_copies = true;
 +        g.play(3);
-+        g.drawn = 30;
++        g.costs(8, 12, 34);
 +        const auto r = g.play(30);
 +        check(r.pictures == r.rate, "pictures that the game makes only once are never lost");
 +    }
++    {
++        Game g; // heavy and light places in turn
++        g.noise = 0.1;
++        g.play(3);
++        g.changes = 0;
++        double lost = 0;
++        for (int i = 0; i < 20; ++i) {
++            g.costs(8, 12, 30);
++            g.play(6);
++            g.costs(8, 9, 13);
++            g.play(2);
++            const auto light = g.play(4);
++            lost += light.rate - light.pictures;
++        }
++        check(g.changes < 90 && lost / 20 < 12, "heavy and light places in turn");
++        if (std::getenv("SHOW")) std::printf("in turn: %u changes, %.1f pictures lost\n", g.changes, lost / 20);
++    }
 +    if (failures) return 1;
 +    std::printf("auto skip: ok\n");
++    return 0;
++}
+diff --git a/tests/ax_thread_run.cpp b/tests/ax_thread_run.cpp
+new file mode 100644
+index 0000000..36eb144
+--- /dev/null
++++ b/tests/ax_thread_run.cpp
+@@ -0,0 +1,96 @@
++// The SDK's AX renders its lists on a thread of its own. The CPU gets the end of a list as an interrupt or by polling, and a
++// reset leaves nothing of the old microcode behind.
++#include "gcrt/devices.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/runtime.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++
++namespace {
++constexpr std::uint32_t kMailTo = 0xCC005000u, kMailFrom = 0xCC005004u, kControl = 0xCC00500Au;
++constexpr std::uint32_t kImage = 0x80100000u, kList = 0x80200000u, kSettings = 0x80210000u, kBuses = 0x80220000u;
++
++void check(bool ok, const char* what, std::uint32_t got) {
++    if (ok) return;
++    std::printf("FAIL %s: %08x\n", what, got);
++    std::exit(1);
++}
++void to_dsp(std::uint32_t mail) {
++    gcrt::write16(kMailTo, mail >> 16);
++    gcrt::write16(kMailTo + 2, mail & 0xFFFF);
++}
++// 0 when there is none within a second.
++std::uint32_t poll() {
++    const std::uint64_t until = gcrt::now_ns() + 1000000000ull;
++    while (gcrt::now_ns() < until) {
++        const std::uint32_t high = gcrt::read16(kMailFrom);
++        if (high & 0x8000) return high << 16 | gcrt::read16(kMailFrom + 2);
++    }
++    return 0;
++}
++void put(std::uint32_t at, std::initializer_list<unsigned> words) {
++    for (unsigned w : words) {
++        gcrt::write16(at, w);
++        at += 2;
++    }
++}
++void boot() {
++    gcrt::write16(kControl, 0x0800);
++    gcrt::write16(kControl, 0x0801);
++    gcrt::write16(kControl, 0x0800);
++    check(poll() == 0x8071FEED, "the boot ROM greets", 0);
++    for (std::uint32_t mail : {0x80F3A001u, kImage & 0x3FFFFFFF, 0x80F3C002u, 0u, 0x80F3A002u, 36u, 0x80F3B002u, 0u,
++                               0x80F3D001u, 0x10u})
++        to_dsp(mail);
++    const std::uint32_t greeting = poll();
++    check(greeting == 0xDCD10000, "AX greets", greeting);
++    gcrt::write16(kControl, 0x0880); // acknowledged
++}
++} // namespace
++
++int main() {
++    if (!gcrt::memory_init()) return 1;
++    gcrt::io_init();
++    gcrt::dsp_init({});
++    // Enough of AX's code for the model to be recognised.
++    put(kImage, {0x0000, 0x16FC, 0xDCD1, 0x16FD, 0x0000, 0x16FB, 0x0001, 0x009F, 0xBABE, 0x16FC, 0xBAAD, 0x2EFD, 0x16CD,
++                 0x0B80, 0x16C9, 0x0000, 0x16CB, 0x00C4});
++    // Every bus from a start value, main and surround to memory.
++    put(kList, {0x0, kSettings >> 16, kSettings & 0xFFFF, 0x6, kBuses >> 16, kBuses & 0xFFFF, 0xF});
++    boot();
++    for (unsigned n = 1; n <= 200; ++n) {
++        for (unsigned bus = 0; bus < 9; ++bus) put(kSettings + 6 * bus, {n, bus, 0});
++        const std::uint32_t before = n % 2 ? 0x0800 : 0x0900; // by polling, then by interrupt
++        gcrt::write16(kControl, before);
++        to_dsp(0xBABE0000u | 14);
++        to_dsp(kList);
++        if (n % 2 == 0) {
++            const std::uint64_t until = gcrt::now_ns() + 1000000000ull;
++            while (!(gcrt::read16(kControl) & 0x80) && gcrt::now_ns() < until) gcrt::run_due_events();
++            check(gcrt::read16(kControl) & 0x80, "the end of a list interrupts", gcrt::read16(kControl));
++        }
++        const std::uint32_t done = poll();
++        check(done == 0xDCD10002, "the end of a list", done);
++        gcrt::write16(kControl, before | 0x80);
++        check(gcrt::read32(kBuses) == n << 16, "main left of the list before", gcrt::read32(kBuses));
++        check(gcrt::read32(kBuses + 0x280) == (n << 16 | 1), "main right of the list before", gcrt::read32(kBuses + 0x280));
++        to_dsp(0xCDD10000u);
++        const std::uint32_t again = poll();
++        check(again == 0xDCD10001, "AX is ready again", again);
++        gcrt::write16(kControl, before | 0x80);
++    }
++    // The end of a list that nobody took. The next microcode's greeting comes alone.
++    for (unsigned n = 0; n < 50; ++n) {
++        to_dsp(0xBABE0000u | 14);
++        to_dsp(kList);
++        boot();
++        gcrt::run_due_events();
++        const std::uint32_t high = gcrt::read16(kMailFrom);
++        check(!(high & 0x8000), "a mail from before the reset", high);
++    }
++    std::printf("ax thread: ok\n");
 +    return 0;
 +}
 diff --git a/tests/clock_run.cpp b/tests/clock_run.cpp
@@ -3173,6 +5105,56 @@ index 0000000..6176da6
 +    std::printf("gather redirect: %u failures\n", failures);
 +    return failures ? 1 : 0;
 +}
+diff --git a/tests/gcbe_fuzz_run.cpp b/tests/gcbe_fuzz_run.cpp
+index 05fea90..d76684a 100644
+--- a/tests/gcbe_fuzz_run.cpp
++++ b/tests/gcbe_fuzz_run.cpp
+@@ -12,6 +12,9 @@
+ #include <cstring>
+ #include <map>
+ 
++extern "C" int gc_fused_single;
++int gc_fused_single = 0;
++
+ namespace {
+ 
+ std::mt19937_64 rng(20261110);
+@@ -266,7 +269,7 @@ int main(int argc, char** argv) {
+     for (unsigned i = 0; i < gcbe_function_count(p); ++i)
+         b_funcs[gcbe_functions(p)[i].start] = gcbe_functions(p)[i].func;
+     gcrt::set_gather_pipe(&pipe);
+-    unsigned failures = 0, runs = 0, undecided = 0;
++    unsigned failures = 0, runs = 0, undecided = 0, once = 0;
+     std::size_t piped = 0;
+     // GCBE_FUZZ_ONLY=N[:S] runs one function (and state).
+     long only = -1, only_state = -1;
+@@ -352,6 +355,15 @@ int main(int argc, char** argv) {
+                 ++undecided;
+                 continue;
+             }
++            // The C code rounds a multiply-add twice, the backend only where it does not know the operands' format.
++            gc_ctx e = init;
++            gc_fused_single = 1;
++            const auto once_c = run_c(e);
++            gc_fused_single = 0;
++            if (same_ctx(e, b) && same_memory(once_c, mem_b, o) && same_pipe(pipe_c, piped_b)) {
++                ++once;
++                continue;
++            }
+             same_memory(mem_c, mem_b, o);
+             if (++failures <= 12) {
+                 std::printf("MISMATCH function %zu at %08x, state %u%s%s\n", n, fns[n].address, s,
+@@ -367,7 +379,8 @@ int main(int argc, char** argv) {
+             }
+         }
+     }
+-    std::printf("%u runs over %zu functions, %zu bytes piped, %u mismatches, %u undecided (%s)\n", runs, fns.size(),
+-                piped, failures, undecided, gcrt::memory_zero_based() ? "zero-based" : "base-register");
++    std::printf("%u runs over %zu functions, %zu bytes piped, %u mismatches, %u undecided, %u rounded once (%s)\n", runs,
++                fns.size(), piped, failures, undecided, once,
++                gcrt::memory_zero_based() ? "zero-based" : "base-register");
+     return failures ? 1 : 0;
+ }
 diff --git a/tests/gx_breakpoint_run.cpp b/tests/gx_breakpoint_run.cpp
 new file mode 100644
 index 0000000..9486916
@@ -3676,6 +5658,57 @@ index 0000000..aaec4cb
 +    std::printf("paged memory: %d failures\n", failures);
 +    return failures != 0;
 +}
+diff --git a/tests/ppc_tests.hpp b/tests/ppc_tests.hpp
+index e124b5f..5ec88d7 100644
+--- a/tests/ppc_tests.hpp
++++ b/tests/ppc_tests.hpp
+@@ -337,6 +337,8 @@ inline std::vector<Test> tests() {
+                  {},
+                  {},
+                  {{Check::gpr, 5, 200}}});
++    // The fmadds rounds once, as the console does: 1.5 * (1 + 2^-23) - 2^-55 is just below the middle of two singles, where
++    // rounding to binary64 first would put it.
+     t.push_back({"single_regs",
+                  {lfs(1, 10, 0x40), lfs(2, 10, 0x44), lfs(3, 10, 0x48), fa(59, 4, 1, 3, 2, 29), fa(59, 5, 1, 1, 0, 21),
+                   fa(59, 6, 5, 1, 0, 18), fa(59, 7, 0, 6, 0, 24), lfs(8, 10, 0x4C), fa(63, 9, 8, 6, 5, 23),
+@@ -344,8 +346,8 @@ inline std::vector<Test> tests() {
+                  {{10, kData}},
+                  {},
+                  {},
+-                 {{Check::fpr, 4, 0x3FF8000040000000ull},
+-                  {Check::ps1, 4, 0x3FF8000040000000ull},
++                 {{Check::fpr, 4, 0x3FF8000020000000ull},
++                  {Check::ps1, 4, 0x3FF8000020000000ull},
+                   {Check::fpr, 6, bits(2.0)},
+                   {Check::fpr, 7, bits(0.5)},
+                   {Check::fpr, 9, bits(3.0)},
+diff --git a/tests/ram_tracking_run.cpp b/tests/ram_tracking_run.cpp
+index a24796c..0871ec7 100644
+--- a/tests/ram_tracking_run.cpp
++++ b/tests/ram_tracking_run.cpp
+@@ -37,6 +37,22 @@ int main() {
+     gcrt::write32(0xC0000000u + a + 4, 1);
+     check(gcrt::ram_range_generation(a, 0x3000) > g2, "writes through the uncached mirror count");
+ 
++    // The uncached mirror opens only for its own writes, and every query closes it.
++    const std::uint32_t e = 0x00500000u, pages = 3 * static_cast<std::uint32_t>(sysconf(_SC_PAGESIZE));
++    for (std::uint32_t k = 0; k < pages; k += 1024) gcrt::write32(0xC0000000u + e + k, k);
++    check(gcrt::read32(0x80000000u + e + pages - 1024) == pages - 1024, "uncached writes to pages never queried land");
++    std::uint64_t last = gcrt::ram_range_generation(e, pages);
++    for (const std::uint32_t at : {0xC0000000u, 0x80000000u, 0xC0000000u}) {
++        const std::uint32_t k = pages / 3 * (at == 0x80000000u ? 2 : 1);
++        gcrt::write32(at + e + k, at);
++        gcrt::write32((at ^ 0x40000000u) + e + k + 4, at);
++        check(gcrt::read32(0x80000000u + e + k) == at && gcrt::read32(0xC0000000u + e + k + 4) == at,
++              "writes through both mirrors land");
++        const std::uint64_t next = gcrt::ram_range_generation(e, pages);
++        check(next > last, "and advance the generation");
++        last = next;
++    }
++
+     const std::uint64_t g3 = gcrt::ram_range_generation(b, 64);
+     std::thread([&] { gcrt::write32(0x80000000u + b, 7); }).join();
+     check(gcrt::ram_range_generation(b, 64) > g3, "writes from another thread count");
 diff --git a/tests/rfi_run.cpp b/tests/rfi_run.cpp
 new file mode 100644
 index 0000000..d4e116c

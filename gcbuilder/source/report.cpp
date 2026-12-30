@@ -147,10 +147,12 @@ bool start(const std::string& folder, const std::string& game_id) {
     std::thread(run, fs::path(folder), game_id).detach();
     return true;
 }
-void save_stuck(const std::string& folder, const std::string& game_id, const std::string& state) {
+void save_stuck(const std::string& folder, const std::string& game_id, const std::string& state, bool wait) {
     const auto copy = [](const std::uint8_t* from, std::size_t size) { return Bytes(from, from + size); };
-    std::thread([folder = fs::path(folder), game_id, state = Bytes(state.begin(), state.end()),
+    std::thread writer([folder = fs::path(folder), game_id, state = Bytes(state.begin(), state.end()),
                  ram = copy(gcrt::phys(0), gcrt::kRamSize), aram = copy(gcrt::aram(), 16u << 20)] {
+        static std::mutex one; // a game that hangs may crash while the file of that is written
+        std::lock_guard<std::mutex> lock(one);
         setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
         std::error_code ec;
         const fs::path to = folder / ("stuck-" + game_id + ".zip"), part = folder / "stuck.tmp";
@@ -164,7 +166,10 @@ void save_stuck(const std::string& folder, const std::string& game_id, const std
         if (good) fs::rename(part, to, ec);
         if (!good || ec) fs::remove(part, ec);
         std::printf("Stuck: %s\n", good ? to.filename().c_str() : "no report, the card may be full");
-    }).detach();
+        std::fflush(stdout);
+    });
+    if (wait) writer.join();
+    else writer.detach();
 }
 State state() { return now; }
 std::string name() {
