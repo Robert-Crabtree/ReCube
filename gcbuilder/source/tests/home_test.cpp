@@ -12,9 +12,6 @@ const gcrt::GxStats& gcrt::gx_stats() { static GxStats s; return s; }
 void gcrt::set_draw_skip(unsigned) {}
 bool gcrt::record_frames(const std::string&, unsigned, const std::string&) { return false; }
 gcrt::Recording gcrt::recording() { return Recording::none; }
-// The guest memory and the ARAM, which the test does not have: the stuck report reads them, and the test makes none.
-uint8_t* gc_mem = nullptr;
-std::uint8_t* gcrt::aram() { return nullptr; }
 bool translate(const std::string&, const std::string&, const std::string&, const std::function<void(double)>& p, std::string& error) {
     for (int i = 0; i < 20; ++i) p(i / 20.), usleep(60000);
     if (access("fail", F_OK) == 0) { error = "cannot find the game's functions"; return false; }

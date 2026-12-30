@@ -10,35 +10,17 @@ set -e
 
 repo="${REPO:-/work}"
 source="$repo/gcbuilder/source"
-pin="${GEKKO_RECOMP:-06584e4}"
 build="$repo/.build"
 
-# The engine: the one beside the repository, or the one a release carries, or a new one.
 engine="${ENGINE:-$repo/.engine/gekko-recomp}"
 if [ ! -d "$engine/.git" ] && [ -d "$source/engine/.git" ]; then engine="$source/engine"; fi
-
-if [ ! -d "$engine/.git" ]; then
-    echo "Fetching the engine ($pin)"
-    mkdir -p "$(dirname "$engine")"
-    git clone --recursive -q https://github.com/Producdevity/gekko-recomp "$engine"
-fi
-
-# The engine at the pinned commit and nothing else. The patches add files, and a second run must not trip over
-# the files the run before added, so the checkout is cleaned first.
-git -C "$engine/third_party/starlet" clean -qfxd 2>/dev/null || true
-git -C "$engine" clean -qfxd 2>/dev/null || true
-git -C "$engine" checkout -q -f "$pin"
-git -C "$engine" submodule update --init --recursive -q --force
-git -C "$engine/third_party/starlet" clean -qfxd 2>/dev/null || true
-
-# The patches.
-patch -p1 -d "$engine" -i "$source/gekko-recomp.patch"
-patch -p1 -d "$engine/third_party/starlet" -i "$source/starlet.patch"
+"$source/engine.sh"
 
 # The program.
 #
 # GCC 14's libstdc++ no longer includes <algorithm> by itself, and the engine's dsp.cpp uses std::clamp without
 # including it, so every C++ file gets that header first. Nothing else changes.
+# zlib is linked in, so the handheld does not need to have it.
 cmake -S "$source" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$source/toolchain.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -49,7 +31,7 @@ cmake -S "$source" -B "$build" -G Ninja \
     -DSDL2_LIBRARY=/usr/lib/aarch64-linux-gnu/libSDL2-2.0.so.0 \
     -DSTARLET_GLES_INCLUDE_DIR=/usr/include \
     -DSTARLET_GLES_LIBRARY=/usr/lib/aarch64-linux-gnu/libGLESv2.so \
-    -DZLIB_LIBRARY=/usr/lib/aarch64-linux-gnu/libz.so
+    -DZLIB_LIBRARY=/usr/lib/aarch64-linux-gnu/libz.a
 ninja -C "$build" gcbuilder
 
 # The program goes into the folder the release has.

@@ -1,8 +1,8 @@
 # The program for the handheld, and the tests.
 #
 # The image from gcbuilder/source/Dockerfile is the environment; build.sh, test.sh and package.sh are the steps, and
-# they run in it with the repository mounted. A push to the branch, or a tag, builds the program and publishes a
-# release; a pull request only builds it.
+# they run in it with the repository mounted. A push to the branch, or a tag, builds and tests the program and then
+# publishes a release; a pull request is only built and tested.
 name: build
 
 on:
@@ -13,7 +13,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# Two pushes in a row must not publish at the same time.
+concurrency:
+  group: build-${{ github.ref }}
 
 env:
   IMAGE: recube-toolchain
@@ -41,7 +45,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .engine
-          key: engine-${{ hashFiles('gcbuilder/source/build.sh') }}
+          key: engine-${{ hashFiles('gcbuilder/source/engine.sh', 'gcbuilder/source/*.patch') }}
 
       - name: build the program
         run: |
@@ -76,22 +80,6 @@ jobs:
           path: release/*.zip
           if-no-files-found: error
 
-      # A tag gets a release of its own; the branch gets one that always holds the newest build.
-      - name: publish the release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: |
-          zip=$(ls release/*.zip)
-          if [ -n "$TAG" ]; then
-            gh release create "$TAG" "$zip" --title "ReCube $TAG" --generate-notes
-          else
-            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-            gh release create latest "$zip" --target "$GITHUB_SHA" \
-              --title "ReCube (the newest build)" \
-              --notes "The newest build of the branch. See the commits for what changed."
-          fi
-
   tests:
     name: the tests (x86_64)
     runs-on: ubuntu-latest
@@ -113,7 +101,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .engine
-          key: engine-${{ hashFiles('gcbuilder/source/build.sh') }}
+          key: engine-${{ hashFiles('gcbuilder/source/engine.sh', 'gcbuilder/source/*.patch') }}
 
       - name: run the tests
         run: |
@@ -125,3 +113,33 @@ jobs:
           name: home-screen-pictures
           path: .build-tests/home
           if-no-files-found: error
+
+  release:
+    name: publish the release
+    needs: [program, tests]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ReCube-release
+          path: release
+
+      # A tag gets a release of its own; the branch gets one that always holds the newest build.
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          zip=$(ls release/*.zip)
+          if [ -n "$TAG" ]; then
+            gh release create "$TAG" "$zip" --title "ReCube $TAG" --generate-notes
+          else
+            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+            gh release create latest "$zip" --target "$GITHUB_SHA" \
+              --title "ReCube (the newest build)" \
+              --notes "Unzip it into roms/ports on the card. You need your own GameCube discs; none are included. Engine by HammyGameDev. Recomp by Producdevity."
+          fi

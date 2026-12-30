@@ -12,6 +12,7 @@ build="$repo/.build-tests"
 engine="${ENGINE:-$repo/.engine/gekko-recomp}"
 if [ ! -d "$engine/.git" ] && [ -d "$source/engine/.git" ]; then engine="$source/engine"; fi
 
+"$source/engine.sh"
 mkdir -p "$build"
 
 run_tests() {

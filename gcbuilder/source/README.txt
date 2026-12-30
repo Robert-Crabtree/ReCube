@@ -9,7 +9,7 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchain.cmake -DCMAKE_BUIL
 ninja -C build gcbuilder
 
 Docker: the image from Dockerfile is the environment (the tools, the arm64 libraries of the handheld and the ones for
-the tests), and the steps are the process: build.sh builds the program, test.sh runs the tests and package.sh makes
+the tests), and the steps are the process: engine.sh fetches and patches gekko-recomp, build.sh builds the program, test.sh runs the tests and package.sh makes
 the release. make.sh builds the image and runs the steps in it with the repository mounted, so a developer and the CI
 do the same thing. The image uses Clang 18 and GCC 14's C++ library, the ones the profile was made with; another
 compiler throws most of the profile away.

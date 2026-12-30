@@ -41,6 +41,11 @@ Other games are untested, and many may not work yet.
 ReCube contains no games and no Nintendo code, and none can be downloaded here. Please don't ask for them or upload them. Use only copies
 that you made from your own discs. ReCube is not affiliated with Nintendo.
 
+## Installing
+
+Download the zip of the newest build from [Releases](https://github.com/Robert-Crabtree/ReCube/releases) and unzip it into `roms/ports` on the card. Then put your
+own games in `roms/gc` and start ReCube.
+
 ## Building
 
 This repository holds the source. [gcbuilder/source/README.txt](gcbuilder/source/README.txt) explains how to build the program. Put the
