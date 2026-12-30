@@ -35,8 +35,8 @@ ReCube is early. These games are known to run on the handheld:
 | The Legend of Zelda: The Wind Waker | Mostly 30 fps, its full speed; not played through |
 | The Simpsons: Hit & Run | Runs and is playable; about 37-60 fps, depending on the place |
 
-Star Wars Rogue Squadron II: Rogue Leader opens since test 34 (60 fps in its first screens), then stopped at a piece of code that it loads while running.
-Test 35 handles such code; how far the game goes with it is not known yet.
+Star Wars Rogue Squadron II: Rogue Leader opens since test 34 (60 fps in its first screens). In test 35 it then stood still when it went on to load.
+Test 36 should cure that; how far the game goes with it is not known yet.
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games

@@ -3810,7 +3810,7 @@ index 9ebca1e..a16f3c2 100644
      void write(const std::uint8_t* b, std::size_t n) override {
          for (std::size_t i = 0; i < n; ++i) {
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 5988e2a..3c2a298 100644
+index 5988e2a..cb8eb1b 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
 @@ -4,6 +4,7 @@
@@ -3839,7 +3839,7 @@ index 5988e2a..3c2a298 100644
  };
 -constexpr std::uint16_t kReadEnable = 0x1, kGpLink = 0x10, kGpIdle = 0x0C;
 +constexpr std::uint16_t kReadEnable = 0x1, kBreakEnable = 0x2, kGpLink = 0x10, kBreakInterrupt = 0x20;
-+constexpr std::uint16_t kGpIdle = 0x0C, kAtBreakpoint = 0x10;
++constexpr std::uint16_t kReadIdle = 0x04, kGpIdle = 0x0C, kAtBreakpoint = 0x10; // kGpIdle: commands too
  enum : std::uint16_t { PE_TOKEN_ENABLE = 0x1, PE_FINISH_ENABLE = 0x2, PE_TOKEN = 0x4, PE_FINISH = 0x8 };
  
  GxBackend* backend = nullptr;
@@ -3968,22 +3968,25 @@ index 5988e2a..3c2a298 100644
      // A high half read latches the value for the low half read after it (GXGetFifoPtrs).
      std::uint32_t latch = 0;
      unsigned latched = 0;
-@@ -195,8 +288,13 @@ struct CommandProcessor final : Device {
+@@ -195,8 +288,16 @@ struct CommandProcessor final : Device {
              latched = high ? lo : 0;
              return high ? value >> 16 : value & 0xFFFF;
          }
 +        // At a breakpoint the GX thread has read all there is; it may be waiting for a snapshot.
-+        if (o == 0x00 && at_breakpoint) return kGpIdle | kAtBreakpoint;
++        // Commands behind the breakpoint are still to be read. Rogue Leader waits for that before it changes the FIFO:
++        // with "all read" here it threw away two pictures and waited for them without end.
++        if (o == 0x00 && !at_breakpoint) {
++            gx_drain();
++            if (stopped) reach();
++        }
++        if (o == 0x00)
++            return (held.empty() ? kGpIdle : kGpIdle & ~kReadIdle) | (at_breakpoint || passed ? kAtBreakpoint : 0);
          gx_drain();
 -        if (o == 0x00) return kGpIdle;
-+        if (o == 0x00) {
-+            if (stopped) reach();
-+            return kGpIdle | (at_breakpoint || passed ? kAtBreakpoint : 0);
-+        }
          return o < 0x80 ? regs[o / 2] : 0;
      }
      void write16(std::uint32_t o, std::uint32_t v) override {
-@@ -206,9 +304,14 @@ struct CommandProcessor final : Device {
+@@ -206,9 +307,14 @@ struct CommandProcessor final : Device {
          if (o == CP_FIFO_READ || o == CP_FIFO_READ + 2) {
              gp_epoch.fetch_add(1, std::memory_order_relaxed);
              gp_read.store(pair(CP_FIFO_READ), std::memory_order_release);
@@ -3999,7 +4002,7 @@ index 5988e2a..3c2a298 100644
  };
  
  struct PixelEngine final : Device {
-@@ -229,8 +332,15 @@ struct PixelEngine final : Device {
+@@ -229,8 +335,15 @@ struct PixelEngine final : Device {
          read_y1 = std::max(read_y1, y);
          learn_bounds(token, read_x0, read_y0, read_x1, read_y1);
      }
@@ -4015,7 +4018,7 @@ index 5988e2a..3c2a298 100644
          snapshot = -1;
          gx_post([s] { backend->release_snapshot(s); });
      }
-@@ -297,10 +407,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
+@@ -297,10 +410,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
      if (bytes) std::memcpy(e.bytes, bytes, 32);
  }
  
@@ -4165,7 +4168,7 @@ index 5988e2a..3c2a298 100644
  
      void set_cpu_fifo(std::uint32_t b, std::uint32_t e, std::uint32_t w) override {
          if (verbosity > 3 && b != base)
-@@ -333,7 +580,8 @@ struct Pipe final : GatherPipe {
+@@ -333,7 +583,8 @@ struct Pipe final : GatherPipe {
  
      void burst(const std::uint8_t* bytes, std::size_t count) override {
          const bool linked = cp.linked();
@@ -4175,7 +4178,7 @@ index 5988e2a..3c2a298 100644
          if (!tracing && wptr >= 0x3100 && phys_ok(wptr, size) && (!end || wptr + size <= end)) {
              std::memcpy(phys(wptr), bytes, size);
              wptr += size;
-@@ -343,23 +591,93 @@ struct Pipe final : GatherPipe {
+@@ -343,23 +594,93 @@ struct Pipe final : GatherPipe {
          set_cpu_fifo_write(wptr | wrap);
          if (linked) {
              cp.set_pair(CP_FIFO_WRITE, wptr);
@@ -4279,7 +4282,7 @@ index 5988e2a..3c2a298 100644
      std::uint32_t read32(std::uint32_t a) override {
          static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
          static unsigned reads = 0;
-@@ -374,16 +692,23 @@ struct Efb final : EfbAccess {
+@@ -374,16 +695,23 @@ struct Efb final : EfbAccess {
                  ++sync_stats.snapshot_peeks;
                  if (backend->peek_snapshot(s, depth, x, y, value)) return value;
                  ++sync_stats.waited_peeks;
@@ -4306,7 +4309,7 @@ index 5988e2a..3c2a298 100644
      }
      void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
  };
-@@ -417,6 +742,12 @@ void gx_trace_dump() {
+@@ -417,6 +745,12 @@ void gx_trace_dump() {
      }
  }
  
@@ -4319,7 +4322,7 @@ index 5988e2a..3c2a298 100644
  void gx_flush() {
      if (gc_gp.fill >= 32) gc_gather_burst();
      if (pending.empty()) return;
-@@ -511,6 +842,9 @@ struct Ordered {
+@@ -511,6 +845,9 @@ struct Ordered {
  };
  std::deque<Ordered> ordered;
  bool pump_scheduled = false;
@@ -4329,7 +4332,7 @@ index 5988e2a..3c2a298 100644
  
  void pump() {
      while (!ordered.empty()) {
-@@ -548,6 +882,7 @@ void deliver(int snapshot, std::function<void()> event) {
+@@ -548,6 +885,7 @@ void deliver(int snapshot, std::function<void()> event) {
          return;
      }
      ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
@@ -4337,7 +4340,7 @@ index 5988e2a..3c2a298 100644
      pump();
  }
  
-@@ -569,6 +904,35 @@ void gx_draw_done() {
+@@ -569,6 +907,35 @@ void gx_draw_done() {
      else finish_read(1, draw_dones);
  }
  
@@ -4373,7 +4376,7 @@ index 5988e2a..3c2a298 100644
  // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on
  // the console. The guest would otherwise wait at its first read for everything queued since.
  // GCRT_SYNC_LIVE=1 keeps the live reads, for A/B checks.
-@@ -576,7 +940,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -576,7 +943,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
      static const bool live = std::getenv("GCRT_SYNC_LIVE") != nullptr;
      int snapshot = -1;
      if (interrupt && !live && worker && worker->on_worker() && !virtual_time && reads_efb(token))
@@ -4382,7 +4385,7 @@ index 5988e2a..3c2a298 100644
      on_guest([token, interrupt, snapshot] {
          deliver(snapshot, [token, interrupt, snapshot] {
              if (pe.snapshot >= 0) pe.drop_snapshot();
-@@ -593,6 +957,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -593,6 +960,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
      });
  }
  
@@ -5791,10 +5794,10 @@ index 05fea90..d76684a 100644
  }
 diff --git a/tests/gx_breakpoint_run.cpp b/tests/gx_breakpoint_run.cpp
 new file mode 100644
-index 0000000..67c843b
+index 0000000..5c678a8
 --- /dev/null
 +++ b/tests/gx_breakpoint_run.cpp
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,261 @@
 +// GXEnableBreakPt as the SDK does it: a game marks the end of a frame in the FIFO, goes on writing the next one, and
 +// waits for the CP interrupt before the GP may read further.
 +#include "gcrt/gx.hpp"
@@ -5913,6 +5916,7 @@ index 0000000..67c843b
 +        gcrt::read16(kStatus);
 +        check(gcrt::now_ns() - since < 150000000, "status at the breakpoint without a wait");
 +    }
++    check((gcrt::read16(kStatus) & 0xC) == 0xC, "idle: nothing behind the breakpoint");
 +    const std::uint32_t first = write_pointer();
 +    // What GXCPInterruptHandler does.
 +    set_control(control & ~kInterrupt);
@@ -5925,6 +5929,8 @@ index 0000000..67c843b
 +    check(cp_pair(0x38) == first, "read pointer at the breakpoint");
 +    check(cp_pair(0x30) == 10 * 32, "distance to the write pointer");
 +
++    check((gcrt::read16(kStatus) & 0xC) == 0x8, "commands behind the breakpoint: not all read");
++
 +    // The next frame's end is already behind the write pointer.
 +    enable_breakpoint(second);
 +    settle();
@@ -5934,6 +5940,7 @@ index 0000000..67c843b
 +    settle();
 +    check(!interrupt() && !(gcrt::read16(kStatus) & 0x10), "disabled");
 +    check(gx.bursts() == 15, "the rest is read once disabled");
++    check((gcrt::read16(kStatus) & 0xC) == 0xC, "idle again");
 +
 +    // Ahead, inside one run of writes and across the end of the FIFO.
 +    for (int round = 0; round < 40; ++round) {
