@@ -1,0 +1,127 @@
+# The program for the handheld, and the tests.
+#
+# The image from gcbuilder/source/Dockerfile is the environment; build.sh, test.sh and package.sh are the steps, and
+# they run in it with the repository mounted. A push to the branch, or a tag, builds the program and publishes a
+# release; a pull request only builds it.
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*', 'test*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  IMAGE: recube-toolchain
+
+jobs:
+  program:
+    name: the program (aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: the environment
+        uses: docker/build-push-action@v6
+        with:
+          context: gcbuilder/source
+          tags: ${{ env.IMAGE }}
+          load: true
+          cache-from: type=gha,scope=program
+          cache-to: type=gha,mode=max,scope=program
+
+      # The engine is fetched once and kept, so the next build does not fetch it again.
+      - name: the engine
+        uses: actions/cache@v4
+        with:
+          path: .engine
+          key: engine-${{ hashFiles('gcbuilder/source/build.sh') }}
+
+      - name: build the program
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
+            ${{ env.IMAGE }} /work/gcbuilder/source/build.sh
+
+      - name: pack the release
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
+            ${{ env.IMAGE }} /work/gcbuilder/source/package.sh
+
+      - name: check the release
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
+            ${{ env.IMAGE }} /work/gcbuilder/source/check-release.sh "/work/release/$(ls release | grep '\.zip$' | head -1)"
+
+      - name: it is a program for the handheld
+        run: |
+          file gcbuilder/gcbuilder
+          readelf -h gcbuilder/gcbuilder | grep -E "Machine|Class"
+          readelf -d gcbuilder/gcbuilder | grep NEEDED
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gcbuilder-aarch64
+          path: gcbuilder/gcbuilder
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReCube-release
+          path: release/*.zip
+          if-no-files-found: error
+
+      # A tag gets a release of its own; the branch gets one that always holds the newest build.
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          zip=$(ls release/*.zip)
+          if [ -n "$TAG" ]; then
+            gh release create "$TAG" "$zip" --title "ReCube $TAG" --generate-notes
+          else
+            gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+            gh release create latest "$zip" --target "$GITHUB_SHA" \
+              --title "ReCube (the newest build)" \
+              --notes "The newest build of the branch. See the commits for what changed."
+          fi
+
+  tests:
+    name: the tests (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: the environment
+        uses: docker/build-push-action@v6
+        with:
+          context: gcbuilder/source
+          tags: ${{ env.IMAGE }}
+          load: true
+          cache-from: type=gha,scope=tests
+          cache-to: type=gha,mode=max,scope=tests
+
+      - name: the engine
+        uses: actions/cache@v4
+        with:
+          path: .engine
+          key: engine-${{ hashFiles('gcbuilder/source/build.sh') }}
+
+      - name: run the tests
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
+            ${{ env.IMAGE }} /work/gcbuilder/source/test.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: home-screen-pictures
+          path: .build-tests/home
+          if-no-files-found: error
