@@ -58,7 +58,7 @@ index 997d899..57fcc17 100644
  mixing routines and coefficients of the free DSP ROM (`include/starlet/dsp/coef_rom.hpp`).
  
 diff --git a/docs/GLES-renderer.md b/docs/GLES-renderer.md
-index 92cb966..7e4ddcc 100644
+index 92cb966..a0aa0cc 100644
 --- a/docs/GLES-renderer.md
 +++ b/docs/GLES-renderer.md
 @@ -239,6 +239,9 @@ indices and uniform blocks with one `glBufferData` each and replays the records,
@@ -71,6 +71,15 @@ index 92cb966..7e4ddcc 100644
  - `GlesDirectLimits::geometry_min_vertices` (default 8) is the smallest draw kept as resident geometry. Smaller ones stream.
  
  ### Fog per vertex
+@@ -289,7 +292,7 @@ latched from the last vertex that had them (`capture_normal`, `decode_normal`).
+ - `GlesDirectLimits::guard_band`: `GuardBand::reject` refuses a scissor that reaches past the viewport, unless a small draw
+   misses the scissor completely. `GuardBand::clip_to_viewport` cuts the scissor to the viewport.
+ - `GlesDirectLimits::fractional_viewport`: `FractionalViewport::reject` refuses a viewport off the pixel grid.
+-  `FractionalViewport::round` moves each edge to the nearest pixel, as Dolphin's GLES backend does (hardware unverified).
++  `FractionalViewport::round` moves each edge to the nearest pixel, halves up (hardware unverified).
+ 
+ ### Culling
+ 
 diff --git a/docs/Replay-traces.md b/docs/Replay-traces.md
 index 181322b..142593b 100644
 --- a/docs/Replay-traces.md
@@ -1663,6 +1672,27 @@ index 38f1868..775adac 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
+diff --git a/src/gx/raster.cpp b/src/gx/raster.cpp
+index bdc6cd1..06d5898 100644
+--- a/src/gx/raster.cpp
++++ b/src/gx/raster.cpp
+@@ -120,11 +120,13 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot& r, bool rgba6_copy, Guar
+         !(integral_int(r.viewport.left) && integral_int(gl_y) && integral_int(r.viewport.width) &&
+           integral_int(r.viewport.height))) {
+         auto rounded = r;
+-        const double left = std::round(r.viewport.left), top = std::round(r.viewport.top);
++        // Halves go up on both sides of zero: GXSetViewportJitter moves a frame to -0.5..479.5, which keeps its 480 rows.
++        const auto nearest = [](double edge) { return std::floor(edge + 0.5); };
++        const double left = nearest(r.viewport.left), top = nearest(r.viewport.top);
+         rounded.viewport.left = left;
+         rounded.viewport.top = top;
+-        rounded.viewport.width = std::round(r.viewport.left + r.viewport.width) - left;
+-        rounded.viewport.height = std::round(r.viewport.top + r.viewport.height) - top;
++        rounded.viewport.width = nearest(r.viewport.left + r.viewport.width) - left;
++        rounded.viewport.height = nearest(r.viewport.top + r.viewport.height) - top;
+         return plan_gles_raster(rounded, rgba6_copy, guard_band, FractionalViewport::reject);
+     }
+     if (guard_band == GuardBand::clip_to_viewport && r.scissor.width && r.scissor.height &&
 diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
 index 0ec6db0..6b6637f 100644
 --- a/src/gx/texture.cpp
@@ -2490,6 +2520,29 @@ index 465317c..f535b73 100644
          direct_clip_culling();
          direct_guard_band_discard();
          direct_indexed_clip_culling();
+diff --git a/tests/gx/raster_tests.cpp b/tests/gx/raster_tests.cpp
+index e7a983e..ca1fae0 100644
+--- a/tests/gx/raster_tests.cpp
++++ b/tests/gx/raster_tests.cpp
+@@ -553,6 +553,18 @@ void fractional_viewport() {
+     p = plan_gles_raster_fast(*c.snapshot, GuardBand::reject, FractionalViewport::round);
+     check(bool(p), "fast planning rounds the same way");
+     rect(p.plan.viewport, 0, 55, 608, 448);
++    // GXSetViewportJitter's other field, half a row up, as The Simpsons: Hit & Run draws all of its frames.
++    Fixture whole(EfbLayout{480});
++    const float jitter[] = {320, -240, 16777216, 662, 581.5f, 16777216};
++    for (unsigned i = 0; i < 6; ++i) whole.xf(0x101a + i, jitter[i]);
++    whole.bp(0x20, (342u << 12) | 342u);
++    whole.bp(0x21, ((342u + 639) << 12) | (342u + 479));
++    auto field = whole.capture();
++    check(bool(field), "jittered viewport capture");
++    p = plan_gles_raster_fast(*field.snapshot, GuardBand::clip_to_viewport, FractionalViewport::round);
++    check(bool(p), "a jittered viewport is drawn");
++    rect(p.plan.viewport, 0, 0, 640, 480);
++    rect(p.plan.scissor, 0, 0, 640, 480);
+     // Edges .25 and .5 past a pixel: the left edge stays, the right one moves out.
+     f.bp(0x21, ((342u + 199) << 12) | (342u + 399));
+     f.xf(0x101a, 100.125f);
 diff --git a/tests/gx/tev_tests.cpp b/tests/gx/tev_tests.cpp
 index b0b9f0e..5f4c8d9 100644
 --- a/tests/gx/tev_tests.cpp

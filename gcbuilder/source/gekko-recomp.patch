@@ -671,7 +671,7 @@ index a491a07..bea51af 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..6a066ca 100644
+index c582959..859aaf2 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,7 @@
@@ -840,7 +840,7 @@ index c582959..6a066ca 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +962,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +962,24 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -849,6 +849,10 @@ index c582959..6a066ca 100644
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
      // Recompiled code writes guest RAM without telling the renderer.
      limits.direct.stamp_resident_copies = true;
++    // Otherwise a draw whose viewport is off the pixel grid or smaller than the scissor is refused. The Simpsons: Hit &
++    // Run draws everything half a row up (GXSetViewportJitter).
++    limits.direct.fractional_viewport = sg::FractionalViewport::round;
++    limits.direct.guard_band = sg::GuardBand::clip_to_viewport;
      // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
      limits.direct.snapshot_scale = 1;
 +    limits.direct.plain_draws = limits.direct.verify_textures = game.plain_draws;
@@ -865,7 +869,7 @@ index c582959..6a066ca 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +998,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1002,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -875,7 +879,7 @@ index c582959..6a066ca 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,23 +1009,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,23 +1013,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -904,7 +908,7 @@ index c582959..6a066ca 100644
                                        if (presenter) display.bind_without_window();
                                        else SDL_GL_MakeCurrent(display.window, display.gl);
  #ifdef PORT_HAS_OVERLAY
-@@ -971,6 +1037,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -971,6 +1041,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                                            gl_pthread = pthread_self();
                                            pthread_getcpuclockid(gl_pthread, &gl_clock);
                                            gl_known = true;
@@ -915,7 +919,7 @@ index c582959..6a066ca 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -1015,6 +1085,43 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,6 +1089,43 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -959,7 +963,7 @@ index c582959..6a066ca 100644
      options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx,
                         profile_gl](std::uint32_t xfb, std::uint64_t field) {
          if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
-@@ -1024,19 +1131,21 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1024,19 +1135,21 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              else sampler_start(1000);
              sampling = true;
          }
@@ -987,7 +991,7 @@ index c582959..6a066ca 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1127,6 +1236,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,6 +1240,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -999,7 +1003,7 @@ index c582959..6a066ca 100644
              static GxSyncStats last_sync;
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
-@@ -1135,6 +1249,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1253,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
