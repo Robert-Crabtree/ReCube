@@ -14,6 +14,8 @@ struct Stats {
     std::uint64_t reused = 0; // buffers that came back with their old mapping
     std::uint64_t saved = 0;  // kernel calls
     std::size_t mapped = 0;   // bytes of mappings the driver does not use at the moment
+    std::size_t total = 0;    // bytes of all buffers made since the start and still there
+    std::size_t aside = 0;    // of these, put aside without the kernel's knowledge
 };
 Stats stats();
 // A line for the log about the time since the last call, or nothing while the driver has not used it. frames: of the

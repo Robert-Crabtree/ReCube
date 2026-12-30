@@ -237,7 +237,7 @@ index 894fe25..867720f 100644
  
  } // namespace starlet::gx
 diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
-index f6f9c2c..13b6d21 100644
+index f6f9c2c..2fbddf4 100644
 --- a/include/starlet/gx/gles/direct.hpp
 +++ b/include/starlet/gx/gles/direct.hpp
 @@ -12,6 +12,7 @@
@@ -248,17 +248,19 @@ index f6f9c2c..13b6d21 100644
  #include <utility>
  #include <vector>
  
-@@ -25,6 +26,9 @@ struct GlesDirectLimits {
+@@ -25,6 +26,11 @@ struct GlesDirectLimits {
      // evicting them would decode and upload them again every frame.
      std::size_t texture_bytes = 32 * 1024 * 1024, texture_bytes_in_use = 96 * 1024 * 1024;
      std::size_t textures = 1024;
-+    // Optional: the system's free memory, asked every 64 frames. Below memory_low, textures take less than they do now.
++    // Optional: the system's free memory, asked every 64 frames. Below memory_low, fewer textures are kept that nothing
++    // draws at the moment; they return once there is room. Those in use are never given up for it: unpacking them for
++    // every frame takes more memory than keeping them.
 +    std::function<std::size_t()> memory_free;
-+    std::size_t memory_low = 80 * 1024 * 1024;
++    std::size_t memory_low = 80 * 1024 * 1024, texture_bytes_low = 32 * 1024 * 1024;
      std::size_t programs = 256;
      std::size_t segment_bytes = 16 * 1024 * 1024;
      // Converted indexed geometry, reused while its FIFO bytes and array spans compare equal.
-@@ -34,6 +38,8 @@ struct GlesDirectLimits {
+@@ -34,6 +40,8 @@ struct GlesDirectLimits {
      unsigned geometry_min_vertices = 8;
      // On every use instead of once per frame.
      bool verify_textures = false;
@@ -267,7 +269,7 @@ index f6f9c2c..13b6d21 100644
      DirectShading shading = DirectShading::exact;
      // EFB pixels per draw-sync snapshot sample along each axis (1, 2 or 4). 0: quarter resolution with fast shading,
      // full resolution otherwise.
-@@ -70,6 +76,9 @@ struct GlesResidentCopy {
+@@ -70,6 +78,9 @@ struct GlesResidentCopy {
      std::size_t capacity = 0;
      // Nonzero when the destination is stamped; see GlesDirectLimits::stamp_resident_copies.
      std::uint64_t stamp = 0;
@@ -277,7 +279,7 @@ index f6f9c2c..13b6d21 100644
      // write_back is the sequence number of a written-back copy (GlesRenderer::write_back), which is not stamped.
      // expected: the bytes its memory holds while the game leaves it alone, first the old ones, then the copy's own
      // once they landed.
-@@ -92,6 +101,8 @@ struct GlesResidentCopy {
+@@ -92,6 +103,8 @@ struct GlesResidentCopy {
      bool stamped(std::size_t block) const;
      // Whether every stamp, or for a written-back copy every expected byte, outside the covered ranges still holds.
      bool intact() const;
@@ -286,7 +288,7 @@ index f6f9c2c..13b6d21 100644
      // Offsets from destination, as below.
      bool covers(std::size_t begin, std::size_t end) const;
      // True once the covered ranges span all bytes the copy writes.
-@@ -147,6 +158,8 @@ struct GlesDirectStats {
+@@ -147,6 +160,8 @@ struct GlesDirectStats {
      std::uint64_t texture_uploads = 0, texture_validations = 0, texture_hash_bytes = 0, texture_mutations = 0;
      // Mutated textures updated in place, and the texels of their changed rows.
      std::uint64_t texture_row_updates = 0, texture_row_texels = 0;
@@ -295,7 +297,7 @@ index f6f9c2c..13b6d21 100644
      std::size_t texture_bytes = 0, textures = 0, programs = 0;
      std::uint64_t program_link_us = 0;
      // While the program builder compiled their program.
-@@ -224,6 +237,10 @@ public:
+@@ -224,6 +239,10 @@ public:
      unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex,
                             const std::string& fragment);
      void flush();
@@ -306,7 +308,7 @@ index f6f9c2c..13b6d21 100644
      // As flush(), but the recorded draws are not rendered. Their textures, programs and geometry still reach the GL
      // side.
      void discard_draws();
-@@ -256,6 +273,9 @@ public:
+@@ -256,6 +275,9 @@ public:
      // Before a host transfer writes the range: resident copies there are dropped; partly covered ones keep their other
      // bytes.
      void before_write(const void* data, std::size_t size);
@@ -1630,7 +1632,7 @@ index 7ca5ba7..894d828 100644
              if (offset > last) break;
              std::uint32_t words[Components];
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..8c562f4 100644
+index 25c4e8f..f395416 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -32,6 +32,31 @@
@@ -1802,7 +1804,15 @@ index 25c4e8f..8c562f4 100644
              const auto status = grouped_state(state, program, cmpr, cached);
              if (!status) return status;
              cached.program = &program;
-@@ -920,6 +999,11 @@ struct GlesDirect::Impl {
+@@ -906,6 +985,7 @@ struct GlesDirect::Impl {
+     std::uint64_t segment = 1, frame = 1, sequence = 0;
+     // The last frame that used every texture.
+     std::uint64_t textures_in_use = 0;
++    const GlesDirectLimits full = limits; // While there is memory enough; see check_memory.
+     // bp ignores TEV colour writes and cp array bindings, which change between most draws.
+     struct {
+         bool valid = false;
+@@ -920,6 +1000,11 @@ struct GlesDirect::Impl {
          std::uint64_t bp = 0;
          std::uint32_t word = 0;
      } last_registers;
@@ -1814,7 +1824,7 @@ index 25c4e8f..8c562f4 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1374,7 @@ struct GlesDirect::Impl {
+@@ -1290,6 +1375,7 @@ struct GlesDirect::Impl {
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
@@ -1822,7 +1832,7 @@ index 25c4e8f..8c562f4 100644
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,9 +1387,15 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1388,15 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -1839,7 +1849,7 @@ index 25c4e8f..8c562f4 100644
      }
      template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
          const auto range = program_index.equal_range(hash);
-@@ -1616,6 +1707,7 @@ struct GlesDirect::Impl {
+@@ -1616,6 +1708,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -1847,7 +1857,7 @@ index 25c4e8f..8c562f4 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -1644,14 +1736,16 @@ struct GlesDirect::Impl {
+@@ -1644,14 +1737,16 @@ struct GlesDirect::Impl {
          retire_texture(entry.name);
          stats.texture_bytes -= entry.bytes;
          entry.bytes = 0;
@@ -1867,7 +1877,7 @@ index 25c4e8f..8c562f4 100644
                             levels[0].height);
              glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-@@ -1660,8 +1754,13 @@ struct GlesDirect::Impl {
+@@ -1660,8 +1755,13 @@ struct GlesDirect::Impl {
              glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
              for (unsigned lod = 0; lod < levels.size(); ++lod) {
                  const auto& level = levels[lod];
@@ -1883,7 +1893,7 @@ index 25c4e8f..8c562f4 100644
              }
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
-@@ -1700,7 +1799,10 @@ struct GlesDirect::Impl {
+@@ -1700,7 +1800,10 @@ struct GlesDirect::Impl {
          }
          if (d.format == TextureFormat::cmpr) key.model = cmpr;
          composing.clear();
@@ -1895,7 +1905,7 @@ index 25c4e8f..8c562f4 100644
              if (const auto name = resident(state, d, key.levels, memory, key.palette_hash)) return name;
          const std::uint64_t fields[] = {key.address, key.image,        key.levels,
                                          key.palette, key.palette_hash, static_cast<std::uint64_t>(key.model)};
-@@ -1760,8 +1862,10 @@ struct GlesDirect::Impl {
+@@ -1760,8 +1863,10 @@ struct GlesDirect::Impl {
                      return false;
                  }
                  const auto rows = static_cast<GLsizei>(rgba.size() / 4 / d.width);
@@ -1907,7 +1917,7 @@ index 25c4e8f..8c562f4 100644
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, name);
                      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-@@ -1769,8 +1873,8 @@ struct GlesDirect::Impl {
+@@ -1769,8 +1874,8 @@ struct GlesDirect::Impl {
                      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                      glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
                      glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -1918,7 +1928,7 @@ index 25c4e8f..8c562f4 100644
                  });
                  ++stats.texture_row_updates;
                  stats.texture_row_texels += std::size_t{d.width} * static_cast<std::size_t>(rows);
-@@ -1785,10 +1889,13 @@ struct GlesDirect::Impl {
+@@ -1785,10 +1890,13 @@ struct GlesDirect::Impl {
              t.content = content(t);
          };
          if (entry) {
@@ -1934,7 +1944,7 @@ index 25c4e8f..8c562f4 100644
                  if (full) {
                      ++stats.texture_validations;
                      const auto hash = content(*entry);
-@@ -1959,6 +2066,39 @@ struct GlesDirect::Impl {
+@@ -1959,6 +2067,39 @@ struct GlesDirect::Impl {
          publish();
          return 0;
      }
@@ -1974,7 +1984,7 @@ index 25c4e8f..8c562f4 100644
      // Fills composing, oldest first, with each overlapping copy's place in the lookup, or returns why it cannot.
      const char* composable(const TextureDescriptor& d, unsigned levels, std::size_t bytes) {
          composing.clear();
-@@ -2455,6 +2595,30 @@ struct GlesDirect::Impl {
+@@ -2455,6 +2596,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -2005,7 +2015,7 @@ index 25c4e8f..8c562f4 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2673,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2674,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -2013,7 +2023,7 @@ index 25c4e8f..8c562f4 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -2592,7 +2757,17 @@ struct GlesDirect::Impl {
+@@ -2592,7 +2758,28 @@ struct GlesDirect::Impl {
          textures_changed();
          publish();
      }
@@ -2022,16 +2032,27 @@ index 25c4e8f..8c562f4 100644
 +        if (!limits.memory_free || frame < memory_checked + 64) return;
 +        memory_checked = frame;
 +        const std::size_t free = limits.memory_free();
-+        if (!free || free >= limits.memory_low) return;
-+        limits.texture_bytes_in_use = std::min(limits.texture_bytes_in_use, stats.texture_bytes / 4 * 3);
-+        limits.texture_bytes = std::min(limits.texture_bytes, limits.texture_bytes_in_use / 2);
++        if (!free) return;
++        const std::size_t least = std::min(full.texture_bytes, limits.texture_bytes_low);
++        if (free < limits.memory_low) {
++            limits.texture_bytes = std::max(least, std::min(limits.texture_bytes, stats.texture_bytes) / 4 * 3);
++            // Nearly nothing left: no more than there are, but never less.
++            if (free < limits.memory_low / 3)
++                limits.texture_bytes_in_use =
++                    std::max(std::min(full.texture_bytes_in_use, GlesDirectLimits{}.texture_bytes_in_use),
++                             std::min(limits.texture_bytes_in_use, stats.texture_bytes));
++        } else if (free > limits.memory_low / 2 * 3) {
++            limits.texture_bytes = std::min(full.texture_bytes, limits.texture_bytes + full.texture_bytes / 8);
++            limits.texture_bytes_in_use =
++                std::min(full.texture_bytes_in_use, limits.texture_bytes_in_use + full.texture_bytes_in_use / 8);
++        }
 +    }
      void evict_textures() {
 +        check_memory();
          while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
              const bool in_use_fits =
                  textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
-@@ -2602,9 +2777,16 @@ struct GlesDirect::Impl {
+@@ -2602,9 +2789,16 @@ struct GlesDirect::Impl {
                  if ((*it)->segment != segment && (oldest == textures.end() || (*it)->used < (*oldest)->used))
                      oldest = it;
              if (oldest == textures.end()) return; // Everything is pending.
@@ -2051,7 +2072,7 @@ index 25c4e8f..8c562f4 100644
              }
              const auto range = texture_index.equal_range((*oldest)->key_hash);
              for (auto it = range.first; it != range.second; ++it)
-@@ -3423,6 +3605,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3617,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -2067,7 +2088,7 @@ index 25c4e8f..8c562f4 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3856,36 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3868,36 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -2108,7 +2129,7 @@ index 25c4e8f..8c562f4 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3914,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3926,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -2119,7 +2140,7 @@ index 25c4e8f..8c562f4 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4122,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4134,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -2216,7 +2237,7 @@ index 25c4e8f..8c562f4 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4644,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4656,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -2225,7 +2246,7 @@ index 25c4e8f..8c562f4 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4684,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4696,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -2245,7 +2266,7 @@ index 25c4e8f..8c562f4 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4853,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4865,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -2254,7 +2275,7 @@ index 25c4e8f..8c562f4 100644
  void GlesDirect::discard_draws() { impl_->flush(true); }
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
-@@ -4585,6 +4887,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
+@@ -4585,6 +4899,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
  void GlesDirect::before_write(const void* data, std::size_t size) {
      impl_->before_write(reinterpret_cast<std::uintptr_t>(data), size);
  }
@@ -3664,7 +3685,7 @@ index 977e4f1..8e8aa4b 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..0f5c494 100644
+index 465317c..4b61947 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -3764,7 +3785,22 @@ index 465317c..0f5c494 100644
  void own_programs_are_listed() {
      char base[] = "/tmp/starlet-own-programs-XXXXXX";
      check(mkdtemp(base) != nullptr, "temporary directory");
-@@ -1314,6 +1397,22 @@ void large_texture_working_set() {
+@@ -1292,12 +1375,12 @@ void large_texture_working_set() {
+         }
+     }
+     const unsigned count = 400;
+-    const auto uploads = [&](const GlesLimits& limits) {
++    const auto uploads = [&](const GlesLimits& limits, unsigned frames = 3) {
+         GlesRenderer renderer(limits);
+         Fixture f;
+         const auto command = f.command();
+         Textures memory;
+-        for (unsigned frame = 0; frame < 3; ++frame) {
++        for (unsigned frame = 0; frame < frames; ++frame) {
+             for (unsigned i = 0; i < count; ++i) {
+                 f.bp(0x97, (0x8000 + i * 0x100) >> 5);
+                 renderer.draw_direct(f.decoder.state(), command, memory);
+@@ -1314,6 +1397,52 @@ void large_texture_working_set() {
      check(uploads(small) == count, "textures drawn every frame stay cached past the byte budget");
      small.direct.texture_bytes_in_use = 4096;
      check(uploads(small) > count, "the budget for textures in use still evicts");
@@ -3783,11 +3819,41 @@ index 465317c..0f5c494 100644
 +    check(crowded > count && crowded <= count + 2 * count / 4, "a frame that doesn't fit uploads only what doesn't fit");
 +    GlesLimits low;
 +    low.direct.memory_free = [] { return std::size_t{1} << 20; };
-+    check(uploads(low) >= count, "low memory shrinks the budget");
++    low.direct.texture_bytes = 4096;
++    check(uploads(low, 200) == count, "low memory never takes the textures in use");
++    std::size_t free = std::size_t{1} << 30;
++    GlesLimits kept;
++    kept.direct.texture_bytes = bytes * count;
++    kept.direct.texture_bytes_low = bytes * 8;
++    kept.direct.memory_free = [&free] { return free; };
++    GlesRenderer renderer{kept};
++    Fixture f;
++    Textures memory;
++    const auto draw_frames = [&](unsigned n, unsigned used) {
++        for (unsigned frame = 0; frame < n; ++frame) {
++            for (unsigned i = 0; i < used; ++i) {
++                f.bp(0x97, (0x8000 + i * 0x100) >> 5);
++                renderer.draw_direct(f.decoder.state(), f.command(), memory);
++            }
++            renderer.wait_until_idle();
++            renderer.present(640, 480);
++        }
++        return renderer.stats().direct;
++    };
++    draw_frames(1, count);
++    check(draw_frames(200, 20).texture_bytes == bytes * count, "unused textures stay while there is memory");
++    free = std::size_t{1} << 20;
++    const auto trimmed = draw_frames(64 * 20, 20);
++    check(trimmed.texture_bytes == bytes * 20 && trimmed.texture_uploads == count,
++          "low memory gives up the unused ones, and only those");
++    free = std::size_t{1} << 30;
++    draw_frames(64 * 10, 20);
++    draw_frames(1, count);
++    check(draw_frames(200, 20).texture_bytes == bytes * count, "and they stay again once there is room");
  }
  void direct_draw_path() {
      GlesRenderer renderer;
-@@ -1909,6 +2008,169 @@ void resident_copy_chain() {
+@@ -1909,6 +2038,169 @@ void resident_copy_chain() {
      fake::map_pattern = false;
      fake::read_pattern_row = 0;
  }
@@ -3957,7 +4023,7 @@ index 465317c..0f5c494 100644
  void dma_over_resident_copies() {
      Fixture f;
      f.memory.bytes.resize(512, 0xa5);
-@@ -3591,6 +3853,51 @@ void direct_batched_vertex_fog() {
+@@ -3591,6 +3883,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -4009,7 +4075,7 @@ index 465317c..0f5c494 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5202,6 +5509,8 @@ int main() {
+@@ -5202,6 +5539,8 @@ int main() {
          efb_layout_boundary();
          display_copy_boundary();
          repeated_presentation();
@@ -4018,7 +4084,7 @@ index 465317c..0f5c494 100644
          own_programs_are_listed();
          large_texture_working_set();
          direct_draw_path();
-@@ -5226,8 +5535,12 @@ int main() {
+@@ -5226,8 +5565,12 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -4031,7 +4097,7 @@ index 465317c..0f5c494 100644
          stamped_resident_copies();
          written_back_copies();
          known_copies();
-@@ -5263,6 +5576,8 @@ int main() {
+@@ -5263,6 +5606,8 @@ int main() {
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();

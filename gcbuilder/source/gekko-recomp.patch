@@ -954,7 +954,7 @@ index a491a07..eaa0270 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..d323fc6 100644
+index c582959..8207ff2 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1631,7 +1631,7 @@ index c582959..d323fc6 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1392,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1392,37 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1642,6 +1642,24 @@ index c582959..d323fc6 100644
 +                log("skip: %llu picture copies fell into frames that were left out\n",
 +                    static_cast<unsigned long long>(lost - std::exchange(lost_copies, lost)));
 +            }
++            // Automatic frame skip doesn't start for a while after each of these.
++            static std::uint64_t new_copies = 0;
++            if (const std::uint64_t made = s.new_copies; made != new_copies)
++                log("copies: %llu pictures copied that weren't before, the last one %ux%u to %08x\n",
++                    static_cast<unsigned long long>(made - std::exchange(new_copies, made)),
++                    (s.new_copy_size & 0x3FF) + 1, (s.new_copy_size >> 10 & 0x3FF) + 1, s.new_copy);
++            // Where the memory went: the process's own, shared (which holds the graphics buffers it has mapped), swapped out.
++            {
++                std::ifstream in("/proc/self/status");
++                unsigned long long own = 0, shared = 0, swapped = 0;
++                for (std::string line; std::getline(in, line);) {
++                    std::sscanf(line.c_str(), "RssAnon: %llu", &own);
++                    std::sscanf(line.c_str(), "RssShmem: %llu", &shared);
++                    std::sscanf(line.c_str(), "VmSwap: %llu", &swapped);
++                }
++                log("memory: %llu MB of its own, %llu MB shared, %llu MB swapped out; geometry %zu MB\n", own >> 10,
++                    shared >> 10, swapped >> 10, d.geometry_bytes >> 20);
++            }
 +            // Not in the guest thread's time above, which counts only its own work.
 +            log("waits: per frame %.2f ms standing still for %.1f picture reads or writes, longest %.1f ms\n",
 +                (sync.wait_ns - last_sync.wait_ns) / 1e6 / f, (sync.waits - last_sync.waits) / f,
@@ -1651,7 +1669,7 @@ index c582959..d323fc6 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1420,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1438,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -3195,7 +3213,7 @@ index 84d8741..4dd8d92 100644
  
  } // namespace gcrt
 diff --git a/runtime/include/gcrt/gx_starlet.hpp b/runtime/include/gcrt/gx_starlet.hpp
-index b14a8a0..e3eb6da 100644
+index b14a8a0..bb60d09 100644
 --- a/runtime/include/gcrt/gx_starlet.hpp
 +++ b/runtime/include/gcrt/gx_starlet.hpp
 @@ -32,10 +32,17 @@ public:
@@ -3216,19 +3234,21 @@ index b14a8a0..e3eb6da 100644
      virtual bool resident_in(std::uint32_t physical, std::uint32_t size) const {
          (void)physical;
          (void)size;
-@@ -51,8 +58,11 @@ public:
+@@ -51,8 +58,13 @@ public:
  struct GxStats {
      std::uint64_t bytes = 0, draws = 0, display_copies = 0, texture_copies = 0, draw_dones = 0, tokens = 0;
      std::uint64_t drawn_frames = 0;
-+    // Texture copies that the last kRepeats drawn frames had not made. lost: of these, in a frame that wasn't drawn.
++    // Texture copies that the last kRepeats drawn frames had not made, and that don't come back every now and then. lost:
++    // of these, in a frame that wasn't drawn. new_copy: the latest one's address and BP size register.
 +    std::uint64_t new_copies = 0, lost_copies = 0;
++    std::uint32_t new_copy = 0, new_copy_size = 0;
  };
  
 +constexpr unsigned kAutoSkip = ~0u;
  struct StarletOptions {
      int efb_height = 480;
      bool merge_primitives = false;
-@@ -60,16 +70,25 @@ struct StarletOptions {
+@@ -60,16 +72,25 @@ struct StarletOptions {
      // Most frames drawn per second, never two in a row. Skipped frames make no copies, so texture copies and EFB peeks
      // are one frame old.
      unsigned draw_rate = 0;
@@ -4637,7 +4657,7 @@ index 5988e2a..9277d24 100644
  
  } // namespace gcrt
 diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
-index 68fd25f..06d44c4 100644
+index 68fd25f..5f49783 100644
 --- a/runtime/src/gx_starlet.cpp
 +++ b/runtime/src/gx_starlet.cpp
 @@ -1,13 +1,17 @@
@@ -4817,28 +4837,42 @@ index 68fd25f..06d44c4 100644
          set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
      }
      void set(bool draw, std::uint64_t now) {
-@@ -96,6 +203,20 @@ struct Sink final : sg::CommandSink {
+@@ -96,6 +203,34 @@ struct Sink final : sg::CommandSink {
      DrawRate rate;
  
      std::map<std::uint32_t, unsigned> copy_targets;
 +    // Texture copies by destination, size and format, and the drawn frame that last made them.
-+    static constexpr std::uint64_t kRepeats = 8;
-+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> repeated;
++    // A game can also refresh one now and then: after kReturns such refreshes within kPause frames of each other, losing
++    // one costs no more than a picture that is a little old.
++    static constexpr std::uint64_t kRepeats = 8, kPause = 600;
++    static constexpr unsigned kReturns = 4;
++    struct Repeated {
++        std::uint64_t last = 0;
++        unsigned returns = 0;
++    };
++    std::map<std::pair<std::uint32_t, std::uint32_t>, Repeated> repeated;
 +    void note_texture_copy(std::uint32_t destination, std::uint32_t size, std::uint32_t command) {
-+        std::uint64_t& last = repeated[{destination, size ^ (command << 8)}];
-+        if (!last || stats.drawn_frames + 1 - last > kRepeats) {
-+            ++stats.new_copies;
-+            stats.lost_copies += !rate.drawing;
++        Repeated& copy = repeated[{destination, size ^ (command << 8)}];
++        const std::uint64_t frame = stats.drawn_frames + 1, since = frame - copy.last;
++        if (!copy.last || since > kRepeats) {
++            if (!copy.last || since > kPause) copy.returns = 0;
++            else ++copy.returns;
++            if (copy.returns < kReturns) {
++                ++stats.new_copies;
++                stats.lost_copies += !rate.drawing;
++                stats.new_copy = destination;
++                stats.new_copy_size = size;
++            }
 +        }
-+        if (rate.drawing) last = stats.drawn_frames + 1;
++        if (rate.drawing) copy.last = frame;
 +        if (repeated.size() > 512)
 +            for (auto at = repeated.begin(); at != repeated.end();)
-+                at = stats.drawn_frames + 1 - at->second > kRepeats ? repeated.erase(at) : std::next(at);
++                at = frame - at->second.last > kPause ? repeated.erase(at) : std::next(at);
 +    }
      bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          ++stats.draws;
          static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
-@@ -162,11 +283,29 @@ struct Sink final : sg::CommandSink {
+@@ -162,11 +297,29 @@ struct Sink final : sg::CommandSink {
              gx_token(static_cast<std::uint16_t>(value), address == BP_TOKEN_INTERRUPT);
              break;
          case BP_COPY: copy(state, value); break;
@@ -4868,7 +4902,7 @@ index 68fd25f..06d44c4 100644
      void copy(const sg::State& state, std::uint32_t command) {
          bool clear = command & kCopyClear;
          std::uint32_t source = (BP_COPY_SOURCE << 24) | state.bp(BP_COPY_SOURCE),
-@@ -174,21 +313,42 @@ struct Sink final : sg::CommandSink {
+@@ -174,21 +327,42 @@ struct Sink final : sg::CommandSink {
          std::uint32_t stride = (BP_COPY_STRIDE << 24) | (state.bp(BP_COPY_STRIDE) & 0x3FF);
          std::uint32_t destination = (state.bp(BP_COPY_DESTINATION) & 0x00FFFFFFu) << 5;
          if (command & kCopyDisplay) {
@@ -4920,7 +4954,7 @@ index 68fd25f..06d44c4 100644
              static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
              static std::map<std::uint64_t, unsigned> seen;
              if (log_copies) copy_targets[destination] = plan.format;
-@@ -210,7 +370,8 @@ struct Backend final : GxBackend {
+@@ -210,7 +384,8 @@ struct Backend final : GxBackend {
      Backend(GxRenderer* renderer, StarletOptions given) : options(given) {
          sink.renderer = renderer;
          sink.skip_draws = options.skip_draws;
@@ -4930,7 +4964,7 @@ index 68fd25f..06d44c4 100644
      }
      // The backend exists before boot() knows which console the disc is for.
      void make_decoder() {
-@@ -218,7 +379,7 @@ struct Backend final : GxBackend {
+@@ -218,7 +393,7 @@ struct Backend final : GxBackend {
          limits.merge_primitives = options.merge_primitives;
          limits.wii = wii();
          for (unsigned a : {0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u}) limits.filtered_bp.set(a);
@@ -4939,7 +4973,7 @@ index 68fd25f..06d44c4 100644
          sg::EfbLayout layout;
          layout.height = options.efb_height;
          decoder = std::make_unique<sg::Decoder>(memory, sink, limits, layout);
-@@ -280,11 +441,18 @@ struct Backend final : GxBackend {
+@@ -280,11 +455,18 @@ struct Backend final : GxBackend {
      std::uint32_t peek(bool depth, int x, int y) override {
          return sink.renderer ? sink.renderer->peek(depth, x, y) : 0;
      }
@@ -4960,7 +4994,7 @@ index 68fd25f..06d44c4 100644
      bool snapshot_ready(int index) const override { return sink.renderer->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return sink.renderer->peek_snapshot(index, depth, x, y, value);
-@@ -303,10 +471,18 @@ struct Backend final : GxBackend {
+@@ -303,10 +485,18 @@ struct Backend final : GxBackend {
  
  } // namespace
  
@@ -4981,7 +5015,7 @@ index 68fd25f..06d44c4 100644
      if (draw_requested) guest_rate.set(true, now_ns());
      else guest_rate.next_frame();
      draw_requested = false;
-@@ -316,7 +492,16 @@ bool begin_draw_pass() {
+@@ -316,7 +506,16 @@ bool begin_draw_pass() {
      return guest_rate.drawing;
  }
  
@@ -6211,7 +6245,7 @@ index 0000000..c01050f
 +    return 0;
 +}
 diff --git a/tests/draw_rate_run.cpp b/tests/draw_rate_run.cpp
-index 6390033..2db951f 100644
+index 6390033..f33bcff 100644
 --- a/tests/draw_rate_run.cpp
 +++ b/tests/draw_rate_run.cpp
 @@ -3,6 +3,7 @@
@@ -6222,7 +6256,7 @@ index 6390033..2db951f 100644
  #include <cstdint>
  #include <cstdio>
  #include <memory>
-@@ -100,6 +101,78 @@ int main() {
+@@ -100,6 +101,96 @@ int main() {
      display_copy();
      check(drawn() == 1, "a frame requested earlier draws");
  
@@ -6293,6 +6327,24 @@ index 6390033..2db951f 100644
 +    for (int i = 0; i < 2; ++i) texture_copy(0x00500000u + 0x10000u * i), display_copy();
 +    drawn();
 +    check(stats.new_copies == made + 3 && stats.lost_copies == 1, "a copy that only a skipped frame made is lost");
++    // A mirror, say, that the game refreshes only now and then.
++    gcrt::set_draw_skip(0);
++    for (int i = 0; i < 4; ++i) display_copy(); // the last skipped ones
++    drawn();
++    made = stats.new_copies;
++    const auto refresh = [&](unsigned times, unsigned every) {
++        for (unsigned i = 0; i < times; ++i) {
++            texture_copy(0x00600000u);
++            for (unsigned k = 0; k < every; ++k) display_copy();
++            drawn();
++        }
++        return stats.new_copies - made;
++    };
++    check(refresh(4, 20) == 4, "a copy that comes back after a while counts as new at first");
++    check(refresh(10, 20) == 4, "but not once it keeps coming back");
++    for (int i = 0; i < 700; ++i) display_copy();
++    drawn();
++    check(refresh(1, 1) == 5, "and again after a long pause");
 +    gcrt::set_draw_skip(gcrt::kAutoSkip);
 +    check(gcrt::auto_skip() && gcrt::begin_draw_pass() && gcrt::begin_draw_pass(), "automatic: every frame at first");
 +    gcrt::set_draw_skip(0);

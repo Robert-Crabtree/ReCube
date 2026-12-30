@@ -98,6 +98,7 @@ void forget(Entry e) {
     }
     if (b.offset) by_place.erase(place(int(e->first >> 32), b.offset));
     if (b.aside) aside_bytes -= b.size;
+    count.total -= b.size;
     buffers.erase(e);
 }
 void forget(Key k) {
@@ -166,6 +167,7 @@ int call(int fd, unsigned long request, void* arg) {
         std::lock_guard<std::mutex> l(lock);
         forget(key(fd, made->handle));
         buffers[key(fd, made->handle)].size = made->size;
+        count.total += made->size;
         return r;
     }
     // The handle may be one from before, of the same buffer, or a new one.
@@ -241,6 +243,7 @@ void keep(bool on) { enabled = on; }
 void set_kernel(const Kernel& k) { kernel() = k; }
 Stats stats() {
     std::lock_guard<std::mutex> l(lock);
+    count.aside = aside_bytes;
     return count;
 }
 void log(std::uint64_t frames) {
@@ -250,9 +253,9 @@ void log(std::uint64_t frames) {
     if (now.reused != before.reused && frames > frames_before) {
         const double n = double(frames - frames_before);
         std::printf("driver: per frame %.1f buffers taken out of its store with their old mapping, %.1f kernel calls "
-                    "saved; %.1f MB mapped and not in use\n",
+                    "saved; %.1f MB mapped and not in use; %zu MB of buffers, %zu MB of them put aside\n",
                     double(now.reused - before.reused) / n, double(now.saved - before.saved) / n,
-                    double(now.mapped) / (1 << 20));
+                    double(now.mapped) / (1 << 20), now.total >> 20, now.aside >> 20);
     }
     before = now;
     frames_before = frames;
