@@ -433,7 +433,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..1b1988f 100644
+index ad423d9..3bb23a3 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -441,7 +441,7 @@ index ad423d9..1b1988f 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 49u
++#define GCBE_TRANSLATOR 50u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -584,7 +584,7 @@ index 6af3a75..e761104 100644
  uint32_t gcbe_flags(const gcbe_program* p) { return p->flags; }
  void gcbe_dol_sha1(const gcbe_program* p, uint8_t out[20]) { std::memcpy(out, p->dol_sha1, 20); }
 diff --git a/cmake/gcbe.cmake b/cmake/gcbe.cmake
-index 9af98e2..0adb237 100644
+index 9af98e2..1661c8a 100644
 --- a/cmake/gcbe.cmake
 +++ b/cmake/gcbe.cmake
 @@ -23,7 +23,8 @@ add_library(gcbe_loader STATIC ${gcbe_root}/backend/loader.cpp)
@@ -597,7 +597,7 @@ index 9af98e2..0adb237 100644
  target_link_libraries(gcbe_modules PUBLIC gcbe_loader gcbe_translator)
  
  add_executable(gc-headless-gcbe ${gcbe_root}/tools/headless.cpp)
-@@ -132,6 +133,10 @@ if(GC_TESTS)
+@@ -132,6 +133,14 @@ if(GC_TESTS)
      add_executable(gc-layout-fallback ${gcbe_root}/tests/layout_fallback_run.cpp)
      target_link_libraries(gc-layout-fallback PRIVATE gcbe_translator)
      add_test(NAME layout_fallback COMMAND gc-layout-fallback "${CMAKE_CURRENT_BINARY_DIR}/layout-fallback")
@@ -605,6 +605,10 @@ index 9af98e2..0adb237 100644
 +    target_link_libraries(gc-hot-code PRIVATE gcbe_modules)
 +    set_target_properties(gc-hot-code PROPERTIES ENABLE_EXPORTS ON)
 +    add_test(NAME hot_code COMMAND gc-hot-code "${CMAKE_CURRENT_BINARY_DIR}/hot-code")
++    add_executable(gc-paged-memory ${gcbe_root}/tests/paged_memory_run.cpp)
++    target_link_libraries(gc-paged-memory PRIVATE gcbe_modules)
++    set_target_properties(gc-paged-memory PROPERTIES ENABLE_EXPORTS ON)
++    add_test(NAME paged_memory COMMAND gc-paged-memory "${CMAKE_CURRENT_BINARY_DIR}/paged-memory")
      find_package(Python3 COMPONENTS Interpreter)
      if(Python3_FOUND)
          add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
@@ -667,7 +671,7 @@ index a491a07..bea51af 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..dd2f221 100644
+index c582959..f92834a 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,7 @@
@@ -694,7 +698,23 @@ index c582959..dd2f221 100644
  #include "gcbe/loader.h"
  #include "gcbe/modules.hpp"
  #include "module_entries.hpp"
-@@ -697,9 +700,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -256,6 +259,7 @@ public:
+     // GCRT_EFB_DUMP=DIR writes the EFB before every 120th display copy.
+     std::string efb_dump;
+     unsigned copies = 0;
++    std::atomic<std::uint64_t> rejected{0};
+     void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
+         try {
+             r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
+@@ -264,6 +268,7 @@ public:
+             // the run.
+             static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
+             const bool fatal_error = r_.failed();
++            rejected.fetch_add(1, std::memory_order_relaxed);
+             if (rejected_[e.what()]++ && !strict && !fatal_error) return;
+             log("draw failed: %s\n", e.what());
+             log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
+@@ -697,9 +702,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -708,7 +728,7 @@ index c582959..dd2f221 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +723,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +725,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -728,7 +748,7 @@ index c582959..dd2f221 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +775,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +777,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -738,7 +758,7 @@ index c582959..dd2f221 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +789,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +791,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -758,7 +778,7 @@ index c582959..dd2f221 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +809,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +811,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -767,7 +787,7 @@ index c582959..dd2f221 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -798,8 +822,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -798,8 +824,44 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  // threads inherit the priority, so call it once the others exist.
  void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
@@ -812,7 +832,7 @@ index c582959..dd2f221 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +940,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +942,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -820,7 +840,7 @@ index c582959..dd2f221 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +960,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +962,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -845,7 +865,7 @@ index c582959..dd2f221 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +996,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +998,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -855,7 +875,7 @@ index c582959..dd2f221 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,23 +1007,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,23 +1009,25 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -884,7 +904,7 @@ index c582959..dd2f221 100644
                                        if (presenter) display.bind_without_window();
                                        else SDL_GL_MakeCurrent(display.window, display.gl);
  #ifdef PORT_HAS_OVERLAY
-@@ -971,6 +1035,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -971,6 +1037,10 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                                            gl_pthread = pthread_self();
                                            pthread_getcpuclockid(gl_pthread, &gl_clock);
                                            gl_known = true;
@@ -895,7 +915,7 @@ index c582959..dd2f221 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -1027,16 +1095,29 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1027,16 +1097,29 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          if (static bool raised = false; !raised) {
              raised = true;
              raise_guest_priority();
@@ -927,7 +947,7 @@ index c582959..dd2f221 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1093,6 +1174,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1093,6 +1176,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const std::uint64_t gl = gl_cpu_ns();
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
@@ -946,7 +966,19 @@ index c582959..dd2f221 100644
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
                  "%.2f ms (%.2f while GX busy); process %.2f ms; draws %llu\n",
                  frames / secs, (s.drawn_frames - stats.drawn) / secs, (field - stats.fields) / secs,
-@@ -1135,6 +1228,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,6 +1222,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                 log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
+                     static_cast<unsigned long long>(links),
+                     static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
++            static std::uint64_t last_rejected = 0;
++            if (const auto rejected = adapter.rejected.load(std::memory_order_relaxed); rejected != last_rejected) {
++                log("rejected: %.0f draws per frame left out, see \"draw failed\"\n", (rejected - last_rejected) / f);
++                last_rejected = rejected;
++            }
+             static GxSyncStats last_sync;
+             const GxSyncStats sync = gx_sync_stats();
+             if (sync.snapshot_tokens != last_sync.snapshot_tokens)
+@@ -1135,6 +1235,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -960,7 +992,7 @@ index c582959..dd2f221 100644
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
 diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
-index 90d1a0f..7b06cf8 100644
+index 90d1a0f..af166cc 100644
 --- a/recompiler/a64_backend.cpp
 +++ b/recompiler/a64_backend.cpp
 @@ -234,6 +234,7 @@ struct FunctionCode {
@@ -971,7 +1003,48 @@ index 90d1a0f..7b06cf8 100644
      std::size_t spilled = 0, instructions = 0, invalid = 0, spin_loops = 0;
  };
  
-@@ -5154,9 +5155,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -526,7 +527,8 @@ private:
+     // TBZ and TBNZ reach 32 KiB.
+     bool short_branches_ = true;
+     void io_check(unsigned ea, int cold, unsigned tmp = kT1) {
+-        // Valid addresses have bit 27 set only in the EFB and register window (gc_is_io).
++        // Valid addresses have bit 27 set only in the EFB and register window (gc_is_io) and the VM library's memory,
++        // which the calls for hardware reach too.
+         if (short_branches_) {
+             fix(cold, F_IMM14);
+             a_.tbz(ea, 27, 0, true);
+@@ -536,6 +538,12 @@ private:
+         a_.cmp_imm(tmp, 25);
+         jcc(a64::EQ, cold);
+     }
++    // Where the VM library's memory (gcrt::kPagedBase) must not take the cold path.
++    void hardware_check(unsigned ea, int skip) {
++        a_.lsr_imm(kT1, ea, 27);
++        a_.sub_imm(kT1, kT1, 25);
++        jz(kT1, skip, false);
++    }
+     void cold(std::function<void()> fn);
+     void logic_imm32(unsigned opc, unsigned rd, unsigned rn, std::uint32_t imm);
+ 
+@@ -2718,7 +2726,7 @@ void Compiler::emit_lmw(std::uint32_t pc, Insn i, bool load) {
+     unsigned ea = ea_d(a, i.simm(), true);
+     int bad = new_label();
+     bool check = needs_io_check(a, false, i.simm());
+-    if (check) io_check(ea, bad);
++    if (check) hardware_check(ea, bad);
+     if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, ea);
+     const std::uint8_t rk =
+         static_cast<std::uint8_t>(a64::kHostRef | (!check && a != 1 && a != 2 && a != 13 ? a64::kUnknownRef : 0));
+@@ -5128,7 +5136,7 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+         unsigned ea = ea_x(a, b, false);
+         int skip = new_label();
+         a_.logic_imm(false, 0, kT0, ea, ~31u);
+-        io_check(kT0, skip);
++        hardware_check(kT0, skip);
+         if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, kT0);
+         if (opt_.zero_mem && !analyzing_) refs_.push_back({a_.pos(), a64::kHostRef});
+         a_.ldstp(3, false, false, 2, a64::ZR, a64::ZR, kT0, 0);
+@@ -5154,9 +5162,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          flush(flush_here());
          a_.movx(0, xc_);
          a_.mov32(1, pc);
@@ -985,7 +1058,7 @@ index 90d1a0f..7b06cf8 100644
          return;
      case Op::tw:
      case Op::twi: emit_trap(pc, i, op); return;
-@@ -5677,6 +5680,10 @@ bool Compiler::finish() {
+@@ -5677,6 +5687,10 @@ bool Compiler::finish() {
              a_.emit(0);
          }
      }
@@ -996,7 +1069,7 @@ index 90d1a0f..7b06cf8 100644
      for (auto& fx : fixes_) {
          int target = label_pos_[static_cast<std::size_t>(fx.label)];
          if (target < 0) throw std::runtime_error("unbound label");
-@@ -6237,6 +6244,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6237,6 +6251,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
          import_index[kImportNames[i]] = i;
          imports.push_back(kImportNames[i]);
      }
@@ -1004,7 +1077,7 @@ index 90d1a0f..7b06cf8 100644
      std::vector<gcbe_reloc> relocs;
      for (auto off : adapters.hot_slots) relocs.push_back({off, I_HOT});
      stats = Stats{};
-@@ -6268,6 +6276,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6268,6 +6283,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              function_error(functions[n], e, error);
              return false;
          }
@@ -1015,7 +1088,7 @@ index 90d1a0f..7b06cf8 100644
          for (auto word : fc.entries) {
              if (!branch(word + 1, stubs[n].first) || !branch(word + 3, stubs[n].second)) return false;
          }
-@@ -6314,6 +6326,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6314,6 +6333,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              return false;
          }
      }
@@ -1191,11 +1264,34 @@ index 9e45a84..a465f25 100644
  template <class Fn> void each_waiting(Fn&& fn) {
      std::uint32_t t = read32(kActiveQueueHead);
      for (int n = 0; n < kMaxThreads && in_ram(t, kSize); ++n, t = read32(t + kActiveNext))
+diff --git a/runtime/include/gcrt/recomp.h b/runtime/include/gcrt/recomp.h
+index f35a31e..69892d6 100644
+--- a/runtime/include/gcrt/recomp.h
++++ b/runtime/include/gcrt/recomp.h
+@@ -165,8 +165,8 @@ void gc_watch_hit(uint32_t ea, uint32_t size, uint64_t value);
+ #endif
+ 
+ /* Hardware registers (0xCC000000, a Wii's 0xCD000000) and the EFB (0xC8000000) are the only mapped addresses with
+-   bit 27 set. */
+-static inline int gc_is_io(uint32_t ea) { return (ea & 0x08000000u) != 0; }
++   bit 27 set, but for the VM library's at 0x7E000000. */
++static inline int gc_is_io(uint32_t ea) { return (ea & 0xF8000000u) == 0xC8000000u; }
+ 
+ void gc_gather_burst(void);
+ /* Bytes past a completed burst open the next one. */
 diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
-index 7602cc9..d4896e5 100644
+index 7602cc9..1e6d05f 100644
 --- a/runtime/include/gcrt/runtime.hpp
 +++ b/runtime/include/gcrt/runtime.hpp
-@@ -69,6 +69,11 @@ void advance_virtual_time(std::uint64_t to_ns);
+@@ -13,6 +13,7 @@ namespace gcrt {
+ 
+ constexpr std::uint32_t kRamSize = 24u * 1024 * 1024;
+ constexpr std::uint32_t kAramSize = 16u * 1024 * 1024;
++constexpr std::uint32_t kPagedBase = 0x7E000000u, kPagedSize = 32u * 1024 * 1024; // the SDK's VM library
+ // Wii: mapped at 0x90000000 (cached) and 0xD0000000 (uncached).
+ constexpr std::uint32_t kMem2Size = 64u * 1024 * 1024;
+ constexpr std::uint32_t kMem2Physical = 0x10000000u;
+@@ -69,6 +70,11 @@ void advance_virtual_time(std::uint64_t to_ns);
  void set_virtual_deadline(std::uint64_t when_ns);
  std::uint64_t timebase();
  void set_timebase(std::uint64_t);
@@ -1207,7 +1303,7 @@ index 7602cc9..d4896e5 100644
  std::uint64_t ns_to_ticks(std::uint64_t);
  std::uint64_t ticks_to_ns(std::uint64_t);
  // fn runs on the guest thread, at a safepoint at or after the given time.
-@@ -78,6 +83,10 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
+@@ -78,6 +84,10 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
  void cancel(EventId);
  // Guest thread; true if any ran.
  bool run_due_events();
@@ -1303,7 +1399,7 @@ index 0000000..fd4e813
 +#endif
 +} // namespace gcrt
 diff --git a/runtime/src/cpu.cpp b/runtime/src/cpu.cpp
-index f579155..b54a110 100644
+index f579155..054e1db 100644
 --- a/runtime/src/cpu.cpp
 +++ b/runtime/src/cpu.cpp
 @@ -40,6 +40,8 @@ void log(const char* format, ...) {
@@ -1361,7 +1457,7 @@ index f579155..b54a110 100644
      std::uint32_t lo = 0x80000000u, hi = 0x80000000u + kRamSize;
      for (unsigned i = 0; i < program.count; ++i) {
          lo = std::min(lo, program.functions[i].start);
-@@ -277,8 +302,14 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
+@@ -277,12 +302,25 @@ void gc_mtspr(gc_ctx* c, uint32_t n, uint32_t value) {
          c->gqr[0] = value;
          return;
      case SPR_DEC: write_dec(value); return;
@@ -1378,7 +1474,18 @@ index f579155..b54a110 100644
      case SPR_DMAL:
          sprs[SPR_DMAL] = value;
          if (value & kDmaTrigger) locked_cache_dma();
-@@ -303,7 +334,30 @@ void gc_sc(gc_ctx*) {}
+         return;
++    case SPR_WPAR:
++        // Empties the pipe: GXRedirectWriteGatherPipe writes it after GXFlush, whose padding rarely ends on a burst.
++        // Bytes left over would shift what the game writes next.
++        gc_gather_burst();
++        gc_gp.fill = 0;
++        sprs[SPR_WPAR] = value;
++        return;
+     default: sprs[n & 1023] = value; return;
+     }
+ }
+@@ -303,7 +341,30 @@ void gc_sc(gc_ctx*) {}
  void hle_OSNotifyLink(gc_ctx*) { modules_changed(); }
  void hle_OSNotifyUnlink(gc_ctx*) { modules_changed(); }
  
@@ -1851,6 +1958,92 @@ index 68fd25f..a646e4a 100644
  
  GxBackend* starlet_backend(GxRenderer* renderer, StarletOptions options) { return new Backend(renderer, options); }
  const GxStats& gx_stats() { return stats; }
+diff --git a/runtime/src/io.cpp b/runtime/src/io.cpp
+index feba461..b393933 100644
+--- a/runtime/src/io.cpp
++++ b/runtime/src/io.cpp
+@@ -101,6 +101,9 @@ void gather_sync() {
+     if (gc_gp.fill >= 32) gc_gather_burst();
+ }
+ 
++// Translated code tests bit 27 alone, so accesses to the VM library's memory arrive here too.
++bool paged(std::uint32_t ea) { return !wii() && ea - kPagedBase < kPagedSize; }
++
+ [[noreturn]] void unmapped(const char* kind, std::uint32_t ea) {
+     fatal("%s of unmapped hardware address %08x", kind, ea);
+ }
+@@ -160,7 +163,10 @@ uint16_t gc_io_read16(uint32_t ea) {
+     }
+     std::uint32_t o;
+     Device* d = find(ea, o);
+-    if (!d) unmapped("16-bit read", ea);
++    if (!d) {
++        if (paged(ea)) return gc_ld16(gc_mem, ea);
++        unmapped("16-bit read", ea);
++    }
+     return static_cast<uint16_t>(d->read16(o));
+ }
+ 
+@@ -169,7 +175,10 @@ uint32_t gc_io_read32(uint32_t ea) {
+     if ((ea >> 24) == 0xC8) return efb ? efb->read32(ea) : 0;
+     std::uint32_t o;
+     Device* d = find(ea, o);
+-    if (!d) unmapped("32-bit read", ea);
++    if (!d) {
++        if (paged(ea)) return gc_ld32(gc_mem, ea);
++        unmapped("32-bit read", ea);
++    }
+     return d->read32(o);
+ }
+ 
+@@ -180,6 +189,7 @@ void gc_io_write8(uint32_t ea, uint8_t v) {
+         fifo_pipe->write(&v, 1);
+         return;
+     }
++    if (paged(ea)) return gc_st8(gc_mem, ea, v);
+     unmapped("8-bit write", ea);
+ }
+ 
+@@ -197,7 +207,10 @@ void gc_io_write16(uint32_t ea, uint16_t v) {
+     }
+     std::uint32_t o;
+     Device* d = find(ea, o);
+-    if (!d) unmapped("16-bit write", ea);
++    if (!d) {
++        if (paged(ea)) return gc_st16(gc_mem, ea, v);
++        unmapped("16-bit write", ea);
++    }
+     interrupt_check.store(true, std::memory_order_relaxed);
+     d->write16(o, v);
+ }
+@@ -217,7 +230,10 @@ void gc_io_write32(uint32_t ea, uint32_t v) {
+     }
+     std::uint32_t o;
+     Device* d = find(ea, o);
+-    if (!d) unmapped("32-bit write", ea);
++    if (!d) {
++        if (paged(ea)) return gc_st32(gc_mem, ea, v);
++        unmapped("32-bit write", ea);
++    }
+     interrupt_check.store(true, std::memory_order_relaxed);
+     d->write32(o, v);
+ }
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 65c63d0..4144c5d 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -158,6 +158,11 @@ bool memory_init() {
+         if (p == MAP_FAILED) return false;
+     }
+     close(fd);
++    // Games built with the SDK's VM library keep data at 0x7E000000, which it pages between MEM1 and ARAM by exceptions.
++    // Real memory there never faults, so its pager never runs.
++    if (!wii() && mmap(host(kPagedBase), kPagedSize, PROT_READ | PROT_WRITE,
++                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
++        return false;
+     if (wii()) {
+         fd = shared_memory(kMem2Size);
+         if (fd < 0) return false;
 diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
 index b515460..4d6ff00 100644
 --- a/runtime/src/os.cpp
@@ -1944,22 +2137,25 @@ index 3729dd5..f47d959 100644
      if (const char* d = std::getenv("GCRT_HEAP_DUMP")) {
          if (gc_ctx* c = current_context()) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5f0d452..13ec797 100644
+index 5f0d452..81aa563 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -18,6 +18,11 @@ add_executable(gc-gx-pending-finish-test gx_pending_finish_run.cpp)
+@@ -17,6 +17,14 @@ add_test(NAME gx_lifetime COMMAND gc-gx-lifetime-test)
+ add_executable(gc-gx-pending-finish-test gx_pending_finish_run.cpp)
  target_link_libraries(gc-gx-pending-finish-test PRIVATE gcrt)
  add_test(NAME gx_pending_finish COMMAND gc-gx-pending-finish-test)
- 
++add_executable(gc-gather-redirect-test gather_redirect_run.cpp)
++target_link_libraries(gc-gather-redirect-test PRIVATE gcrt)
++add_test(NAME gather_redirect COMMAND gc-gather-redirect-test)
++
 +add_executable(gc-gx-breakpoint-test gx_breakpoint_run.cpp)
 +target_link_libraries(gc-gx-breakpoint-test PRIVATE gcrt)
 +add_test(NAME gx_breakpoint COMMAND gc-gx-breakpoint-test)
 +add_test(NAME gx_breakpoint_sync COMMAND gc-gx-breakpoint-test --sync)
-+
+ 
  add_executable(gc-gx-fifo-test gx_fifo_run.cpp)
  target_link_libraries(gc-gx-fifo-test PRIVATE gcrt)
- add_test(NAME gx_fifo COMMAND gc-gx-fifo-test)
-@@ -26,6 +31,18 @@ add_executable(gc-draw-rate-test draw_rate_run.cpp)
+@@ -26,6 +34,18 @@ add_executable(gc-draw-rate-test draw_rate_run.cpp)
  target_link_libraries(gc-draw-rate-test PRIVATE gcrt)
  add_test(NAME draw_rate COMMAND gc-draw-rate-test)
  
@@ -2114,6 +2310,75 @@ index 6390033..799acd5 100644
      options.draw_rate = 1;
      const std::unique_ptr<gcrt::GxBackend> slow(gcrt::starlet_backend(nullptr, options));
      check(!gcrt::begin_draw_pass() && !gcrt::begin_draw_pass(), "passes wait for the gap");
+diff --git a/tests/gather_redirect_run.cpp b/tests/gather_redirect_run.cpp
+new file mode 100644
+index 0000000..6176da6
+--- /dev/null
++++ b/tests/gather_redirect_run.cpp
+@@ -0,0 +1,63 @@
++// Points the write-gather pipe at memory as the SDK's GXRedirectWriteGatherPipe does, with bytes of a flush left in it,
++// and back. The pipe drops them when WPAR is written.
++#include "gcrt/gx.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/runtime.hpp"
++
++#include <cstdio>
++
++namespace {
++unsigned failures = 0;
++void check(bool ok, const char* what) {
++    if (ok) return;
++    std::printf("FAIL %s\n", what);
++    ++failures;
++}
++
++constexpr std::uint32_t kPipe = 0xCC008000u, kWpar = 921;
++constexpr std::uint32_t kFifo = 0x00100000u, kFifoEnd = 0x00110000u - 32, kTarget = 0x00200000u, kVertices = 14;
++
++void set_fifo(std::uint32_t base, std::uint32_t end, std::uint32_t write) {
++    gcrt::write32(0xCC00300Cu, base);
++    gcrt::write32(0xCC003010u, end);
++    gcrt::write32(0xCC003014u, write);
++}
++void pad(unsigned bytes) {
++    for (unsigned i = 0; i < bytes; ++i) gcrt::write8(kPipe, 0);
++}
++} // namespace
++
++int main() {
++    if (!gcrt::memory_init()) return 2;
++    gcrt::io_init();
++    gcrt::gx_init(nullptr, false);
++    gc_ctx context{};
++    set_fifo(kFifo, kFifoEnd, kFifo);
++
++    // 46 bytes: one burst for the FIFO and 14 that the game takes for lost.
++    gcrt::write32(kPipe, 0x11223344u);
++    pad(42);
++    gc_mtspr(&context, kWpar, 0x0C008000u);
++    check(gc_gp.fill == 0, "writing WPAR empties the pipe");
++    check((gc_mfspr(&context, kWpar) & 1) == 0, "the pipe reads as drained");
++    check(gcrt::read32(0x80000000u + kFifo) == 0x11223344u, "the complete burst reached the FIFO");
++    check((gcrt::read32(0xCC003014u) & 0x03FFFFE0u) == kFifo + 32, "the FIFO moved by one burst");
++
++    set_fifo(0, 0x04000000u, kTarget);
++    for (std::uint32_t i = 0; i < 3 * kVertices; ++i) gcrt::write32(kPipe, 0x3F800000u + i);
++    pad(31);
++    gc_mtspr(&context, kWpar, 0x0C008000u);
++    bool in_place = true;
++    for (std::uint32_t i = 0; i < 3 * kVertices; ++i)
++        in_place &= gcrt::read32(0x80000000u + kTarget + 4 * i) == 0x3F800000u + i;
++    check(in_place, "redirected vertices start at the target");
++
++    set_fifo(kFifo, kFifoEnd, kFifo + 32);
++    gcrt::write32(kPipe, 0x55667788u);
++    pad(28);
++    gcrt::gx_flush();
++    check(gcrt::read32(0x80000000u + kFifo + 32) == 0x55667788u, "commands after the restore start a burst");
++
++    std::printf("gather redirect: %u failures\n", failures);
++    return failures ? 1 : 0;
++}
 diff --git a/tests/gx_breakpoint_run.cpp b/tests/gx_breakpoint_run.cpp
 new file mode 100644
 index 0000000..9486916
@@ -2429,6 +2694,86 @@ index 0000000..df76097
 +    if (failures) return 1;
 +    std::printf("hot code: ok\n");
 +    return 0;
++}
+diff --git a/tests/paged_memory_run.cpp b/tests/paged_memory_run.cpp
+new file mode 100644
+index 0000000..aaec4cb
+--- /dev/null
++++ b/tests/paged_memory_run.cpp
+@@ -0,0 +1,74 @@
++// The memory of the SDK's VM library at 0x7E000000, whose addresses have bit 27 set as hardware's do.
++// Usage: gc-paged-memory WORK_PREFIX
++#include "a64_translate.hpp"
++#include "dol_writer.hpp"
++#include "gcbe/loader.h"
++#include "gcrt/runtime.hpp"
++#include "program.hpp"
++
++#include <cstdio>
++#include <string>
++
++namespace {
++constexpr std::uint32_t kText = 0x80003100u, kBlr = 0x4E800020u, kValue = 0x12345678u, kStack = 0x80130000u;
++int failures = 0;
++void check(bool ok, const char* what, bool checked) {
++    if (!ok) std::printf("FAIL %s%s\n", what, checked ? " with hardware checks" : ""), ++failures;
++}
++
++void run(const std::string& base, bool checked) {
++    dolw::Words code;
++    // Two stores through one register at one offset look like a gather pipe: its accesses are checked from then on.
++    if (checked) code = {0x90830004u, 0x90830004u};
++    for (std::uint32_t w : {
++             0x90830004u, 0x80A30004u,                           // stw r4,4(r3); lwz r5
++             0x98830009u, 0x88C30009u,                           // stb r4,9(r3); lbz r6
++             0xB083000Cu, 0xA0E3000Cu,                           // sth r4,12(r3); lhz r7
++             0xD8230010u, 0xC8430010u,                           // stfd f1,16(r3); lfd f2
++             0x39030020u, 0x90880000u, 0x9088001Cu,              // addi r8,r3,32; stw r4,0(r8); stw r4,28(r8)
++             0x7C0047ECu, 0x8128001Cu,                           // dcbz 0,r8; lwz r9,28(r8)
++             0x3D407E01u, 0x908A0008u, 0x816A0008u,              // lis r10,0x7E01; stw r4,8(r10); lwz r11
++             0x90A10008u, 0x90C1000Cu, 0x90E10010u,              // stw r5,8(r1); stw r6,12(r1); stw r7,16(r1)
++             0xD8410018u, 0x91210020u, 0x91610024u,              // stfd f2,24(r1); stw r9,32(r1); stw r11,36(r1)
++             0xBFA30040u, 0x3BA00000u, 0xBBA30040u, kBlr})       // stmw r29,64(r3); li r29,0; lmw r29
++        code.push_back(w);
++    gcbe::Request request;
++    request.dol_bytes = dolw::image(kText, code, 0x80800000u, dolw::Bytes(0x20));
++    request.options.zero_mem = gcrt::memory_zero_based();
++    request.out = base + (checked ? ".checked.gcbe" : ".gcbe");
++    gcbe::Stats stats;
++    std::string error;
++    char message[256] = "";
++    check(gcbe::translate_files(request, stats, {}, error), "translates", checked);
++    gcbe_program* program = gcbe_load(request.out.c_str(), message, sizeof message);
++    check(program && gcbe_function_count(program) == 1, "loads", checked);
++    if (!program) return;
++    for (const std::uint32_t at : {0x7E000000u, 0x7F000100u, 0x7FFFFF00u, 0x80200000u}) {
++        gc_ctx c{};
++        c.mem = gc_mem;
++        c.r[1] = kStack;
++        c.r[3] = at;
++        c.r[4] = kValue;
++        c.r[29] = 29;
++        c.r[31] = 31;
++        c.f[1] = 1.5;
++        gcbe_functions(program)[0].func(&c);
++        const auto saved = [](std::uint32_t offset) { return gcrt::read32(kStack + offset); };
++        check(saved(8) == kValue && saved(12) == 0x78 && saved(16) == 0x5678 && saved(24) == 0x3FF80000u,
++              "stores read back", checked);
++        check(saved(32) == 0 && gcrt::read32(at + 32) == 0, "dcbz clears", checked);
++        check(saved(36) == kValue && gcrt::read32(0x7E010008u) == kValue, "a known address", checked);
++        check(c.r[29] == 29 && c.r[31] == 31, "lmw and stmw", checked);
++        check(gcrt::read32(at + 4) == kValue, "the runtime sees it", checked);
++    }
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc != 2 || !gcrt::memory_init()) return 2;
++    gcrt::cpu_init({});
++    run(argv[1], false);
++    run(argv[1], true);
++    std::printf("paged memory: %d failures\n", failures);
++    return failures != 0;
 +}
 diff --git a/tests/rfi_run.cpp b/tests/rfi_run.cpp
 new file mode 100644

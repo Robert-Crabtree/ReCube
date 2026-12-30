@@ -3,8 +3,11 @@
 #include "../translate.hpp"
 #include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
+#include "gcrt/runtime.hpp"
 #include <cstdio>
 #include <unistd.h>
+// report.cpp needs them for the file of a game that hangs, which is not tested here.
+uint8_t* gc_mem; std::uint8_t* gcrt::aram() { return nullptr; }
 const gcrt::GxStats& gcrt::gx_stats() { static GxStats s; return s; }
 void gcrt::set_draw_skip(unsigned) {}
 bool gcrt::record_frames(const std::string&, unsigned, const std::string&) { return false; }

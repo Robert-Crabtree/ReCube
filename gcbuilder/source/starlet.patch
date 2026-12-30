@@ -1595,6 +1595,32 @@ index 38f1868..775adac 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
+diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
+index 0ec6db0..6b6637f 100644
+--- a/src/gx/texture.cpp
++++ b/src/gx/texture.cpp
+@@ -273,16 +273,15 @@ TextureResult describe_texture(const State& state, std::uint8_t map, TextureCmpr
+     d.sampler.wrap_t = static_cast<TextureWrap>(t);
+     d.sampler.min_filter = static_cast<TextureMinFilter>(filter);
+     d.sampler.linear_magnification = (m0 & 16) != 0;
+-    d.sampler.edge_lod = (m0 & 256) == 0;
++    // Games set anisotropy with diagonal LOD against the SDK's advice (Metroid Prime), and hardware draws them.
++    d.sampler.edge_lod = (m0 & 256) == 0 || aniso != 0;
+     const int bias = (m0 >> 9) & 255;
+     d.sampler.lod_bias_thirtyseconds = static_cast<std::int16_t>(bias < 128 ? bias : bias - 256);
+     d.sampler.bias_clamp = (m0 & 0x200000) != 0;
+     d.sampler.anisotropy = static_cast<std::uint8_t>(1u << aniso);
+-    d.sampler.min_lod_sixteenths = static_cast<std::uint8_t>(m1);
+-    d.sampler.max_lod_sixteenths = static_cast<std::uint8_t>(m1 >> 8);
+-    if (d.sampler.min_lod_sixteenths > d.sampler.max_lod_sixteenths || d.sampler.max_lod_sixteenths > 160 ||
+-        (aniso != 0 && !d.sampler.edge_lod))
+-        return failure(TextureError::unsupported_state, "invalid LOD range or diagonal anisotropy");
++    // The maximum LOD wins over a larger minimum, and no texture has a level past 10.
++    d.sampler.max_lod_sixteenths = static_cast<std::uint8_t>(std::min((m1 >> 8) & 255, 160u));
++    d.sampler.min_lod_sixteenths = std::min(static_cast<std::uint8_t>(m1), d.sampler.max_lod_sixteenths);
+     d.width = static_cast<std::uint16_t>((image & 1023) + 1);
+     d.height = static_cast<std::uint16_t>(((image >> 10) & 1023) + 1);
+     const auto& extent = state.texture_extent(map);
 diff --git a/src/gx/trace/recorder.cpp b/src/gx/trace/recorder.cpp
 index a49f8b1..685dd88 100644
 --- a/src/gx/trace/recorder.cpp
@@ -2150,6 +2176,19 @@ index 577593e..c0e5eb3 100644
          memory_the_drain_does_not_name_is_not_found();
          a_copy_destination_is_not_read();
          versions_advance_the_generation();
+diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
+index 03d0da0..a804aa0 100644
+--- a/tests/gx/draw_tests.cpp
++++ b/tests/gx/draw_tests.cpp
+@@ -711,7 +711,7 @@ void rejection_and_limits() {
+     check(!bad && bad.status.error == DrawError::missing_input, "missing raster channel rejected");
+     f.xf(0x1009, 1);
+     const std::pair<unsigned, unsigned> unsupported[] = {
+-        {0x83, 4u << 5}, {0x83, 1u << 19}, {0x83, 1u << 21}, {0x87, 1}, {0x33, 0x20003}};
++        {0x83, 4u << 5}, {0x83, 1u << 19}, {0x83, 1u << 21}, {0x33, 0x20003}};
+     for (auto [reg, value] : unsupported) {
+         Fixture t;
+         t.bp(reg, value);
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
 index 465317c..f535b73 100644
 --- a/tests/gx/gles/renderer_tests.cpp
@@ -2398,6 +2437,54 @@ index b0b9f0e..5f4c8d9 100644
          generated_shader_contract();
          if (argc == 3 && std::string(argv[1]) == "--emit-shaders") emit_cases(argv[2]);
          else require(argc == 1, "usage: starlet_gx_tev_tests [--emit-shaders directory]");
+diff --git a/tests/gx/texture_tests.cpp b/tests/gx/texture_tests.cpp
+index 6d84ec2..013fe7c 100644
+--- a/tests/gx/texture_tests.cpp
++++ b/tests/gx/texture_tests.cpp
+@@ -422,6 +422,25 @@ void mipmaps_and_samplers() {
+     }
+ }
+ void sampler_boundaries() {
++    // As hardware takes them: Metroid Prime sets 4x anisotropy with diagonal LOD, mode 0 1001d5.
++    struct {
++        unsigned m0, m1;
++        int min, max, anisotropy;
++    } const accepted[] = {{0x1001d5u, 0x1000u, 0, 16, 4},
++                          {(1u << 19) | 256u, 0u, 0, 0, 2},
++                          {0u, 32u | (16u << 8), 16, 16, 1},
++                          {0u, 200u | (255u << 8), 160, 160, 1}};
++    for (const auto& a : accepted) {
++        Test t;
++        t.setup(1, 1, 1, 0, a.m0, a.m1);
++        t.memory.image.assign(64, 1);
++        const auto r = t.capture();
++        ok(r);
++        const auto& s = r.snapshot->descriptor().sampler;
++        check(s.min_lod_sixteenths == a.min && s.max_lod_sixteenths == a.max && s.anisotropy == a.anisotropy &&
++                  s.edge_lod,
++              "sampler state against the SDK's advice");
++    }
+     for (unsigned bias : {0u, 127u, 128u, 255u}) {
+         Test t;
+         t.setup(1, 1, 1, 0, 256u | (bias << 9), 160u | (160u << 8));
+@@ -518,14 +537,12 @@ void failures_and_ownership() {
+         error(t.capture(), TextureError::unsupported_format);
+     }
+     for (unsigned m :
+-         {3u, 12u, 3u << 5, 7u << 5, 3u << 19, 1u << 17, 1u << 18, 1u << 22, 1u << 23, (1u << 19) | 256u}) {
++         {3u, 12u, 3u << 5, 7u << 5, 3u << 19, 1u << 17, 1u << 18, 1u << 22, 1u << 23}) {
+         t.setup(1, 1, 1, 0, m);
+         error(t.capture(), TextureError::unsupported_state);
+     }
+-    for (unsigned m : {161u << 8, 32u | (16u << 8), 1u << 16}) {
+-        t.setup(1, 1, 1, 0, 0, m);
+-        error(t.capture(), TextureError::unsupported_state);
+-    }
++    t.setup(1, 1, 1, 0, 0, 1u << 16);
++    error(t.capture(), TextureError::unsupported_state);
+     t.setup(1, 7, 1, 0, 1u << 5);
+     error(t.capture(), TextureError::unsupported_state);
+     t.setup(1, 1, 1);
 diff --git a/tests/gx/vertex_stream_tests.cpp b/tests/gx/vertex_stream_tests.cpp
 index 7f86af5..2ec5f83 100644
 --- a/tests/gx/vertex_stream_tests.cpp
