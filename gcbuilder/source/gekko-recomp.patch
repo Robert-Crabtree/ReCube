@@ -671,7 +671,7 @@ index a491a07..bea51af 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..f92834a 100644
+index c582959..6a066ca 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,7 @@
@@ -915,19 +915,59 @@ index c582959..f92834a 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -1027,16 +1097,29 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
-         if (static bool raised = false; !raised) {
-             raised = true;
-             raise_guest_priority();
-+            counters_start("game");
-+            if (gx_thread) gx_post([] { counters_start("GX"); });
+@@ -1015,6 +1085,43 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     };
+     static Stats stats;
+     static bool sampling = false;
++    // On the guest thread, once.
++    auto measure_guest = [&, gx_thread] {
++        if (static bool raised = false; std::exchange(raised, true)) return;
++        raise_guest_priority();
++        counters_start("game");
++        if (gx_thread) gx_post([] { counters_start("GX"); });
 +#ifdef GCRT_WITH_GCBE
-+            if (learns && learn_hot_code) {
-+                learn_hot_code();
-+                if (gx_thread) gx_post([] { gcbe::profile_this_thread("GX"); });
-+            }
++        if (learns && learn_hot_code) {
++            learn_hot_code();
++            if (gx_thread) gx_post([] { gcbe::profile_this_thread("GX"); });
++        }
 +#endif
++    };
++    // Every 5 seconds: has the game shown a new picture? Not part of the retrace, which a game that stops before VIInit
++    // never reaches.
++    std::function<void()> watch = [&] {
++        static std::uint64_t copies = 0;
++        static unsigned still = 0, told = 0;
++        measure_guest();
++        poll_quit();
++        const std::uint64_t now = gx_stats().display_copies;
++        still = now != std::exchange(copies, now) ? 0 : still + 1;
++        if (still == 2 && told < 3) {
++            ++told;
++            log("stuck: no new picture for 10 seconds, %llu so far\n", static_cast<unsigned long long>(now));
++            log_stuck();
++        }
++        std::string places;
++#ifdef GCRT_WITH_GCBE
++        gcbe::hot_code_collect();
++        places = gcbe::hot_code_recent();
++#endif
++        if (static bool reported = false; still == 3 && game.stuck && !std::exchange(reported, true))
++            game.stuck(machine_state() + "places\n" + places);
++        schedule_in(5000000000ull, watch);
++    };
++    if (!std::getenv("GCRT_VIRTUAL_TIME")) schedule_in(5000000000ull, watch);
+     options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx,
+                        profile_gl](std::uint32_t xfb, std::uint64_t field) {
+         if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
+@@ -1024,19 +1131,21 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             else sampler_start(1000);
+             sampling = true;
          }
+-        if (static bool raised = false; !raised) {
+-            raised = true;
+-            raise_guest_priority();
+-        }
++        measure_guest();
          poll_quit();
          pads.update();
 +        if (field % 60 == 0) {
@@ -947,26 +987,7 @@ index c582959..f92834a 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1093,6 +1176,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
-             const std::uint64_t gl = gl_cpu_ns();
-             const sg::GlesStats r = renderer.stats();
-             const double f = frames ? frames : 1.0;
-+            static unsigned still = 0, told = 0;
-+            still = frames ? 0 : still + 1;
-+            if (still == 2 && told < 3) {
-+                ++told;
-+                log_stuck();
-+            }
-+            std::string places;
-+#ifdef GCRT_WITH_GCBE
-+            places = gcbe::hot_code_recent();
-+#endif
-+            if (static bool reported = false; still == 3 && game.stuck && !std::exchange(reported, true))
-+                game.stuck(machine_state() + "places\n" + places);
-             log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-                 "%.2f ms (%.2f while GX busy); process %.2f ms; draws %llu\n",
-                 frames / secs, (s.drawn_frames - stats.drawn) / secs, (field - stats.fields) / secs,
-@@ -1127,6 +1222,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,6 +1236,11 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -978,7 +999,7 @@ index c582959..f92834a 100644
              static GxSyncStats last_sync;
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
-@@ -1135,6 +1235,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1249,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1531,10 +1552,27 @@ index 7e374ce..0915ea0 100644
      if (!disc) return false;
      try {
 diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
-index e2c2474..d877857 100644
+index e2c2474..11bc559 100644
 --- a/runtime/src/dsp.cpp
 +++ b/runtime/src/dsp.cpp
-@@ -372,6 +372,7 @@ struct DspInterface final : Device {
+@@ -166,8 +166,14 @@ struct ModelDsp {
+         recorder.microcode(hash, iram_mmem, iram_length, static_cast<std::uint16_t>(init_vector));
+         mail_thread = std::this_thread::get_id();
+         ucode = starlet::dsp::create_microcode(hash, *out, model_options());
+-        log("DSP: microcode %08x (%u bytes at %08x, entry %04x): %s\n", hash, iram_length, iram_mmem, init_vector,
+-            ucode ? ucode->name() : "no model");
++        bool alike = false;
++        if (!ucode && phys_ok(iram_mmem, iram_length)) {
++            ucode = starlet::dsp::create_microcode(starlet::dsp::recognise_ax(phys(iram_mmem), iram_length), *out,
++                                                   model_options());
++            alike = ucode != nullptr;
++        }
++        log("DSP: microcode %08x (%u bytes at %08x, entry %04x): %s%s\n", hash, iram_length, iram_mmem, init_vector,
++            ucode ? ucode->name() : "no model", alike ? ", recognised by its code" : "");
+         if (ucode) ucode->start();
+     }
+ };
+@@ -372,6 +378,7 @@ struct DspInterface final : Device {
          ai_window = now;
          ai_low = INT64_MAX;
      }
@@ -1542,7 +1580,7 @@ index e2c2474..d877857 100644
      void start_ai() {
          stop_ai();
          ai_due = ai_window = now_ns();
-@@ -397,6 +398,7 @@ struct DspInterface final : Device {
+@@ -397,6 +404,7 @@ struct DspInterface final : Device {
              const std::uint8_t* p = phys(address);
              for (std::uint32_t i = 0; i < frames * 2; ++i)
                  samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
@@ -1550,7 +1588,7 @@ index e2c2474..d877857 100644
              steer(now, sink(samples.data(), frames, rate()));
          }
          // The DMA runs on while the guest is late. The blocks it owes follow at up to twice the rate, which leaves the
-@@ -408,6 +410,9 @@ struct DspInterface final : Device {
+@@ -408,6 +416,9 @@ struct DspInterface final : Device {
          ai_period = std::max(ai_due, now + length / 2) - now;
          ai_event = schedule_at(now + ai_period, [this] {
              ai_event = 0;
@@ -1560,7 +1598,7 @@ index e2c2474..d877857 100644
              regs[5] |= CR_AIDINT;
              interrupts_changed();
              if (regs[0x36 / 2] & 0x8000) play_block();
-@@ -529,6 +534,17 @@ void dsp_finish() {
+@@ -529,6 +540,17 @@ void dsp_finish() {
      recorder.close();
  }
  

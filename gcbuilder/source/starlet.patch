@@ -44,6 +44,19 @@ index 0ca0127..1ac9f85 100644
  
  ### Menu options
  
+diff --git a/docs/DSP-microcode.md b/docs/DSP-microcode.md
+index 997d899..57fcc17 100644
+--- a/docs/DSP-microcode.md
++++ b/docs/DSP-microcode.md
+@@ -16,6 +16,8 @@ CPU's mails to `Microcode::mail` in order. The model answers through `Host` with
+ | The SDK's AX library, Resident Evil 4 (GRBE08, 7936 bytes) | `3ea5d488` | `src/dsp/ax.cpp` |
+ | Early AX, as MusyX uploads it, Mario Party 4 (GMPE01, 6624 bytes) | `64bc6168` | `src/dsp/ax.cpp` |
+ 
++The SDK shipped AX in many builds. `recognise_ax` finds them by their code and picks one of the two AX models.
++
+ The JAudio models share `src/dsp/jaudio_dsp.cpp`, which keeps the microcode's data memory and arithmetic. The AX model also uses the
+ mixing routines and coefficients of the free DSP ROM (`include/starlet/dsp/coef_rom.hpp`).
+ 
 diff --git a/docs/GLES-renderer.md b/docs/GLES-renderer.md
 index 92cb966..7e4ddcc 100644
 --- a/docs/GLES-renderer.md
@@ -99,6 +112,20 @@ index 45bed2d..07ec1bc 100644
 +
  // By magic word, otherwise by extension.
  std::unique_ptr<DiscImage> open_disc_image(const std::string& path);
+ 
+diff --git a/include/starlet/dsp/microcode.hpp b/include/starlet/dsp/microcode.hpp
+index 9c44c63..931bb2c 100644
+--- a/include/starlet/dsp/microcode.hpp
++++ b/include/starlet/dsp/microcode.hpp
+@@ -82,6 +82,9 @@ public:
+ 
+ // FNV-1a over the IRAM image as the boot ROM uploads it.
+ std::uint32_t microcode_hash(const std::uint8_t* iram, std::uint32_t size);
++// The SDK shipped AX in many builds, which differ in what the model leaves alone. Reads which of the two modelled
++// layouts an image has from its code: its hash (kAxHash, kAxEarlyHash), or 0 when it isn't AX.
++std::uint32_t recognise_ax(const std::uint8_t* iram, std::uint32_t size);
+ // nullptr for a microcode without a model. The host outlives the model.
+ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host&, const Options& = {});
  
 diff --git a/include/starlet/gx/decoder.hpp b/include/starlet/gx/decoder.hpp
 index 01dd104..555a68f 100644
@@ -1038,6 +1065,47 @@ index 604120b..f85ca10 100644
      if (be32(head + 0x1c) == gamecube_magic || be32(head + 0x18) == wii_magic) return std::make_unique<IsoImage>(path);
      if (ends_with_lower(path, ".wia") || ends_with_lower(path, ".rvz")) return std::make_unique<WiaImage>(path);
      if (ends_with_lower(path, ".iso") || ends_with_lower(path, ".gcm")) return std::make_unique<IsoImage>(path);
+diff --git a/src/dsp/ax.cpp b/src/dsp/ax.cpp
+index 2b62aad..6526997 100644
+--- a/src/dsp/ax.cpp
++++ b/src/dsp/ax.cpp
+@@ -211,6 +211,7 @@ private:
+             const u16 command = next_word();
+             if (verbosity_ > 1) logf(host_, "DSP: AX command %x", command);
+             if (command > v_.last_command) {
++                unsupported("command %x", command);
+                 host_.send_mail(0xBAAD0000u | command, false);
+                 wait_ = Wait::stalled;
+                 return;
+@@ -863,6 +864,28 @@ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
+ 
+ } // namespace
+ 
++std::uint32_t recognise_ax(const std::uint8_t* iram, std::uint32_t size) {
++    const auto has = [&](std::initializer_list<u16> words) {
++        const u32 count = static_cast<u32>(words.size());
++        for (u32 at = 0; at + count <= size / 2; ++at) {
++            u32 n = 0;
++            for (u16 word : words) {
++                if (iram[(at + n) * 2] != word >> 8 || iram[(at + n) * 2 + 1] != (word & 0xFF)) break;
++                ++n;
++            }
++            if (n == count) return true;
++        }
++        return false;
++    };
++    // The greeting DCD10000 with its interrupt, the wait for BABE and the answer to an unknown command.
++    if (!has({0x16FC, 0xDCD1, 0x16FD, 0x0000, 0x16FB, 0x0001}) || !has({0x009F, 0xBABE}) || !has({0x16FC, 0xBAAD}))
++        return 0;
++    // The DMA that loads a parameter block to 0B80: early AX's has no low-pass filter and one mixer control field.
++    // Dolphin gives all later builds one layout, so this does for a block of another size too: a game whose sound
++    // library never hears from the DSP stops for good.
++    return has({0x16CD, kPb, 0x16C9, 0x0000, 0x16CB, 0x00C0}) ? kAxEarlyHash : kAxHash;
++}
++
+ std::unique_ptr<Microcode> create_ax(Host& host, std::uint32_t hash, const Options& options) {
+     if (hash == kAxEarlyHash) return std::make_unique<Ax<true>>(host, options);
+     return std::make_unique<Ax<false>>(host, options);
 diff --git a/src/gx/decoder.cpp b/src/gx/decoder.cpp
 index 789c58c..3c92621 100644
 --- a/src/gx/decoder.cpp
@@ -2176,6 +2244,59 @@ index 577593e..c0e5eb3 100644
          memory_the_drain_does_not_name_is_not_found();
          a_copy_destination_is_not_read();
          versions_advance_the_generation();
+diff --git a/tests/dsp/ax_tests.cpp b/tests/dsp/ax_tests.cpp
+index 9a9069c..4086eda 100644
+--- a/tests/dsp/ax_tests.cpp
++++ b/tests/dsp/ax_tests.cpp
+@@ -90,6 +90,31 @@ void coefficients() {
+     check(microcode_hash(bytes, sizeof bytes) == 0x497DE88Eu, "coef ROM: equals Dolphin's dsp_coef.bin");
+ }
+ 
++// Builds of the SDK's AX that aren't in the table by hash are told apart by the parameter block they load.
++void other_builds() {
++    const auto image = [](std::uint16_t pb_bytes, std::uint16_t greeting) {
++        std::vector<std::uint8_t> bytes;
++        for (std::uint16_t w : std::initializer_list<std::uint16_t>{
++                 0x0000, 0x16FC, greeting, 0x16FD, 0x0000, 0x16FB, 0x0001, 0x009F, 0xBABE, 0x16FC, 0xBAAD, 0x2EFD,
++                 0x16CD, 0x0B80, 0x16C9, 0x0000, 0x16CB, pb_bytes}) {
++            bytes.push_back(static_cast<std::uint8_t>(w >> 8));
++            bytes.push_back(static_cast<std::uint8_t>(w));
++        }
++        return bytes;
++    };
++    const auto of = [&](std::uint16_t pb_bytes, std::uint16_t greeting) {
++        const auto bytes = image(pb_bytes, greeting);
++        return recognise_ax(bytes.data(), static_cast<std::uint32_t>(bytes.size()));
++    };
++    check(of(0xC4, 0xDCD1) == kAxHash, "ax: a block of 98 words is the later layout");
++    check(of(0xC0, 0xDCD1) == kAxEarlyHash, "ax: a block of 96 words is the early layout");
++    check(of(0xD0, 0xDCD1) == kAxHash, "ax: any other block is taken for the later layout");
++    check(of(0xC4, 0xF355) == 0, "ax: another greeting is no AX");
++    const auto cut = image(0xC4, 0xDCD1);
++    check(recognise_ax(cut.data(), 16) == 0 && recognise_ax(cut.data(), 0) == 0,
++          "ax: reads only the image");
++}
++
+ void protocol() {
+     FakeHost host;
+     auto m = create_microcode(kAxHash, host);
+@@ -110,7 +135,7 @@ void protocol() {
+     check(host.take() == Mails{{0xBAAD0014u, false}}, "ax: an unknown command sends BAAD and stops");
+     m->mail(0xBABE0004u);
+     m->mail(0x00001000u);
+-    check(host.take().empty() && host.lines.empty(), "ax: a stopped microcode ignores mails");
++    check(host.take().empty() && host.lines.size() == 1, "ax: a stopped microcode ignores mails, and says why it stopped");
+ }
+ 
+ // One PCM16 voice from ARAM through resampling, ramp, low-pass, aux A, compressor and output.
+@@ -549,6 +574,7 @@ void wii_compressor() {
+ 
+ int main() {
+     coefficients();
++    other_builds();
+     protocol();
+     workload();
+     mixing();
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
 index 03d0da0..a804aa0 100644
 --- a/tests/gx/draw_tests.cpp
