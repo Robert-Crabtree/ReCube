@@ -279,6 +279,20 @@ index 2c82874..bf34aeb 100644
      // Frames ended after skip_frame(), and those that rendered anyway.
      std::uint64_t skipped_frames = 0, skipped_frames_rendered = 0;
      TextureCacheStats capture_cache;
+diff --git a/include/starlet/gx/raster.hpp b/include/starlet/gx/raster.hpp
+index e362474..a3cfaec 100644
+--- a/include/starlet/gx/raster.hpp
++++ b/include/starlet/gx/raster.hpp
+@@ -99,6 +99,9 @@ inline bool operator==(const GlesRasterPlan& a, const GlesRasterPlan& b) {
+            a.premultiply == b.premultiply && a.alpha_factors == b.alpha_factors && a.tev_alpha == b.tev_alpha &&
+            a.fog == b.fog;
+ }
++// GX clamps each pixel's depth, GL the ends of the range. They agree when the range ends just past [0,1] or
++// lies wholly outside it.
++bool depth_range_fits(float near_depth, float far_depth);
+ struct GlesRasterResult {
+     RasterStatus status;
+     GlesRasterPlan plan;
 diff --git a/include/starlet/gx/trace.hpp b/include/starlet/gx/trace.hpp
 new file mode 100644
 index 0000000..1305e7b
@@ -1526,7 +1540,7 @@ index f99a43f..a639b0b 100644
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..9218bdc 100644
+index 25c4e8f..e00e85c 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -69,6 +69,11 @@ bool GlesResidentCopy::intact() const {
@@ -1558,52 +1572,77 @@ index 25c4e8f..9218bdc 100644
      std::uint64_t stamps = 0, serials = 0;
      // The most bytes a copy spans, so only copies starting this close before an address can reach it.
      std::size_t widest = 0;
-@@ -788,9 +794,39 @@ struct GlesDirect::Impl {
+@@ -751,7 +757,7 @@ struct GlesDirect::Impl {
+         std::array<std::uint32_t, N> words{};
+         std::shared_ptr<const Result> result;
+     };
+-    std::array<GroupPlan<DirectRasterState, 32>, 256> raster_plans;
++    std::array<GroupPlan<DirectRasterState, 33>, 256> raster_plans;
+     std::array<GroupPlan<DirectTextureState, 160>, 1024> texture_plans;
+     template <class Result, std::size_t N, std::size_t Entries, class Build>
+     DrawStatus group_plan(std::array<GroupPlan<Result, N>, Entries>& cache, TextureCmprModel cmpr,
+@@ -788,11 +794,53 @@ struct GlesDirect::Impl {
          TevUniforms tev;
          StateGroups groups;
          std::uint32_t index = 0;
-+        float frozen_depth = -1;
++        float fixed_depth = -1;
          bool expanded = false;
      };
      std::array<std::array<StatePlan, 2>, 2048> state_plans;
-+    // Z freeze (GXSetCoPlanar): draws take the depth plane of the last primitive before them. Only planes of one depth
-+    // are followed (-1: none), which games draw as a small primitive of its own. Others keep the draw's own depth.
++    // The one depth of all of a draw's pixels, or -1 where GL's depth range gives each its own. Two cases need it:
++    // - Z freeze (GXSetCoPlanar): draws take the depth plane of the last primitive before them. Only planes of one depth
++    //   are followed, which games draw as a small primitive of its own.
++    // - A viewport depth range beyond [0,1], where GX clamps each pixel. Exact for draws of one depth, such as Rogue
++    //   Leader's layers in a range of 0 to 10; others get the clamped range.
++    float fixed_depth = -1;
 +    bool freezes_z = false;
 +    float reference_depth = -1;
-+    static bool z_frozen(const State& state) { return state.bp(0) & (1u << 19); }
-+    float frozen_depth(const State& state) const { return z_frozen(state) ? reference_depth : -1; }
-+    void track_reference_depth(const State& state, const Draw& draw, MemoryReader& memory) {
-+        if (z_frozen(state)) {
-+            freezes_z = true;
-+            return;
-+        }
-+        if (!freezes_z) return;
-+        reference_depth = -1;
++    // Clamped; -1 for a draw of several depths or one that position_box can't read.
++    float single_depth(const State& state, const Draw& draw, MemoryReader& memory) const {
 +        std::array<float, 6> box;
-+        if (draw.vertex_count > 4 || line_point(draw) || !position_box(state, draw, memory, box)) return;
++        if (line_point(draw) || !position_box(state, draw, memory, box)) return -1;
 +        float m[12];
 +        std::memcpy(m, state.xf_data() + state.matrix_index(0) * 4, sizeof m);
 +        const Projection projection(state);
 +        float low = INFINITY, high = -INFINITY;
 +        for (unsigned c = 0; c < 8; ++c) {
 +            const auto corner = project_corner(m, projection, box, c);
-+            if (!(corner.w > 0)) return;
++            if (!(corner.w > 0)) return -1;
 +            const float z = (corner.eye_z * projection.p[4] + projection.p[5]) / corner.w;
-+            const float depth = (z * xf_float(state, xf_viewport + 2) + xf_float(state, xf_viewport + 5)) / 16777216.0f;
++            const float depth = std::clamp(
++                (z * xf_float(state, xf_viewport + 2) + xf_float(state, xf_viewport + 5)) / 16777216.0f, 0.0f, 1.0f);
 +            low = std::min(low, depth);
 +            high = std::max(high, depth);
 +        }
-+        if (high - low <= 1.0f / (1 << 20)) reference_depth = std::clamp(high, 0.0f, 1.0f);
++        return high - low <= 1.0f / (1 << 20) ? high : -1;
++    }
++    void find_fixed_depth(const State& state, const Draw& draw, MemoryReader& memory) {
++        float depth = -1;
++        if (state.bp(0) & (1u << 19)) {
++            freezes_z = true;
++            depth = reference_depth;
++        } else {
++            const float far_depth = xf_float(state, xf_viewport + 5) / 16777216.0f;
++            if (!depth_range_fits(far_depth - xf_float(state, xf_viewport + 2) / 16777216.0f, far_depth))
++                depth = single_depth(state, draw, memory);
++            if (freezes_z) reference_depth = draw.vertex_count > 4 ? -1 : single_depth(state, draw, memory);
++        }
++        if (depth != fixed_depth) last_state.valid = false;
++        fixed_depth = depth;
 +    }
      DrawStatus grouped_state(const State& state, const Program& program, TextureCmprModel cmpr, StatePlan& out) {
-         std::array<std::uint32_t, 32> raster{};
+-        std::array<std::uint32_t, 32> raster{};
++        std::array<std::uint32_t, 33> raster{};
          unsigned n = 0;
-@@ -805,12 +841,16 @@ struct GlesDirect::Impl {
+         for (unsigned i = 0; i < 6; ++i) raster[n++] = state.xf(0x101a + i);
+         for (auto address : {0, 0x20, 0x21, 0x22, 0x40, 0x41, 0x42, 0x43, 0x44, 0x59, 0x68})
+@@ -805,12 +853,16 @@ struct GlesDirect::Impl {
          raster[n++] = state.bp(0xf4);
          raster[n++] = state.bp(0xf5);
          raster[n++] = state.efb().height;
-+        std::memcpy(&raster[n++], &out.frozen_depth, 4);
-         raster[n++] = program.plan->fast | (program.plan->rgba6 << 1) | (program.plan->early_depth << 2) |
+-        raster[n++] = program.plan->fast | (program.plan->rgba6 << 1) | (program.plan->early_depth << 2) |
++        std::memcpy(&raster[n++], &out.fixed_depth, 4);
++        raster.at(n++) = program.plan->fast | (program.plan->rgba6 << 1) | (program.plan->early_depth << 2) |
                        (program.plan->needs_fetch << 3) | (program.plan->fog << 4);
          auto status = group_plan(
              raster_plans, TextureCmprModel{}, raster, out.raster,
@@ -1611,31 +1650,29 @@ index 25c4e8f..9218bdc 100644
 -                return plan_direct_raster(state, *program.plan, result, limits.guard_band, limits.fractional_viewport);
 +                const auto planned =
 +                    plan_direct_raster(state, *program.plan, result, limits.guard_band, limits.fractional_viewport);
-+                if (out.frozen_depth >= 0) result.raster.depth_range = {out.frozen_depth, out.frozen_depth};
++                if (out.fixed_depth >= 0) result.raster.depth_range = {out.fixed_depth, out.fixed_depth};
 +                return planned;
              },
              stats.raster_plan_hits, out.groups.raster);
          if (!status) return status;
-@@ -860,8 +900,9 @@ struct GlesDirect::Impl {
-         const bool indirect = program.plan->indirect.lookup_mask;
+@@ -861,7 +913,7 @@ struct GlesDirect::Impl {
          const auto hash = registers.hash(true, indirect);
          auto& ways = state_plans[(hash ^ (reinterpret_cast<std::uintptr_t>(&program) >> 4)) % state_plans.size()];
-+        const float frozen = frozen_depth(state);
          const auto holds = [&](const StatePlan& s) {
 -            return s.program == &program && s.hash == hash && s.cmpr == cmpr;
-+            return s.program == &program && s.hash == hash && s.cmpr == cmpr && s.frozen_depth == frozen;
++            return s.program == &program && s.hash == hash && s.cmpr == cmpr && s.fixed_depth == fixed_depth;
          };
          auto& cached = ways[holds(ways[0]) ? 0 : holds(ways[1]) ? 1 : ways[0].used > ways[1].used];
          cached.used = ++sequence;
-@@ -885,6 +926,7 @@ struct GlesDirect::Impl {
+@@ -885,6 +937,7 @@ struct GlesDirect::Impl {
          } else {
              ++stats.state_misses;
              cached.program = nullptr;
-+            cached.frozen_depth = frozen;
++            cached.fixed_depth = fixed_depth;
              const auto status = grouped_state(state, program, cmpr, cached);
              if (!status) return status;
              cached.program = &program;
-@@ -920,6 +962,11 @@ struct GlesDirect::Impl {
+@@ -920,6 +973,11 @@ struct GlesDirect::Impl {
          std::uint64_t bp = 0;
          std::uint32_t word = 0;
      } last_registers;
@@ -1647,7 +1684,7 @@ index 25c4e8f..9218bdc 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1337,7 @@ struct GlesDirect::Impl {
+@@ -1290,6 +1348,7 @@ struct GlesDirect::Impl {
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
@@ -1655,7 +1692,7 @@ index 25c4e8f..9218bdc 100644
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,9 +1350,15 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1361,15 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -1672,7 +1709,7 @@ index 25c4e8f..9218bdc 100644
      }
      template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
          const auto range = program_index.equal_range(hash);
-@@ -1616,6 +1670,7 @@ struct GlesDirect::Impl {
+@@ -1616,6 +1681,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -1680,7 +1717,7 @@ index 25c4e8f..9218bdc 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -2455,6 +2510,30 @@ struct GlesDirect::Impl {
+@@ -2455,6 +2521,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -1711,7 +1748,7 @@ index 25c4e8f..9218bdc 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2588,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2599,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -1719,7 +1756,7 @@ index 25c4e8f..9218bdc 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -3423,6 +3503,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3514,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -1735,11 +1772,11 @@ index 25c4e8f..9218bdc 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3754,31 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3765,31 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
-+        track_reference_depth(state, draw, memory);
++        find_fixed_depth(state, draw, memory);
          if (!line_point(draw) && early_outside_clip(state, draw, memory)) {
              ++stats.culled_draws;
              return;
@@ -1769,7 +1806,7 @@ index 25c4e8f..9218bdc 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3807,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3818,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -1780,7 +1817,7 @@ index 25c4e8f..9218bdc 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4015,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4026,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -1877,7 +1914,7 @@ index 25c4e8f..9218bdc 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4537,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4548,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -1886,7 +1923,7 @@ index 25c4e8f..9218bdc 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4577,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4588,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -1906,7 +1943,7 @@ index 25c4e8f..9218bdc 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4746,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4757,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -2153,10 +2190,36 @@ index 38f1868..042ad33 100644
  namespace {
  std::uint32_t packed_depth(const std::uint8_t* p) {
 diff --git a/src/gx/raster.cpp b/src/gx/raster.cpp
-index bdc6cd1..f21ea80 100644
+index bdc6cd1..a147aa6 100644
 --- a/src/gx/raster.cpp
 +++ b/src/gx/raster.cpp
-@@ -120,11 +120,13 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot& r, bool rgba6_copy, Guar
+@@ -10,19 +10,18 @@
+ 
+ namespace starlet::gx {
+ namespace {
+-// GX clamps each pixel's depth, GL the ends of the range. They agree when the range ends just past [0,1] or
+-// lies wholly outside it.
+-bool depth_range_fits(float near_depth, float far_depth) {
+-    constexpr float slack = 1.0f / 256;
+-    const auto [low, high] = std::minmax({near_depth, far_depth});
+-    return (low >= -slack && high <= 1 + slack) || low >= 1 || high <= 0;
+-}
+ bool integral_int(double value) {
+     return std::isfinite(value) && std::trunc(value) == value && value >= std::numeric_limits<int>::min() &&
+            value <= std::numeric_limits<int>::max();
+ }
+ }
+ 
++bool depth_range_fits(float near_depth, float far_depth) {
++    constexpr float slack = 1.0f / 256;
++    const auto [low, high] = std::minmax({near_depth, far_depth});
++    return (low >= -slack && high <= 1 + slack) || low >= 1 || high <= 0;
++}
++
+ RasterCapture capture_raster(const State& state) {
+     auto result = std::make_shared<RasterSnapshot>();
+     auto& r = *result;
+@@ -120,11 +119,13 @@ GlesRasterResult plan_gles_raster(const RasterSnapshot& r, bool rgba6_copy, Guar
          !(integral_int(r.viewport.left) && integral_int(gl_y) && integral_int(r.viewport.width) &&
            integral_int(r.viewport.height))) {
          auto rounded = r;
@@ -2173,13 +2236,20 @@ index bdc6cd1..f21ea80 100644
          return plan_gles_raster(rounded, rgba6_copy, guard_band, FractionalViewport::reject);
      }
      if (guard_band == GuardBand::clip_to_viewport && r.scissor.width && r.scissor.height &&
-@@ -193,12 +195,15 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
+@@ -193,12 +194,22 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
      auto reject = [](const char* message) { return GlesRasterResult{{RasterError::unsupported_state, message}, {}}; };
      const bool rgba6 = (r.pixel_control & 7) == 1;
      RasterSnapshot base = r;
 -    base.pixel_control = r.pixel_control & ~7u;
 +    // Antialiasing (RGB565 with compressed Z16) draws one sample at full depth.
 +    base.pixel_control = r.pixel_control & ~0x3fu;
++    // Past [0,1] the caller sets the depth of draws of one depth; others get the clamped range.
++    const float far_depth = r.viewport.xf[5] / 16777216.0f, near_depth = far_depth - r.viewport.xf[2] / 16777216.0f;
++    if (!depth_range_fits(near_depth, far_depth)) {
++        const float low = std::clamp(near_depth, 0.0f, 1.0f), high = std::clamp(far_depth, 0.0f, 1.0f);
++        base.viewport.xf[5] = high * 16777216.0f;
++        base.viewport.xf[2] = (high - low) * 16777216.0f;
++    }
 +    // The caller sets the depth of draws with frozen Z.
 +    base.gen_mode = r.gen_mode & ~(1u << 9 | 1u << 19);
      base.color_mode = r.color_mode & ~((1u << 1) | (1u << 11) | 1u);
@@ -2191,6 +2261,16 @@ index bdc6cd1..f21ea80 100644
      if (r.destination_alpha & 0x600) return reject("YUV destination state is not implemented");
      auto planned = plan_gles_raster(base, false, guard_band, fractional);
      if (!planned) return planned;
+@@ -239,9 +250,6 @@ GlesRasterResult plan_gles_raster_fast(const RasterSnapshot& r, GuardBand guard_
+         }
+     }
+     p.fog = plan_fog(r);
+-    const float far_depth = r.viewport.xf[5] / 16777216.0f;
+-    if (p.fog.type && !depth_range_fits(far_depth - r.viewport.xf[2] / 16777216.0f, far_depth))
+-        return reject("fog over an unsupported viewport depth range");
+     if (p.fog.type == 1 || p.fog.type == 3) return reject("unknown GX fog type");
+     return planned;
+ }
 diff --git a/src/gx/state.cpp b/src/gx/state.cpp
 index 331605f..3baeef3 100644
 --- a/src/gx/state.cpp
@@ -3163,7 +3243,7 @@ index 977e4f1..8e8aa4b 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..cf39e34 100644
+index 465317c..52802cf 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -3174,7 +3254,7 @@ index 465317c..cf39e34 100644
  extern GLboolean alpha_only_depth_mask, depth_mask;
  extern bool alpha_only_blend;
  extern std::array<double, 4> alpha_only_constant;
-@@ -738,6 +739,76 @@ void repeated_presentation() {
+@@ -738,6 +739,88 @@ void repeated_presentation() {
      check(packet.present_framebuffer(frame, 640, 480) && packet.present_framebuffer(frame, 640, 480),
            "without the direct path every retrace presents");
  }
@@ -3247,11 +3327,23 @@ index 465317c..cf39e34 100644
 +    freeze(true);
 +    draw(-.5f);
 +    check(own_depth(), "a sloped reference plane is not followed");
++    // Rogue Leader's layers: a viewport depth range of 0 to 10, clamped per pixel.
++    freeze(false);
++    f.f(0x101c, 167772160);
++    f.f(0x101f, 167772160);
++    draw(-.95f);
++    check(drawn_at(.5f), "a layer inside a depth range past the maximum has its own depth");
++    draw(-.96f);
++    check(drawn_at(.4f), "the next layer's depth without a register change");
++    draw(-.5f);
++    check(drawn_at(1), "a layer past the maximum is farthest");
++    draw(-.99f, .01f);
++    check(own_depth(), "other draws get the clamped range");
 +}
  void own_programs_are_listed() {
      char base[] = "/tmp/starlet-own-programs-XXXXXX";
      check(mkdtemp(base) != nullptr, "temporary directory");
-@@ -1909,6 +1980,105 @@ void resident_copy_chain() {
+@@ -1909,6 +1992,105 @@ void resident_copy_chain() {
      fake::map_pattern = false;
      fake::read_pattern_row = 0;
  }
@@ -3357,7 +3449,7 @@ index 465317c..cf39e34 100644
  void dma_over_resident_copies() {
      Fixture f;
      f.memory.bytes.resize(512, 0xa5);
-@@ -3591,6 +3761,51 @@ void direct_batched_vertex_fog() {
+@@ -3591,6 +3773,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -3409,7 +3501,7 @@ index 465317c..cf39e34 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5202,6 +5417,8 @@ int main() {
+@@ -5202,6 +5429,8 @@ int main() {
          efb_layout_boundary();
          display_copy_boundary();
          repeated_presentation();
@@ -3418,7 +3510,7 @@ index 465317c..cf39e34 100644
          own_programs_are_listed();
          large_texture_working_set();
          direct_draw_path();
-@@ -5226,6 +5443,8 @@ int main() {
+@@ -5226,6 +5455,8 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -3427,7 +3519,7 @@ index 465317c..cf39e34 100644
          resident_copy_chain();
          dma_over_resident_copies();
          stamped_resident_copies();
-@@ -5263,6 +5482,8 @@ int main() {
+@@ -5263,6 +5494,8 @@ int main() {
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();
@@ -3437,10 +3529,27 @@ index 465317c..cf39e34 100644
          direct_guard_band_discard();
          direct_indexed_clip_culling();
 diff --git a/tests/gx/raster_tests.cpp b/tests/gx/raster_tests.cpp
-index e7a983e..8ab3dd0 100644
+index e7a983e..1d25ae5 100644
 --- a/tests/gx/raster_tests.cpp
 +++ b/tests/gx/raster_tests.cpp
-@@ -295,6 +295,17 @@ void coverage_oracle() {
+@@ -139,13 +139,14 @@ void depth() {
+         if (fog) g.bp(0xf1, 2u << 21);
+         return plan_gles_raster_fast(*g.capture().snapshot);
+     };
+-    check(!ranged(7, 25165824, 33554432, false), "a tested depth range partly past the maximum is rejected");
++    check(ranged(7, 25165824, 33554432, false).plan.depth_range == std::array<float, 2>{{.5f, 1.f}},
++          "a tested depth range partly past the maximum is clamped");
+     check(ranged(7, 8388608, 33554432, false).plan.depth_range == std::array<float, 2>{{1.f, 1.f}},
+           "a range past the maximum is all farthest");
+     check(ranged(7, 8388608, -8388608, false).plan.depth_range == std::array<float, 2>{{0.f, 0.f}},
+           "a range below zero is all nearest");
+     check(bool(ranged(6, 25165824, 33554432, false)), "an untested depth range does not matter");
+-    check(!ranged(6, 25165824, 33554432, true), "fog reads the depth range without a depth test");
++    check(bool(ranged(6, 25165824, 33554432, true)), "fog reads the clamped depth range");
+     // Freezeflame's star select: far just past the 24-bit maximum clamps like GX's per-pixel depth.
+     f.xf(0x101c, 16777200);
+     f.xf(0x101f, 16777400);
+@@ -295,6 +296,17 @@ void coverage_oracle() {
          }
      }
  }
@@ -3458,7 +3567,7 @@ index e7a983e..8ab3dd0 100644
  void preserved_state_and_gates() {
      const std::pair<unsigned, unsigned> unsupported[] = {
          {0x00, 0x111},  {0x00, 0x211},  {0x00, 0x80011}, {0x40, 0x20},     {0x41, 0xf4ab},   {0x41, 0xfca9},
-@@ -553,6 +564,18 @@ void fractional_viewport() {
+@@ -553,6 +565,18 @@ void fractional_viewport() {
      p = plan_gles_raster_fast(*c.snapshot, GuardBand::reject, FractionalViewport::round);
      check(bool(p), "fast planning rounds the same way");
      rect(p.plan.viewport, 0, 55, 608, 448);
@@ -3477,7 +3586,7 @@ index e7a983e..8ab3dd0 100644
      // Edges .25 and .5 past a pixel: the left edge stays, the right one moves out.
      f.bp(0x21, ((342u + 199) << 12) | (342u + 399));
      f.xf(0x101a, 100.125f);
-@@ -579,6 +602,7 @@ int main() {
+@@ -579,6 +603,7 @@ int main() {
          depth();
          viewport_and_scissor();
          coverage_oracle();
