@@ -20,6 +20,7 @@ gcbuilder/conf/
 gcbuilder/saves/
 gcbuilder/log.*
 gcbuilder/report*
+gcbuilder/stuck*
 *.trace
 *.ppm
 build/

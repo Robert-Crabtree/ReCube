@@ -5,6 +5,7 @@
 #include "home.hpp"
 #include "library.hpp"
 #include "lower_screen.hpp"
+#include "report.hpp"
 #include "translate.hpp"
 
 #include <SDL.h>
@@ -93,6 +94,9 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.layout = tuning(id, ".layout");
     game.program_list = tuning(id, ".programs");
     game.learn_layout = true;
+    static std::string playing;
+    playing = id;
+    game.stuck = [](const std::string& state) { report::save_stuck(".", playing, state); };
     game.display_ready = [] {
         show_credits();
         lower_screen::open(SDL_GL_GetCurrentWindow());

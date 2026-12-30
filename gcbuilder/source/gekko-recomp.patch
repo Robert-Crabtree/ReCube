@@ -14,10 +14,10 @@ index 38be026..c45f427 100644
  - Instruction behaviour: the PowerPC architecture and the 750CL manual (paired singles and
 diff --git a/backend/hot_code.cpp b/backend/hot_code.cpp
 new file mode 100644
-index 0000000..2bfaddc
+index 0000000..34e55ae
 --- /dev/null
 +++ b/backend/hot_code.cpp
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,414 @@
 +#include "gcbe/hot_code.hpp"
 +
 +#include "gcbe/blob.h"
@@ -277,6 +277,8 @@ index 0000000..2bfaddc
 +    return sum;
 +}
 +
++std::unordered_map<std::uint32_t, unsigned> recent; // for hot_code_recent
++
 +void collect_guest(std::uintptr_t pc) {
 +    Thread& t = threads[0];
 +    if (pc < code || pc >= code_end) {
@@ -287,6 +289,7 @@ index 0000000..2bfaddc
 +                               [](std::uintptr_t a, const MapEntry& e) { return a < e.offset; });
 +    if (at == code_map.begin()) return; // the code all functions share
 +    const std::uint32_t guest = std::prev(at)->pc;
++    ++recent[guest];
 +    if (learning) {
 +        ++counts[guest];
 +        ++total;
@@ -318,6 +321,17 @@ index 0000000..2bfaddc
 +void profile_this_thread(const char* name) {
 +    const std::size_t index = 1 + others.fetch_add(1);
 +    if (index < kThreads) sample_thread(index, name);
++}
++
++std::string hot_code_recent() {
++    std::string text;
++    for (const auto& [place, n] : recent) {
++        char line[32];
++        std::snprintf(line, sizeof line, "%08x %u\n", place, n);
++        text += line;
++    }
++    recent.clear();
++    return text;
 +}
 +
 +void hot_code_collect() {
@@ -433,10 +447,10 @@ index ad423d9..1b1988f 100644
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
 diff --git a/backend/include/gcbe/hot_code.hpp b/backend/include/gcbe/hot_code.hpp
 new file mode 100644
-index 0000000..e91df1e
+index 0000000..ae5d4fe
 --- /dev/null
 +++ b/backend/include/gcbe/hot_code.hpp
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,26 @@
 +#pragma once
 +
 +#include "gcbe/loader.h"
@@ -457,6 +471,8 @@ index 0000000..e91df1e
 +void profile_this_thread(const char* name);
 +// Guest thread, now and then: counts the new samples. Once a minute they are written and the busiest places logged.
 +void hot_code_collect();
++// Guest thread: the places (guest addresses) of the samples since the last call, one "address count" per line.
++std::string hot_code_recent();
 +// Before a translation: base.layout, made or renewed when enough was learned since; empty when there is none yet.
 +std::string hot_code_layout(const std::string& base, const std::vector<std::uint8_t>& dol);
 +
@@ -593,7 +609,7 @@ index 9af98e2..0adb237 100644
      if(Python3_FOUND)
          add_test(NAME layout_tool COMMAND "${Python3_EXECUTABLE}" -I "${gcbe_root}/tests/layout_test.py" $<TARGET_FILE:gcbe> "${gcbe_fuzz}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..5bf4956 100644
+index a491a07..bea51af 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -605,7 +621,7 @@ index a491a07..5bf4956 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,42 @@ struct GameInfo {
+@@ -26,18 +28,44 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
@@ -632,6 +648,8 @@ index a491a07..5bf4956 100644
 +    // layout a later start translates with it.
 +    bool learn_layout = false;
 +    unsigned draw_skip = 0; // StarletOptions::draw_skip
++    // Guest thread, once: no new picture came for 15 seconds. The text holds the registers and where the code went round.
++    void (*stuck)(const std::string& state) = nullptr;
  };
  
 +// Translates the disc's executable to cache/<ID>.gcbe, as run_frontend would at the first launch. progress is called
@@ -649,7 +667,7 @@ index a491a07..5bf4956 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..be81603 100644
+index c582959..dd2f221 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,7 @@
@@ -909,7 +927,7 @@ index c582959..be81603 100644
              ++stats.captures;
          }
          int dw = 0, dh = 0;
-@@ -1093,6 +1174,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1093,6 +1174,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const std::uint64_t gl = gl_cpu_ns();
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
@@ -919,10 +937,16 @@ index c582959..be81603 100644
 +                ++told;
 +                log_stuck();
 +            }
++            std::string places;
++#ifdef GCRT_WITH_GCBE
++            places = gcbe::hot_code_recent();
++#endif
++            if (static bool reported = false; still == 3 && game.stuck && !std::exchange(reported, true))
++                game.stuck(machine_state() + "places\n" + places);
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
                  "%.2f ms (%.2f while GX busy); process %.2f ms; draws %llu\n",
                  frames / secs, (s.drawn_frames - stats.drawn) / secs, (field - stats.fields) / secs,
-@@ -1135,6 +1222,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1228,12 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1079,6 +1103,18 @@ index 0000000..fed805c
 +void counters_log();
 +
 +} // namespace gcrt
+diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
+index 547d13f..22ed53a 100644
+--- a/runtime/include/gcrt/devices.hpp
++++ b/runtime/include/gcrt/devices.hpp
+@@ -51,6 +51,7 @@ void memory_cards_flush();
+ // Returns the frames queued before these, or -1 when nothing plays them.
+ using AudioSink = std::function<int(const std::int16_t* stereo, std::size_t frames, unsigned rate)>;
+ void dsp_init(AudioSink);
++void dsp_state(std::string& text); // adds the registers, for machine_state
+ struct AudioClock {
+     std::uint64_t block_late_ns;
+     int correction_ppm;
 diff --git a/runtime/include/gcrt/gx.hpp b/runtime/include/gcrt/gx.hpp
 index 84d8741..653d615 100644
 --- a/runtime/include/gcrt/gx.hpp
@@ -1156,7 +1192,7 @@ index 9e45a84..a465f25 100644
      std::uint32_t t = read32(kActiveQueueHead);
      for (int n = 0; n < kMaxThreads && in_ram(t, kSize); ++n, t = read32(t + kActiveNext))
 diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
-index 7602cc9..332d074 100644
+index 7602cc9..d4896e5 100644
 --- a/runtime/include/gcrt/runtime.hpp
 +++ b/runtime/include/gcrt/runtime.hpp
 @@ -69,6 +69,11 @@ void advance_virtual_time(std::uint64_t to_ns);
@@ -1171,12 +1207,14 @@ index 7602cc9..332d074 100644
  std::uint64_t ns_to_ticks(std::uint64_t);
  std::uint64_t ticks_to_ns(std::uint64_t);
  // fn runs on the guest thread, at a safepoint at or after the given time.
-@@ -78,6 +83,8 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
+@@ -78,6 +83,10 @@ EventId schedule_in(std::uint64_t delay_ns, std::function<void()> fn);
  void cancel(EventId);
  // Guest thread; true if any ran.
  bool run_due_events();
 +// For a game that no longer shows pictures: what the hardware and each guest thread wait for (guest thread).
 +void log_stuck();
++// The registers at the last safepoint and the state of the interrupts and the DSP, for a report (guest thread).
++std::string machine_state();
  // Blocks the guest until the next event or a wakeup, at most max_ns.
  void wait_for_event(std::uint64_t max_ns);
  // Any thread.
@@ -1385,6 +1423,54 @@ index 7e374ce..0915ea0 100644
  bool disc_read(std::uint64_t offset, void* destination, std::size_t size) {
      if (!disc) return false;
      try {
+diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
+index e2c2474..d877857 100644
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -372,6 +372,7 @@ struct DspInterface final : Device {
+         ai_window = now;
+         ai_low = INT64_MAX;
+     }
++    unsigned unanswered = 0;
+     void start_ai() {
+         stop_ai();
+         ai_due = ai_window = now_ns();
+@@ -397,6 +398,7 @@ struct DspInterface final : Device {
+             const std::uint8_t* p = phys(address);
+             for (std::uint32_t i = 0; i < frames * 2; ++i)
+                 samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
++            if (unanswered * std::uint64_t(frames) > rate() / 4) std::fill(samples.begin(), samples.end(), 0);
+             steer(now, sink(samples.data(), frames, rate()));
+         }
+         // The DMA runs on while the guest is late. The blocks it owes follow at up to twice the rate, which leaves the
+@@ -408,6 +410,9 @@ struct DspInterface final : Device {
+         ai_period = std::max(ai_due, now + length / 2) - now;
+         ai_event = schedule_at(now + ai_period, [this] {
+             ai_event = 0;
++            // The game takes each block's interrupt to prepare a later one. When it hangs, the DMA would go on playing
++            // the same few milliseconds.
++            unanswered = (regs[5] & CR_AIDINT) && (regs[5] & CR_AIDINTMSK) ? unanswered + 1 : 0;
+             regs[5] |= CR_AIDINT;
+             interrupts_changed();
+             if (regs[0x36 / 2] & 0x8000) play_block();
+@@ -529,6 +534,17 @@ void dsp_finish() {
+     recorder.close();
+ }
+ 
++void dsp_state(std::string& text) {
++    char line[80];
++    for (unsigned n = 0; n < 0x20; ++n) {
++        std::snprintf(line, sizeof line, "dsp%02x %04x\n", 2 * n, dsp.regs[n]);
++        text += line;
++    }
++    std::snprintf(line, sizeof line, "mail to cpu %08x valid %d queued %zu\nai %08x\n", dsp.from_dsp_current,
++                  dsp.from_dsp_valid, dsp.from_dsp.size(), dsp.ai_cr);
++    text += line;
++}
++
+ void dsp_init(AudioSink sink) {
+     dsp.sink = std::move(sink);
+     dsp.model.out = &api;
 diff --git a/runtime/src/exi.cpp b/runtime/src/exi.cpp
 index 9ebca1e..a16f3c2 100644
 --- a/runtime/src/exi.cpp
@@ -1766,7 +1852,7 @@ index 68fd25f..a646e4a 100644
  GxBackend* starlet_backend(GxRenderer* renderer, StarletOptions options) { return new Backend(renderer, options); }
  const GxStats& gx_stats() { return stats; }
 diff --git a/runtime/src/os.cpp b/runtime/src/os.cpp
-index b515460..731c747 100644
+index b515460..4d6ff00 100644
 --- a/runtime/src/os.cpp
 +++ b/runtime/src/os.cpp
 @@ -11,6 +11,7 @@
@@ -1777,10 +1863,30 @@ index b515460..731c747 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -316,6 +317,23 @@ void load_jump(gc_ctx* c) {
+@@ -316,6 +317,43 @@ void load_jump(gc_ctx* c) {
  gc_ctx* current_context() { return &current->regs; }
  std::uint64_t fiber_count() { return fibers; }
  
++const gc_ctx* safepoint_context = nullptr; // for machine_state
++
++std::string machine_state() {
++    std::string text;
++    const auto add = [&](const char* format, auto... values) {
++        char line[160];
++        std::snprintf(line, sizeof line, format, values...);
++        text += line;
++    };
++    add("msr %08x\ncause %08x\nmask %08x\n", gc_msr, pi_cause(), pi_mask());
++    if (const gc_ctx* c = safepoint_context) {
++        for (unsigned n = 0; n < 32; ++n) add("r%u %08x\n", n, c->r[n]);
++        for (unsigned n = 0; n < 32; ++n) add("f%u %.17g %.17g\n", n, c->f[n], c->ps1[n]);
++        for (unsigned n = 0; n < 8; ++n) add("gqr%u %08x\n", n, c->gqr[n]);
++        add("cr %08x\nlr %08x\nctr %08x\n", pack_cr(c), c->lr, c->ctr);
++    }
++    dsp_state(text);
++    return text;
++}
++
 +void log_stuck() {
 +    namespace ot = os_thread;
 +    log("stuck: interrupts raised %08x allowed %08x, MSR %08x\n", pi_cause(), pi_mask(), gc_msr);
@@ -1801,6 +1907,22 @@ index b515460..731c747 100644
  bool fiber_stack_range(std::uintptr_t& low, std::uintptr_t& high) {
      if (!current || !current->stack) return false;
      low = reinterpret_cast<std::uintptr_t>(current->stack);
+@@ -483,6 +521,7 @@ void hle_gclongjmp(gc_ctx* c) {
+ void hle_Nop(gc_ctx*) {}
+ 
+ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
++    gcrt::safepoint_context = c;
+     gc_attn = 0;
+     c->attn = 0;
+     run_events();
+@@ -490,6 +529,7 @@ __attribute__((noinline)) void gc_safepoint(gc_ctx* c) {
+ }
+ 
+ __attribute__((noinline)) void gc_spin(gc_ctx* c) {
++    gcrt::safepoint_context = c;
+     gc_attn = 0;
+     c->attn = 0;
+     gx_flush();
 diff --git a/runtime/src/sampler.cpp b/runtime/src/sampler.cpp
 index 3729dd5..f47d959 100644
 --- a/runtime/src/sampler.cpp
@@ -1856,6 +1978,56 @@ index 5f0d452..13ec797 100644
  add_executable(gc-vi-slip-test vi_slip_run.cpp)
  target_link_libraries(gc-vi-slip-test PRIVATE gcrt)
  add_test(NAME vi_slip COMMAND gc-vi-slip-test)
+diff --git a/tests/ai_dma_run.cpp b/tests/ai_dma_run.cpp
+index f1e22d8..cd66b25 100644
+--- a/tests/ai_dma_run.cpp
++++ b/tests/ai_dma_run.cpp
+@@ -14,7 +14,7 @@ constexpr std::uint32_t kBlocks = 12, kBlockFrames = kBlocks * 32 / 4;
+ constexpr double kBlockMs = kBlockFrames / 32.0;
+ 
+ unsigned failures = 0;
+-std::uint64_t frames = 0, blocks = 0, interrupts = 0;
++std::uint64_t frames = 0, blocks = 0, interrupts = 0, loud = 0;
+ 
+ void check(bool ok, const char* what, double got) {
+     if (ok) return;
+@@ -104,8 +104,9 @@ int main() {
+     if (!gcrt::memory_init()) return 1;
+     gcrt::io_init();
+     gcrt::virtual_time = true;
+-    gcrt::dsp_init([](const std::int16_t*, std::size_t count, unsigned) {
++    gcrt::dsp_init([](const std::int16_t* samples, std::size_t count, unsigned) {
+         frames += count;
++        loud += samples[0] != 0;
+         ++blocks;
+         play();
+         queued += static_cast<double>(count) / 32.0;
+@@ -142,6 +143,25 @@ int main() {
+     steering();
+     check(blocks - interrupts <= 1, "blocks without an interrupt of their own",
+           static_cast<double>(blocks - interrupts));
++
++    // A game that hangs must not leave its last block playing.
++    for (std::uint32_t i = 0; i < kBlocks * 32; i += 4) gcrt::write32(0x80100000u + i, 0x40004000u);
++    run(100);
++    check(loud > 10, "blocks heard while the game answers", static_cast<double>(loud));
++    const auto deaf = [](double ms) {
++        for (const std::uint64_t end = gcrt::now_ns() + static_cast<std::uint64_t>(ms * 1e6); gcrt::now_ns() < end;) {
++            pass(0.05);
++            gcrt::run_due_events();
++        }
++    };
++    gcrt::write16(kDspControl, 0x10); // AIDINTMSK: the game asked for the interrupt
++    deaf(400);
++    loud = 0;
++    deaf(400);
++    check(loud == 0, "blocks heard from a game that hangs", static_cast<double>(loud));
++    gcrt::write16(kDspControl, 0x10 | kAiInterrupt);
++    run(100);
++    check(loud > 10, "blocks heard once it answers again", static_cast<double>(loud));
+     if (!failures) std::printf("ai dma: ok\n");
+     return failures ? 1 : 0;
+ }
 diff --git a/tests/clock_run.cpp b/tests/clock_run.cpp
 new file mode 100644
 index 0000000..6574f59
