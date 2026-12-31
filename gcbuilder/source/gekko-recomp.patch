@@ -978,7 +978,7 @@ index a491a07..eaa0270 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..07a2ede 100644
+index c582959..af9e1c7 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1090,7 +1090,7 @@ index c582959..07a2ede 100644
              if (rejected_[e.what()]++ && !strict && !fatal_error) return;
              log("draw failed: %s\n", e.what());
              log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
-@@ -293,19 +318,23 @@ public:
+@@ -293,12 +318,18 @@ public:
              write_ppm(efb_dump + name, r_.readback(), 640, efb_height_);
              log("efb dump: copy %d,%d %dx%d stride %zu\n", plan.x, plan.y, plan.width, plan.height, plan.stride);
          }
@@ -1105,11 +1105,14 @@ index c582959..07a2ede 100644
 +            if (sync) r_.copy_texture(plan, phys(address), kRamSize - (address & 0x01FFFFFF));
 +            else r_.copy_texture_resident(plan, phys(address), kRamSize - (address & 0x01FFFFFF), address);
 +        });
-     }
++    }
 +    void clear(const sg::EfbClear& plan) override { r_.clear_efb(plan); }
++    void restore(std::uint32_t xfb, int row) override {
++        copy([&] { r_.restore_display(phys(xfb), row); });
+     }
      std::uint32_t peek(bool depth, int x, int y) override { return depth ? r_.peek_depth(x, y) : r_.peek_color(x, y); }
      int snapshot_efb() override { return r_.snapshot_efb(); }
-     int snapshot_efb(int x, int y, int width, int height) override {
+@@ -306,6 +337,7 @@ public:
          return r_.snapshot_efb(starlet::gx::EfbRegion{x, y, width, height});
      }
      void release_snapshot(int index) override { r_.release_snapshot(index); }
@@ -1117,7 +1120,7 @@ index c582959..07a2ede 100644
      bool snapshot_ready(int index) const override { return r_.snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return depth ? r_.peek_depth_snapshot(index, x, y, value) : r_.peek_color_snapshot(index, x, y, value);
-@@ -322,6 +351,9 @@ public:
+@@ -322,6 +354,9 @@ public:
          }
      }
      void wait_snapshot(int index) override { r_.wait_snapshot(index); }
@@ -1127,7 +1130,7 @@ index c582959..07a2ede 100644
      bool resident_in(std::uint32_t physical, std::uint32_t size) const override {
          return r_.resident_in(phys(physical), size);
      }
-@@ -331,6 +363,15 @@ public:
+@@ -331,6 +366,15 @@ public:
      }
  
  private:
@@ -1143,7 +1146,7 @@ index c582959..07a2ede 100644
      sg::GlesRenderer& r_;
      int efb_height_;
      std::map<std::string, unsigned> rejected_;
-@@ -345,15 +386,16 @@ public:
+@@ -345,15 +389,16 @@ public:
          if (on_attach) on_attach();
      }
      void feed(const std::uint8_t* bytes, std::size_t size) override {
@@ -1163,7 +1166,7 @@ index c582959..07a2ede 100644
      bool snapshot_ready(int index) const override { return inner_->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return inner_->peek_snapshot(index, depth, x, y, value);
-@@ -373,6 +415,14 @@ private:
+@@ -373,6 +418,14 @@ private:
      GxBackend* inner_;
  };
  
@@ -1178,7 +1181,7 @@ index c582959..07a2ede 100644
  // The libEGL that SDL loaded, and the display of the context current at construction. Empty without EGL.
  struct Egl {
      void* display = nullptr;
-@@ -697,9 +747,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -697,9 +750,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -1192,7 +1195,7 @@ index c582959..07a2ede 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +770,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +773,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -1212,7 +1215,7 @@ index c582959..07a2ede 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +822,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +825,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -1222,7 +1225,7 @@ index c582959..07a2ede 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +836,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +839,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -1242,7 +1245,7 @@ index c582959..07a2ede 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +856,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +859,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -1251,7 +1254,7 @@ index c582959..07a2ede 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -798,8 +869,90 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -798,8 +872,90 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  // threads inherit the priority, so call it once the others exist.
  void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
@@ -1342,7 +1345,7 @@ index c582959..07a2ede 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +1033,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +1036,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -1350,7 +1353,7 @@ index c582959..07a2ede 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1053,35 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1056,35 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -1390,7 +1393,7 @@ index c582959..07a2ede 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1104,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1107,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1400,7 +1403,7 @@ index c582959..07a2ede 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,32 +1115,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,32 +1118,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1444,7 +1447,7 @@ index c582959..07a2ede 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -978,6 +1152,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -978,6 +1155,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (gx_thread) {
          SDL_GL_MakeCurrent(display.window, nullptr);
          backend.on_attach = [submission, &display] {
@@ -1452,7 +1455,7 @@ index c582959..07a2ede 100644
              if (std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, display.gl);
              renderer.adopt_thread();
              submission();
-@@ -995,6 +1170,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -995,6 +1173,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -1460,7 +1463,7 @@ index c582959..07a2ede 100644
      options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
          return audio.push(s, frames, rate);
      };
-@@ -1007,7 +1183,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1186,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1469,7 +1472,7 @@ index c582959..07a2ede 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1191,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1194,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -1614,7 +1617,7 @@ index c582959..07a2ede 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1331,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1334,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1623,7 +1626,7 @@ index c582959..07a2ede 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1339,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1342,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1632,7 +1635,7 @@ index c582959..07a2ede 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1118,6 +1367,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1118,6 +1370,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -1642,7 +1645,7 @@ index c582959..07a2ede 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1379,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1382,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1656,7 +1659,7 @@ index c582959..07a2ede 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1393,37 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1396,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1667,6 +1670,10 @@ index c582959..07a2ede 100644
 +                log("skip: %llu picture copies fell into frames that were left out\n",
 +                    static_cast<unsigned long long>(lost - std::exchange(lost_copies, lost)));
 +            }
++            static std::uint64_t restored_copies = 0;
++            if (const std::uint64_t got = s.restored_copies; got != restored_copies)
++                log("skip: %llu copies of the whole picture got the last drawn one\n",
++                    static_cast<unsigned long long>(got - std::exchange(restored_copies, got)));
 +            // Automatic frame skip doesn't start for a while after each of these.
 +            static std::uint64_t new_copies = 0;
 +            if (const std::uint64_t made = s.new_copies; made != new_copies)
@@ -1694,7 +1701,7 @@ index c582959..07a2ede 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1439,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1446,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -3500,19 +3507,24 @@ index 84d8741..4dd8d92 100644
  
  } // namespace gcrt
 diff --git a/runtime/include/gcrt/gx_starlet.hpp b/runtime/include/gcrt/gx_starlet.hpp
-index b14a8a0..22f6bce 100644
+index b14a8a0..099a947 100644
 --- a/runtime/include/gcrt/gx_starlet.hpp
 +++ b/runtime/include/gcrt/gx_starlet.hpp
-@@ -17,6 +17,8 @@ public:
+@@ -17,6 +17,13 @@ public:
      virtual void draw(const starlet::gx::State&, const starlet::gx::Draw&, starlet::gx::MemoryReader&) = 0;
      virtual void display_copy(const starlet::gx::DisplayCopy&, std::uint32_t xfb) = 0;
      virtual void texture_copy(const starlet::gx::TextureCopy&, std::uint32_t address) = 0;
 +    // Of a display copy that is left out.
 +    virtual void clear(const starlet::gx::EfbClear&) {}
++    // Puts the picture of an earlier display copy back into the EFB, from this row of it down.
++    virtual void restore(std::uint32_t xfb, int row) {
++        (void)xfb;
++        (void)row;
++    }
      virtual std::uint32_t peek(bool depth, int x, int y) {
          (void)depth;
          (void)x;
-@@ -32,10 +34,17 @@ public:
+@@ -32,10 +39,17 @@ public:
          return snapshot_efb();
      }
      virtual void release_snapshot(int) {}
@@ -3530,21 +3542,24 @@ index b14a8a0..22f6bce 100644
      virtual bool resident_in(std::uint32_t physical, std::uint32_t size) const {
          (void)physical;
          (void)size;
-@@ -51,8 +60,13 @@ public:
+@@ -51,8 +65,16 @@ public:
  struct GxStats {
      std::uint64_t bytes = 0, draws = 0, display_copies = 0, texture_copies = 0, draw_dones = 0, tokens = 0;
      std::uint64_t drawn_frames = 0;
-+    // Texture copies that the last kRepeats drawn frames had not made, and that don't come back every now and then. lost:
-+    // of these, in a frame that wasn't drawn. new_copy: the latest one's address and BP size register.
++    // Texture copies, other than of the whole picture, that the last kRepeats drawn frames had not made, and that don't
++    // come back every now and then. lost: of these, in a frame that wasn't drawn. new_copy: the latest one's address and
++    // BP size register.
 +    std::uint64_t new_copies = 0, lost_copies = 0;
 +    std::uint32_t new_copy = 0, new_copy_size = 0;
++    // Likewise of the whole picture, in a frame that wasn't drawn: they got the last drawn picture.
++    std::uint64_t restored_copies = 0;
  };
  
 +constexpr unsigned kAutoSkip = ~0u;
  struct StarletOptions {
      int efb_height = 480;
      bool merge_primitives = false;
-@@ -60,16 +74,25 @@ struct StarletOptions {
+@@ -60,16 +82,25 @@ struct StarletOptions {
      // Most frames drawn per second, never two in a row. Skipped frames make no copies, so texture copies and EFB peeks
      // are one frame old.
      unsigned draw_rate = 0;
@@ -4997,16 +5012,18 @@ index 5988e2a..9f52efa 100644
  
  } // namespace gcrt
 diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
-index 68fd25f..5e7db5b 100644
+index 68fd25f..4fc4d9f 100644
 --- a/runtime/src/gx_starlet.cpp
 +++ b/runtime/src/gx_starlet.cpp
-@@ -1,13 +1,17 @@
+@@ -1,13 +1,19 @@
  #include "gcrt/gx_starlet.hpp"
 +#include "starlet/gx/texture.hpp"
 +#include "gcrt/devices.hpp"
  #include "gcrt/runtime.hpp"
  #include "gcrt/sampler.hpp"
  
++#include <algorithm>
++#include <array>
 +#include <atomic>
  #include <cstdio>
  #include <cstdlib>
@@ -5018,7 +5035,7 @@ index 68fd25f..5e7db5b 100644
  
  namespace gcrt {
  namespace {
-@@ -25,39 +29,134 @@ enum : std::uint32_t {
+@@ -25,39 +31,134 @@ enum : std::uint32_t {
      BP_COPY_SIZE = 0x4A,
      BP_COPY_DESTINATION = 0x4B,
      BP_COPY_STRIDE = 0x4D,
@@ -5155,7 +5172,7 @@ index 68fd25f..5e7db5b 100644
          std::uint32_t physical = 0;
          if (at >= phys(0) && at < phys(0) + kRamSize) physical = static_cast<std::uint32_t>(at - phys(0));
          else if (wii() && at >= phys(kMem2Physical) && at < phys(kMem2Physical) + kMem2Size)
-@@ -69,12 +168,25 @@ struct RamReader final : sg::MemoryReader {
+@@ -69,12 +170,25 @@ struct RamReader final : sg::MemoryReader {
  
  // Never draws two frames in a row, which would keep a game that fell below 40 slow. A frame draws once 3/4 of the gap
  // has passed.
@@ -5182,7 +5199,7 @@ index 68fd25f..5e7db5b 100644
          set(!drawing && now - drawn_at >= draw_gap_ns / 4 * 3, now);
      }
      void set(bool draw, std::uint64_t now) {
-@@ -96,6 +208,51 @@ struct Sink final : sg::CommandSink {
+@@ -96,6 +210,77 @@ struct Sink final : sg::CommandSink {
      DrawRate rate;
  
      std::map<std::uint32_t, unsigned> copy_targets;
@@ -5213,28 +5230,54 @@ index 68fd25f..5e7db5b 100644
 +    bool prelude_copy(std::uint32_t size) const {
 +        return prelude.open && prelude.drawn && (size & 0x3FF) < kSmall && (size >> 10 & 0x3FF) < kSmall;
 +    }
-+    void note_texture_copy(std::uint32_t destination, std::uint32_t size, std::uint32_t command) {
++    // A copy as wide as the picture takes what the player sees: Rogue Squadron II keeps one when the game is paused, and
++    // shows it behind the menu. When that falls into a frame that isn't drawn, the last drawn picture is as good.
++    int part = 0;                        // display copies that this frame has made of its picture
++    std::array<int, 4> part_rows{};      // of the last drawn frame: the picture's row that each one's EFB begins with
++    int restored = -1;                   // the part whose picture stands in the EFB again
++    bool whole_picture(const sg::State& state, std::uint32_t source, std::uint32_t size) const {
++        const auto shown = xfbs.find(last_drawn_xfb);
++        return renderer && !skip_draws && part < static_cast<int>(part_rows.size()) && shown != xfbs.end() &&
++               !shown->second.scaled && !(source & 0x3FF) && static_cast<int>(size & 0x3FF) + 1 == shown->second.width &&
++               (state.bp(BP_PE_CONTROL) & 7) != kPixelFormatZ24;
++    }
++    void restore() {
++        if (std::exchange(restored, part) != part)
++            renderer->restore(last_drawn_xfb, part_rows[static_cast<std::size_t>(part)]);
++        prelude.open = false;
++        prelude.dirty = true;
++        ++stats.restored_copies;
++    }
++    // Whether it is new and in a frame that isn't drawn, but has got the last picture (restore).
++    bool note_texture_copy(const sg::State& state, std::uint32_t destination, std::uint32_t source, std::uint32_t size,
++                           std::uint32_t command) {
 +        Repeated& copy = repeated[{destination, size ^ (command << 8)}];
 +        const std::uint64_t frame = stats.drawn_frames + 1, since = frame - copy.last;
 +        if (!copy.last || since > kRepeats) {
 +            if (!copy.last || since > kPause) copy.returns = 0;
 +            else ++copy.returns;
 +            if (copy.returns < kReturns) {
-+                ++stats.new_copies;
-+                stats.lost_copies += !rate.drawing;
-+                stats.new_copy = destination;
-+                stats.new_copy_size = size;
++                if (!whole_picture(state, source, size)) {
++                    ++stats.new_copies;
++                    stats.lost_copies += !rate.drawing;
++                    stats.new_copy = destination;
++                    stats.new_copy_size = size;
++                } else if (!rate.drawing) {
++                    restore();
++                    return true;
++                }
 +            }
 +        }
 +        if (rate.drawing) copy.last = frame;
 +        if (repeated.size() > 512)
 +            for (auto at = repeated.begin(); at != repeated.end();)
 +                at = frame - at->second.last > kPause ? repeated.erase(at) : std::next(at);
++        return false;
 +    }
      bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          ++stats.draws;
          static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
-@@ -134,7 +291,10 @@ struct Sink final : sg::CommandSink {
+@@ -134,7 +319,10 @@ struct Sink final : sg::CommandSink {
                  }
              }
          }
@@ -5246,7 +5289,7 @@ index 68fd25f..5e7db5b 100644
          return true;
      }
      bool invalidate_vertices() override { return true; }
-@@ -162,11 +322,29 @@ struct Sink final : sg::CommandSink {
+@@ -162,11 +350,29 @@ struct Sink final : sg::CommandSink {
              gx_token(static_cast<std::uint16_t>(value), address == BP_TOKEN_INTERRUPT);
              break;
          case BP_COPY: copy(state, value); break;
@@ -5276,7 +5319,7 @@ index 68fd25f..5e7db5b 100644
      void copy(const sg::State& state, std::uint32_t command) {
          bool clear = command & kCopyClear;
          std::uint32_t source = (BP_COPY_SOURCE << 24) | state.bp(BP_COPY_SOURCE),
-@@ -174,21 +352,45 @@ struct Sink final : sg::CommandSink {
+@@ -174,21 +380,49 @@ struct Sink final : sg::CommandSink {
          std::uint32_t stride = (BP_COPY_STRIDE << 24) | (state.bp(BP_COPY_STRIDE) & 0x3FF);
          std::uint32_t destination = (state.bp(BP_COPY_DESTINATION) & 0x00FFFFFFu) << 5;
          if (command & kCopyDisplay) {
@@ -5300,6 +5343,8 @@ index 68fd25f..5e7db5b 100644
 -                sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
 -                xfbs[destination] = {plan.width, plan.height, plan.stride};
 -                if (draw_gap_ns) last_drawn_xfb = destination;
++                if (part < static_cast<int>(part_rows.size()) && plan.height >= kLeastFrame)
++                    part_rows[static_cast<unsigned>(part)] = std::max(0, place.row - plan.y);
 +                stats.drawn_frames += place.frame;
 +                if (plan.height >= kLeastFrame) last_drawn_xfb = place.picture;
                  if (renderer) renderer->display_copy(plan, destination);
@@ -5307,6 +5352,8 @@ index 68fd25f..5e7db5b 100644
 -            if (draw_gap_ns) rate.next_frame();
 -        } else if (rate.drawing) {
 +            } else if (std::exchange(prelude.dirty, false) && plan.clear && renderer) renderer->clear(*plan.clear);
++            restored = -1;
++            part = place.frame ? 0 : part + (plan.height >= kLeastFrame);
 +            if (!place.frame) return;
 +            prelude.open = clear;
 +            prelude.drawn = false;
@@ -5314,8 +5361,8 @@ index 68fd25f..5e7db5b 100644
 +            else rate.drawing = true;
 +            return;
 +        }
-+        const bool kept = prelude_copy(size);
-+        if (!kept) note_texture_copy(destination, size, command);
++        bool kept = prelude_copy(size);
++        if (!kept) kept = note_texture_copy(state, destination, source, size, command);
 +        if (rate.drawing || kept) {
              ++stats.texture_copies;
              // The SDK selects this pixel format only for depth copies.
@@ -5332,7 +5379,15 @@ index 68fd25f..5e7db5b 100644
              static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
              static std::map<std::uint64_t, unsigned> seen;
              if (log_copies) copy_targets[destination] = plan.format;
-@@ -210,7 +412,8 @@ struct Backend final : GxBackend {
+@@ -197,6 +431,7 @@ struct Sink final : sg::CommandSink {
+                     destination, plan.format, plan.depth, plan.half_scale, plan.x, plan.y, plan.width, plan.height,
+                     plan.stride, clear, plan.filter[0], plan.filter[1], plan.filter[2]);
+             if (renderer) renderer->texture_copy(plan, destination);
++            if (clear) restored = -1;
+         }
+     }
+ };
+@@ -210,7 +445,8 @@ struct Backend final : GxBackend {
      Backend(GxRenderer* renderer, StarletOptions given) : options(given) {
          sink.renderer = renderer;
          sink.skip_draws = options.skip_draws;
@@ -5342,7 +5397,7 @@ index 68fd25f..5e7db5b 100644
      }
      // The backend exists before boot() knows which console the disc is for.
      void make_decoder() {
-@@ -218,7 +421,7 @@ struct Backend final : GxBackend {
+@@ -218,7 +454,7 @@ struct Backend final : GxBackend {
          limits.merge_primitives = options.merge_primitives;
          limits.wii = wii();
          for (unsigned a : {0x80u, 0x81u, 0x82u, 0x83u, 0xA0u, 0xA1u, 0xA2u, 0xA3u}) limits.filtered_bp.set(a);
@@ -5351,7 +5406,7 @@ index 68fd25f..5e7db5b 100644
          sg::EfbLayout layout;
          layout.height = options.efb_height;
          decoder = std::make_unique<sg::Decoder>(memory, sink, limits, layout);
-@@ -280,11 +483,18 @@ struct Backend final : GxBackend {
+@@ -280,11 +516,18 @@ struct Backend final : GxBackend {
      std::uint32_t peek(bool depth, int x, int y) override {
          return sink.renderer ? sink.renderer->peek(depth, x, y) : 0;
      }
@@ -5372,7 +5427,7 @@ index 68fd25f..5e7db5b 100644
      bool snapshot_ready(int index) const override { return sink.renderer->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return sink.renderer->peek_snapshot(index, depth, x, y, value);
-@@ -303,10 +513,18 @@ struct Backend final : GxBackend {
+@@ -303,10 +546,18 @@ struct Backend final : GxBackend {
  
  } // namespace
  
@@ -5393,7 +5448,7 @@ index 68fd25f..5e7db5b 100644
      if (draw_requested) guest_rate.set(true, now_ns());
      else guest_rate.next_frame();
      draw_requested = false;
-@@ -316,7 +534,16 @@ bool begin_draw_pass() {
+@@ -316,7 +567,16 @@ bool begin_draw_pass() {
      return guest_rate.drawing;
  }
  
@@ -8182,12 +8237,13 @@ index 0000000..24cf436
 +}
 diff --git a/tests/small_pictures_run.cpp b/tests/small_pictures_run.cpp
 new file mode 100644
-index 0000000..852b525
+index 0000000..def8c67
 --- /dev/null
 +++ b/tests/small_pictures_run.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,170 @@
 +// Small pictures that a game draws into the empty EFB before its scene and keeps, as Rogue Leader does with distant ships,
-+// are made in skipped frames too, and leave nothing behind for the next drawn frame.
++// are made in skipped frames too, and leave nothing behind for the next drawn frame. A copy of the whole picture that
++// falls into a skipped frame, as for the menu of a paused game, gets the last drawn one.
 +#include "gcrt/gx.hpp"
 +#include "gcrt/gx_starlet.hpp"
 +#include "gcrt/io.hpp"
@@ -8198,6 +8254,7 @@ index 0000000..852b525
 +#include <memory>
 +#include <string>
 +#include <utility>
++#include <vector>
 +
 +namespace {
 +unsigned failures = 0;
@@ -8207,13 +8264,20 @@ index 0000000..852b525
 +        ++failures;
 +    }
 +}
-+// d: a draw, t: a texture copy, x: a display copy, c: its clear alone
++// d: a draw, t: a texture copy, x: a display copy, c: its clear alone, r: the last picture restored
 +struct Recorder final : gcrt::GxRenderer {
 +    std::string calls;
 +    void draw(const starlet::gx::State&, const starlet::gx::Draw&, starlet::gx::MemoryReader&) override { calls += 'd'; }
 +    void display_copy(const starlet::gx::DisplayCopy&, std::uint32_t) override { calls += 'x'; }
 +    void texture_copy(const starlet::gx::TextureCopy&, std::uint32_t) override { calls += 't'; }
 +    void clear(const starlet::gx::EfbClear&) override { calls += 'c'; }
++    void restore(std::uint32_t xfb, int row) override {
++        calls += 'r';
++        from = xfb;
++        rows.push_back(row);
++    }
++    std::uint32_t from = 0;
++    std::vector<int> rows;
 +} recorder;
 +
 +void byte(std::uint32_t value) { gcrt::write8(0xCC008000u, value); }
@@ -8316,6 +8380,34 @@ index 0000000..852b525
 +    check(both.find("dtdtc") == std::string::npos && both.find("dtdtdtdt") == std::string::npos &&
 +              stats.new_copies > made && stats.lost_copies,
 +          "not over an old scene");
++    // The game pauses in a skipped frame, or in a drawn one.
++    const auto picture_copy = [](std::uint32_t address, int width) {
++        bp(0x49000000u);
++        bp(0x4A000000u | 479u << 10 | std::uint32_t(width - 1));
++        bp(0x4B000000u | address >> 5);
++        bp(0x4D0000A0u);
++        bp(0x52010040u); // RGB565
++    };
++    const auto paused = [&](std::uint32_t address, int width) {
++        scissor(528);
++        draw();
++        picture_copy(address, width);
++        picture_copy(address + 0x100000u, width);
++        display_copy();
++        return calls();
++    };
++    gcrt::set_draw_skip(0);
++    for (int i = 0; i < 3; ++i) paused(0x00300000u, 640);
++    gcrt::set_draw_skip(2);
++    paused(0x00300000u, 640);
++    const auto before = stats.new_copies;
++    both = paused(0x00500000u, 640) + ' ' + paused(0x00700000u, 640);
++    check(both == "rttc dttx" || both == "dttx rttc", "a skipped frame copies the last drawn picture, and clears");
++    check(recorder.from == 0x00200000u && recorder.rows == std::vector<int>{0}, "from its first row");
++    check(stats.new_copies == before && stats.restored_copies == 2, "which loses nothing");
++    both = paused(0x00900000u, 320) + ' ' + paused(0x00B00000u, 320);
++    check(both == "c dttx" || both == " dttx" || both == "dttx c" || both == "dttx ", "part of the picture is lost");
++    check(stats.new_copies == before + 4 && stats.restored_copies == 2, "and counts");
 +    std::printf("small pictures: %u failures\n", failures);
 +    return failures != 0;
 +}

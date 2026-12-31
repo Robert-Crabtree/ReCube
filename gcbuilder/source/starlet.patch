@@ -347,7 +347,7 @@ index f6f9c2c..679f445 100644
      bool resident_in(const void* data, std::size_t size) const;
      GlesDirectStats stats() const;
 diff --git a/include/starlet/gx/gles/renderer.hpp b/include/starlet/gx/gles/renderer.hpp
-index 2c82874..3253b91 100644
+index 2c82874..853a77c 100644
 --- a/include/starlet/gx/gles/renderer.hpp
 +++ b/include/starlet/gx/gles/renderer.hpp
 @@ -46,6 +46,8 @@ struct GlesStats {
@@ -359,7 +359,18 @@ index 2c82874..3253b91 100644
      // Frames ended after skip_frame(), and those that rendered anyway.
      std::uint64_t skipped_frames = 0, skipped_frames_rendered = 0;
      TextureCacheStats capture_cache;
-@@ -161,6 +163,9 @@ public:
+@@ -77,6 +79,10 @@ public:
+     // idle boundary. The only entry that accepts merged draws (Limits::merge_primitives).
+     void draw_direct(const State&, const Draw&, MemoryReader&, TextureCmprModel = TextureCmprModel::reject_unverified);
+     void clear_efb(const EfbClear&) override;
++    // Puts a copied display picture back into the EFB's colours, from this row of it down, for a copy in a frame that the
++    // host didn't draw. destination is the picture's, as in copy_display. Only the direct path's RGB pictures; does
++    // nothing for others. Depth and the EFB's format stay.
++    void restore_display(const std::uint8_t* destination, int row);
+     std::uint32_t peek_depth(int x, int y) override;
+     std::uint32_t peek_color(int x, int y) override;
+     // The EFB's packed depth as of now, read back without waiting for earlier GL work. request returns a handle (-1
+@@ -161,6 +167,9 @@ public:
      void write_back(std::uint32_t token, std::size_t bytes, bool on);
      std::uint64_t write_backs_issued() const;
      bool land_write_backs(std::uint64_t through, bool wait);
@@ -2792,7 +2803,7 @@ index 25c4e8f..28268e4 100644
      return impl_->resident_in(reinterpret_cast<std::uintptr_t>(data), size);
  }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..536ef8f 100644
+index 38f1868..8a16b42 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
 @@ -376,11 +376,11 @@ struct GlesRenderer::Impl {
@@ -3088,7 +3099,46 @@ index 38f1868..536ef8f 100644
          gl_check("resident texture-copy materialization");
      }
      // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
-@@ -3454,11 +3583,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
+@@ -2812,6 +2941,38 @@ void GlesRenderer::clear_efb(const EfbClear& operation) {
+     sync_stats::Context ctx("gl: clear");
+     g.execute([&g, operation] { g.clear_efb_gl(operation); }, false);
+ }
++void GlesRenderer::restore_display(const std::uint8_t* destination, int row) {
++    STARLET_GX_TRACE_RENDERER(restore_display, [&](trace::Encoder& e) {
++        e.pointer(destination, 32);
++        e.w.i32(row);
++    });
++    auto& g = *impl_;
++    g.require_ready();
++    if (!destination || row < 0) throw std::invalid_argument("invalid display picture to restore");
++    ++g.efb_writes;
++    sync_stats::Context ctx("gl: restore");
++    g.execute(
++        [&g, destination, row] {
++            const auto xfb = std::find_if(g.xfbs.begin(), g.xfbs.end(), [&](const auto& x) { return x.data == destination; });
++            if (!g.rgb_xfb() || xfb == g.xfbs.end() || row >= xfb->height) return;
++            try {
++                // Pictures begin with their top row, the EFB with its bottom one.
++                const int width = std::min(xfb->width, g.efb_width), rows = std::min(xfb->height - row, g.efb_height);
++                const auto to = divide_rect({0, g.efb_height - rows, width, rows}, g.divisor);
++                g.fullscreen_state();
++                g.render_pass.bind(GL_READ_FRAMEBUFFER, xfb->framebuffer);
++                g.render_pass.bind(GL_DRAW_FRAMEBUFFER, g.framebuffer);
++                glBlitFramebuffer(0, row, width, row + rows, to.x, to.y + to.height, to.x + to.width, to.y,
++                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                g.render_pass.drawn();
++                gl_check("display picture restored to the EFB");
++            } catch (...) {
++                g.failed = true;
++                throw;
++            }
++        },
++        false);
++}
+ void GlesRenderer::begin_offscreen() {
+     STARLET_GX_TRACE_RENDERER(begin_offscreen);
+     auto& g = *impl_;
+@@ -3454,11 +3615,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
          throw std::invalid_argument("invalid display-copy clear operation");
      if (p.clear) g.count_strip_write(*p.clear);
      const auto serial = ++g.display_copies;
@@ -3103,7 +3153,7 @@ index 38f1868..536ef8f 100644
      sync_stats::Context ctx("gl: display copy");
      g.execute([&g, p, destination] { g.copy_display_gl(p, destination); }, false);
  }
-@@ -3469,19 +3599,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3469,19 +3631,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
          g.copy_surface();
          g.display_programs(true);
          g.fullscreen_state();
@@ -3130,7 +3180,7 @@ index 38f1868..536ef8f 100644
                  glGenTextures(1, &created.texture);
                  glActiveTexture(GL_TEXTURE0);
                  glBindTexture(GL_TEXTURE_2D, created.texture);
-@@ -3491,6 +3623,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3491,6 +3655,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
                  glGenFramebuffers(1, &created.framebuffer);
                  render_pass.bind(GL_FRAMEBUFFER, created.framebuffer);
                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
@@ -3148,7 +3198,7 @@ index 38f1868..536ef8f 100644
                  g.xfbs.push_back(created);
                  xfb = g.xfbs.end() - 1;
              }
-@@ -3504,11 +3647,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3504,11 +3679,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              }
              render_pass.bind(GL_FRAMEBUFFER, g.copy_framebuffer);
          }
@@ -3163,7 +3213,7 @@ index 38f1868..536ef8f 100644
                            p.filter[0] + p.filter[1] + p.filter[2] == 64;
          if (taps) {
              glUseProgram(g.copy_rgb_taps_program);
-@@ -3520,6 +3664,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3520,6 +3696,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              glUniform4i(rgb ? g.copy_rgb_geometry : g.copy_geometry, p.x, p.y, p.width, p.height);
              glUniform4i(rgb ? g.copy_rgb_filter : g.copy_filter, p.filter[0], p.filter[1], p.filter[2],
                          int(p.clamp_top) | (int(p.clamp_bottom) << 1));
@@ -3171,7 +3221,7 @@ index 38f1868..536ef8f 100644
          }
          render_pass.draw_full_viewport();
          glBindSampler(0, 0);
-@@ -3666,8 +3811,14 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3666,8 +3843,14 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          return;
      }
      try {
@@ -3187,7 +3237,7 @@ index 38f1868..536ef8f 100644
          if (p.clear) g.count_strip_write(*p.clear);
          std::shared_ptr<Impl::WriteBack> write_back;
          if (contents || g.writes_back(token, required)) {
-@@ -3694,7 +3845,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3694,7 +3877,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          }
          const auto target = g.direct->resident_copy(p, token, destination, capacity,
                                                      write_back ? write_back->sequence : 0, contents != nullptr);
@@ -3201,7 +3251,7 @@ index 38f1868..536ef8f 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
-@@ -3800,7 +3956,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3800,7 +3988,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
      bool done;
      {
          sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
@@ -3210,7 +3260,7 @@ index 38f1868..536ef8f 100644
      }
      if (q.failure) std::rethrow_exception(q.failure);
      if (!done) throw std::runtime_error(timeout);
-@@ -3808,7 +3964,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3808,7 +3996,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
  void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
      wait_collected([&] { collect_write_backs(sequence); },
                     [&] { return read_write_backs.load(std::memory_order_acquire) >= sequence; },
@@ -3219,7 +3269,7 @@ index 38f1868..536ef8f 100644
  }
  void GlesRenderer::release_resident(std::uint32_t token, std::size_t bytes) {
      STARLET_GX_TRACE_RENDERER(release_resident, [&](trace::Encoder& e) {
-@@ -3854,6 +4010,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
+@@ -3854,6 +4042,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
          throw;
      }
  }
@@ -3233,7 +3283,7 @@ index 38f1868..536ef8f 100644
  bool GlesRenderer::resident_in(const void* data, std::size_t bytes) const {
      const auto* direct = impl_->shared_direct.load(std::memory_order_acquire);
      return direct && direct->resident_in(data, bytes);
-@@ -4157,7 +4320,7 @@ void GlesRenderer::wait_snapshot(int index) {
+@@ -4157,7 +4352,7 @@ void GlesRenderer::wait_snapshot(int index) {
  }
  void GlesRenderer::Impl::wait_readback(int index) {
      wait_collected([&] { collect_snapshots(index); }, [&] { return snapshot_ready(index); },
@@ -3321,10 +3371,10 @@ index 0644927..d1c0190 100644
  }
  } // namespace starlet::gx
 diff --git a/src/gx/line_point.cpp b/src/gx/line_point.cpp
-index 9382d65..8df5ba1 100644
+index 9382d65..e966ac1 100644
 --- a/src/gx/line_point.cpp
 +++ b/src/gx/line_point.cpp
-@@ -34,14 +34,24 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+@@ -34,14 +34,23 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
          y = cy / e.w * setup.viewport_y;
      };
      // dx and dy are in pixels; ds and dt (0 or 1) select the S and T offsets.
@@ -3343,7 +3393,6 @@ index 9382d65..8df5ba1 100644
 +    const std::size_t start = vertices.size();
 +    const std::size_t most = primitive == 0xb8 ? count : primitive == 0xa8 ? count / 2 : count ? count - 1 : 0;
 +    vertices.resize(start + most * 4 * stride);
-+    indices.reserve(indices.size() + most * 6);
 +    auto* next = vertices.data() + start;
 +    const auto emit = [&](std::uint32_t source, const Eye& e, float dx, float dy, float ds, float dt) {
 +        auto* out = next;
@@ -3356,7 +3405,7 @@ index 9382d65..8df5ba1 100644
          for (unsigned k = 0; k < 8; ++k) {
              if (!(format.texcoords & (1u << k))) continue;
              const auto& o = setup.offsets[k];
-@@ -61,13 +71,15 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+@@ -61,13 +70,15 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
      const float half = setup.size / 2;
      if (primitive == 0xb8) {
          for (std::uint32_t v = 0; v < count; ++v) {
@@ -3377,7 +3426,7 @@ index 9382d65..8df5ba1 100644
          return result;
      }
      const std::uint32_t step = primitive == 0xa8 ? 2 : 1;
-@@ -80,12 +92,13 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+@@ -80,12 +91,13 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
          screen(eb, bx, by);
          const bool tall = std::fabs(by - ay) > std::fabs(bx - ax);
          const float dx = tall ? half : 0, dy = tall ? 0 : half;
@@ -3611,10 +3660,18 @@ index 3bfcfdb..fd0ab62 100644
      TextureCopy p;
      p.efb = state.efb();
 diff --git a/src/gx/trace/format.hpp b/src/gx/trace/format.hpp
-index 1aa3dd3..918db90 100644
+index 1aa3dd3..35b0d44 100644
 --- a/src/gx/trace/format.hpp
 +++ b/src/gx/trace/format.hpp
-@@ -246,8 +246,12 @@ inline void put(Writer& w, const DisplayCopy& c) {
+@@ -83,6 +83,7 @@ enum class Op : std::uint8_t {
+     end_frame = 72,
+     packet_draw = 73, // Cannot be replayed.
+     fill_by_alpha = 74,
++    restore_display = 75,
+     end = 99,
+ };
+ 
+@@ -246,8 +247,12 @@ inline void put(Writer& w, const DisplayCopy& c) {
      for (auto f : c.filter) w.u32(f);
      w.u8(c.clamp_top);
      w.u8(c.clamp_bottom);
@@ -3628,7 +3685,7 @@ index 1aa3dd3..918db90 100644
  }
  inline void get(Reader& r, DisplayCopy& c) {
      c.efb.height = r.i32();
-@@ -259,8 +263,13 @@ inline void get(Reader& r, DisplayCopy& c) {
+@@ -259,8 +264,13 @@ inline void get(Reader& r, DisplayCopy& c) {
      for (auto& f : c.filter) f = r.u32();
      c.clamp_top = r.u8();
      c.clamp_bottom = r.u8();
@@ -5148,6 +5205,39 @@ index 465317c..f8474aa 100644
          direct_clip_culling();
          direct_guard_band_discard();
          direct_indexed_clip_culling();
+diff --git a/tests/gx/line_point_tests.cpp b/tests/gx/line_point_tests.cpp
+index 0b6a0dd..4656540 100644
+--- a/tests/gx/line_point_tests.cpp
++++ b/tests/gx/line_point_tests.cpp
+@@ -122,6 +122,20 @@ void lines() {
+     result = expand_lines_points(0xa8, pairs.data(), 4, textured(), setup, out, indices, 0);
+     require(result.vertices == 8, "line lists pair their vertices");
+ }
++void many_draws() {
++    // A scene's lines and points all go to the same two vectors, a few with each draw.
++    const auto setup = orthographic(2);
++    const auto pair = records({{0, 0, -1, 0, 0}, {5, 0, -1, 0, 0}});
++    std::vector<std::uint8_t> out;
++    std::vector<std::uint32_t> indices;
++    unsigned moves = 0;
++    for (unsigned i = 0; i < 4000; ++i) {
++        const void *vertices = out.data(), *list = indices.data();
++        expand_lines_points(0xa8, pair.data(), 2, textured(), setup, out, indices, i * 4);
++        moves += (out.data() != vertices) + (indices.data() != list);
++    }
++    require(indices.size() == 24000 && moves < 60, "draws don't move the ones before them each time");
++}
+ void offsets() {
+     auto setup = orthographic(2);
+     setup.offsets[0] = {0, 0, 0, 0};
+@@ -141,6 +155,7 @@ int main() {
+     points();
+     perspective_points();
+     lines();
++    many_draws();
+     offsets();
+     std::puts("gx_line_point_tests passed");
+ }
 diff --git a/tests/gx/raster_tests.cpp b/tests/gx/raster_tests.cpp
 index e7a983e..1d25ae5 100644
 --- a/tests/gx/raster_tests.cpp
@@ -5490,7 +5580,7 @@ index 0000000..859b8a5
 +    return failures != 0;
 +}
 diff --git a/tools/replay/replay.cpp b/tools/replay/replay.cpp
-index e6cde98..665b47d 100644
+index e6cde98..c0a9b4d 100644
 --- a/tools/replay/replay.cpp
 +++ b/tools/replay/replay.cpp
 @@ -500,6 +500,9 @@ private:
@@ -5503,3 +5593,16 @@ index e6cde98..665b47d 100644
              return r_.nested({&state, nullptr});
          }
          bool observes_bp(std::uint8_t address) const override { return r_.header_.observed_bp[address]; }
+@@ -735,6 +738,12 @@ private:
+             renderer_call([&] { r.clear_efb(c); });
+             break;
+         }
++        case Op::restore_display: {
++            const auto* picture = pointer();
++            const auto row = in_->i32();
++            renderer_call([&] { r.restore_display(picture, row); });
++            break;
++        }
+         case Op::begin_offscreen: renderer_call([&] { r.begin_offscreen(); }); break;
+         case Op::end_offscreen: renderer_call([&] { r.end_offscreen(); }); break;
+         case Op::begin_bloom: renderer_call([&] { r.begin_bloom(); }); break;
