@@ -1013,7 +1013,7 @@ index a491a07..de34c21 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..1aa7b3f 100644
+index c582959..ace3488 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1290,10 +1290,13 @@ index c582959..1aa7b3f 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -798,8 +873,90 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
- // threads inherit the priority, so call it once the others exist.
- void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
+@@ -796,10 +871,92 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  
+ // The guest thread limits the speed: in NSMBW on an H700 it waited for a core 3-4% of the time, and 2.5% with this. New
+ // threads inherit the priority, so call it once the others exist.
+-void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
++void raise_priority(int nice) { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), nice); }
++
 +// The next picture is read back on the GL thread, before it is swapped out.
 +std::mutex capture_mutex;
 +std::string capture_path;
@@ -1347,7 +1350,7 @@ index c582959..1aa7b3f 100644
 +    });
 +}
 +} // namespace crash
-+
+ 
  } // namespace
  
 +#if defined(STARLET_GX_TRACE)
@@ -1389,7 +1392,7 @@ index c582959..1aa7b3f 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1057,39 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1057,45 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -1398,6 +1401,12 @@ index c582959..1aa7b3f 100644
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
      // Recompiled code writes guest RAM without telling the renderer.
      limits.direct.stamp_resident_copies = true;
++    if (!game.plain_draws)
++        limits.direct.memory_generation = [](const std::uint8_t* bytes, std::size_t size) -> std::uint64_t {
++            const std::uint8_t* const ram = host(0x80000000u);
++            if (bytes < ram || bytes >= ram + kRamSize) return 0;
++            return ram_range_generation(static_cast<std::uint32_t>(bytes - ram), static_cast<std::uint32_t>(size));
++        };
 +    // Otherwise a draw whose viewport is off the pixel grid or smaller than the scissor is refused. The Simpsons: Hit &
 +    // Run draws everything half a row up (GXSetViewportJitter).
 +    limits.direct.fractional_viewport = sg::FractionalViewport::round;
@@ -1433,7 +1442,7 @@ index c582959..1aa7b3f 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1112,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1118,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1443,7 +1452,7 @@ index c582959..1aa7b3f 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,32 +1123,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,42 +1129,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1480,6 +1489,9 @@ index c582959..1aa7b3f 100644
 -                                          gl_known = true;
 +                                      if (!gl_clock.known) {
 +                                          gl_clock.start();
++                                          // In heavy places the picture waits for these two threads, not for the
++                                          // sound's or the system's.
++                                          if (presenter) raise_priority(-3);
 +                                          counters_start("GL");
 +#ifdef GCRT_WITH_GCBE
 +                                          if (learns) gcbe::profile_this_thread("GL");
@@ -1487,15 +1499,20 @@ index c582959..1aa7b3f 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -978,6 +1160,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     };
      if (gx_thread) {
          SDL_GL_MakeCurrent(display.window, nullptr);
-         backend.on_attach = [submission, &display] {
+-        backend.on_attach = [submission, &display] {
++        backend.on_attach = [submission, presenter, &display] {
 +            gx_clock.start();
              if (std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, display.gl);
              renderer.adopt_thread();
              submission();
-@@ -995,6 +1178,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
++            if (presenter) raise_priority(-3); // after the threads it starts, which inherit it
+         };
+     } else {
+         if (!std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, nullptr);
+@@ -995,6 +1188,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -1503,7 +1520,7 @@ index c582959..1aa7b3f 100644
      options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
          return audio.push(s, frames, rate);
      };
-@@ -1007,7 +1191,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1201,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1512,14 +1529,14 @@ index c582959..1aa7b3f 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1199,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1209,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
 +    // On the guest thread, once.
 +    auto measure_guest = [&, gx_thread] {
 +        if (static bool raised = false; std::exchange(raised, true)) return;
-+        raise_guest_priority();
++        raise_priority(-5);
 +        counters_start("game");
 +        if (gx_thread) gx_post([] { counters_start("GX"); });
 +#ifdef GCRT_WITH_GCBE
@@ -1657,7 +1674,7 @@ index c582959..1aa7b3f 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1339,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1349,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1666,7 +1683,7 @@ index c582959..1aa7b3f 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1347,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1357,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1675,7 +1692,24 @@ index c582959..1aa7b3f 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1118,6 +1375,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1103,14 +1370,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             const auto& d = r.direct;
+             const auto& o = stats.gles.direct;
+             log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
+-                "%.1f texture uploads, %.1f texture copies (%.1f invalidations), %.1f EFB peeks "
++                "%.1f texture uploads, %.1f texture copies (%.1f onto memory left alone, %.1f invalidations), %.1f EFB peeks "
+                 "(%.1f live, %.1f waited), %.1f shader compiles, %.1f format conversions; geometry %.0f hits, %.0f misses, %.0f KB compared; "
+                 "%.1f RAM write faults\n",
+                 (d.draws - o.draws) / f, (d.batched_draws - o.batched_draws) / f, (d.culled_draws - o.culled_draws) / f,
+                 (d.submissions - o.submissions) / f, (d.segments - o.segments) / f,
+                 (d.vertex_bytes - o.vertex_bytes) / 1024.0 / f, (d.uniform_blocks - o.uniform_blocks) / f,
+                 (d.texture_uploads - o.texture_uploads) / f, (r.texture_copies - stats.gles.texture_copies) / f,
+-                (r.invalidations - stats.gles.invalidations) / f, (r.peeks - stats.gles.peeks) / f,
++                (d.marks_kept - o.marks_kept) / f, (r.invalidations - stats.gles.invalidations) / f, (r.peeks - stats.gles.peeks) / f,
+                 (r.live_peeks - stats.gles.live_peeks) / f, (r.peek_waits - stats.gles.peek_waits) / f,
+                 (r.shader_compiles - stats.gles.shader_compiles) / f,
+                 (r.format_conversions - stats.gles.format_conversions) / f,
+@@ -1118,6 +1385,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -1689,7 +1723,7 @@ index c582959..1aa7b3f 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1391,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1401,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1703,7 +1737,7 @@ index c582959..1aa7b3f 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1405,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1415,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1745,7 +1779,7 @@ index c582959..1aa7b3f 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1455,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1465,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -3882,10 +3916,10 @@ index 7602cc9..5898f6e 100644
  // Any thread: sets gc_attn and the running context's copy of it (gc_ctx::attn).
 diff --git a/runtime/src/counters.cpp b/runtime/src/counters.cpp
 new file mode 100644
-index 0000000..fd4e813
+index 0000000..ebe94c4
 --- /dev/null
 +++ b/runtime/src/counters.cpp
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,88 @@
 +#include "gcrt/counters.hpp"
 +
 +#include "gcrt/runtime.hpp"
@@ -3893,6 +3927,7 @@ index 0000000..fd4e813
 +#include <array>
 +#include <cstring>
 +#include <mutex>
++#include <utility>
 +#include <vector>
 +#ifdef __linux__
 +#include <linux/perf_event.h>
@@ -3908,11 +3943,16 @@ index 0000000..fd4e813
 +    unsigned number;
 +    int file = -1;
 +    std::uint64_t last = 0;
++    std::uint32_t type = PERF_TYPE_RAW;
 +};
-+enum { kCycles, kInstructions, kCodeMiss, kDataMiss, kCodeWalk, kDataWalk, kMemory, kNoCode, kNoData, kEvents };
++enum { kCycles, kInstructions, kCodeMiss, kDataMiss, kCodeWalk, kDataWalk, kMemory, kNoCode, kNoData, kFaults, kSwitches, kMoves, kEvents };
 +struct Counted {
 +    const char* name;
-+    std::array<Event, kEvents> events{{{0x11}, {0x08}, {0x01}, {0x03}, {0x35}, {0x34}, {0x37}, {0x23}, {0x24}}};
++    std::array<Event, kEvents> events{{{0x11}, {0x08}, {0x01}, {0x03}, {0x35}, {0x34}, {0x37}, {0x23}, {0x24},
++                                      {PERF_COUNT_SW_PAGE_FAULTS, -1, 0, PERF_TYPE_SOFTWARE},
++                                      {PERF_COUNT_SW_CONTEXT_SWITCHES, -1, 0, PERF_TYPE_SOFTWARE},
++                                      {PERF_COUNT_SW_CPU_MIGRATIONS, -1, 0, PERF_TYPE_SOFTWARE}}};
++    std::uint64_t at = now_ns();
 +};
 +std::mutex mutex;
 +std::vector<Counted> threads;
@@ -3935,7 +3975,7 @@ index 0000000..fd4e813
 +        perf_event_attr attr;
 +        std::memset(&attr, 0, sizeof attr);
 +        attr.size = sizeof attr;
-+        attr.type = PERF_TYPE_RAW;
++        attr.type = e.type;
 +        attr.config = e.number;
 +        attr.exclude_hv = 1;
 +        attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
@@ -3953,10 +3993,14 @@ index 0000000..fd4e813
 +        for (std::size_t i = 0; i < kEvents; ++i) n[i] = since_last(t.events[i]);
 +        if (n[kCycles] < 1 || n[kInstructions] < 1) continue;
 +        const double k = n[kInstructions] / 1000;
++        const std::uint64_t now = now_ns();
++        const double s = double(now - std::exchange(t.at, now)) / 1e9;
 +        log("cpu: %s thread %.2f cycles per instruction, waiting %.0f%% for code and %.0f%% for data; per 1000 instructions: "
-+            "%.2f code and %.2f data cache misses, %.2f from memory, %.3f and %.3f page walks\n",
++            "%.2f code and %.2f data cache misses, %.2f from memory, %.3f and %.3f page walks; "
++            "per second %.0f sleeps, %.0f moves to another core, %.0f page faults\n",
 +            t.name, n[kCycles] / n[kInstructions], 100 * n[kNoCode] / n[kCycles], 100 * n[kNoData] / n[kCycles],
-+            n[kCodeMiss] / k, n[kDataMiss] / k, n[kMemory] / k, n[kCodeWalk] / k, n[kDataWalk] / k);
++            n[kCodeMiss] / k, n[kDataMiss] / k, n[kMemory] / k, n[kCodeWalk] / k, n[kDataWalk] / k, n[kSwitches] / s,
++            n[kMoves] / s, n[kFaults] / s);
 +    }
 +}
 +#else

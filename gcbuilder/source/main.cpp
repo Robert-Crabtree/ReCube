@@ -1,5 +1,6 @@
 // ReCube: the home screen, and the player for one recomp. Games run through gekko-recomp.
 #include "canvas.hpp"
+#include "cores.hpp"
 #include "driver_memory.hpp"
 #include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
@@ -108,7 +109,10 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.retrace = [](std::uint64_t field) {
         quit_buttons();
         lower_screen::field(field);
-        if (field % 1200 == 600) driver_memory::log(gcrt::gx_stats().display_copies);
+        if (field % 1200 == 600) {
+            driver_memory::log(gcrt::gx_stats().display_copies);
+            cores::log();
+        }
     };
     return game;
 }
@@ -166,6 +170,7 @@ int run_play(int argc, char** argv) {
                 args.insert(args.end(), argv + 4, argv + argc);
                 const lower_screen::Video video = lower_screen::load(r.id);
                 driver_memory::keep(video.present_thread);
+                cores::keep_awake(video.present_thread);
                 return gcrt::run_frontend(game_info(r.id, video), int(args.size()), args.data());
             }
     std::printf("No recomp at %s\n", path.c_str());
