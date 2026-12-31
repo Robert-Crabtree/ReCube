@@ -3,8 +3,13 @@
 // have it again, and then a page fault for every 4 KB it writes. In Hit & Run that was more than a tenth of the time the
 // GL thread had. ioctl, mmap and munmap here stand in front of libc's for the whole program, the driver included, and keep
 // a buffer's mapping until the buffer itself is gone.
+//
+// Two more things the driver need not ask the kernel for: every drawing pass is handed over as two jobs, each with the list
+// of all buffers it uses, and the kernel looks up, locks and marks each one twice (submit()); and whether a buffer is still
+// in use, although a buffer handed over later is known to be done with (idle()).
 #include "driver_memory.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -40,10 +45,22 @@ struct MmapBo {
 struct Madvise {
     std::uint32_t handle, advice, retained;
 };
+struct Submit {
+    std::uint64_t jobs, in_syncs;
+    std::uint32_t in_sync_count, out_sync;
+    std::uint64_t handles;
+    std::uint32_t handle_count, requirements;
+};
+struct WaitBo {
+    std::uint32_t handle, pad;
+    std::int64_t timeout;
+};
 constexpr unsigned long kGemClose = 0x40086409, kGemOpen = 0xC010640B, kPrimeToHandle = 0xC00C642E;
 constexpr unsigned long kCreateBo = 0xC0186442, kMmapBo = 0xC0106443, kMadvise = 0xC00C6448;
-constexpr std::uint32_t kDontNeed = 1;
-static_assert(sizeof(CreateBo) == 0x18 && sizeof(MmapBo) == 0x10 && sizeof(Madvise) == 0xC && sizeof(GemOpen) == 0x10);
+constexpr unsigned long kSubmit = 0x40286440, kWaitBo = 0x40106441, kHandleToPrime = 0xC00C642D;
+constexpr std::uint32_t kDontNeed = 1, kHeap = 2, kFragment = 1; // of Madvise, CreateBo, Submit
+static_assert(sizeof(CreateBo) == 0x18 && sizeof(MmapBo) == 0x10 && sizeof(Madvise) == 0xC && sizeof(GemOpen) == 0x10 &&
+              sizeof(Submit) == 0x28 && sizeof(WaitBo) == 0x10);
 
 // The kernel is not told of more memory than this being put aside, which it could take back when the rest runs out.
 constexpr std::size_t kMostAside = std::size_t{48} << 20;
@@ -57,6 +74,8 @@ struct Buffer {
     std::size_t mapped = 0;   // this long,
     bool used = false;        // which the driver has at the moment
     bool aside = false;       // put aside, and the kernel does not know
+    bool shared = false;      // with another program or device, whose work on it is not seen here
+    std::uint64_t vertex = 0, fragment = 0; // the number of the last job of each kind that uses it
 };
 using Key = std::uint64_t;
 Key key(int fd, std::uint32_t handle) { return std::uint64_t(std::uint32_t(fd)) << 32 | handle; }
@@ -72,6 +91,15 @@ auto& by_address = *new std::unordered_map<const void*, Key>; // only of buffers
 std::size_t aside_bytes = 0;
 std::uint64_t answers = 0;
 Stats count;
+// The graphics chip does the jobs of one kind of one file in the order they are handed over.
+struct Done {
+    std::uint64_t vertex = 0, fragment = 0;
+};
+auto& done = *new std::unordered_map<int, Done>;
+std::uint64_t jobs = 0;
+std::mutex order; // of handing over, with the numbers. Taken before lock.
+// The driver's one buffer that grows, by file: the vertex jobs of all passes write it and the fragment jobs read it.
+auto& heaps = *new std::unordered_map<int, std::uint32_t>;
 
 // Ready for calls before main.
 Kernel& kernel() {
@@ -165,9 +193,79 @@ bool put_aside(int fd, Madvise* arg) {
     return true;
 }
 
+// Whether every job that uses the buffer is known to be done.
+bool idle(int fd, const WaitBo& arg, Done& last) {
+    std::lock_guard<std::mutex> l(lock);
+    last = {};
+    const auto e = buffers.find(key(fd, arg.handle));
+    if (e == buffers.end() || !e->second.size || e->second.shared) return false;
+    last = {e->second.vertex, e->second.fragment};
+    const Done& d = done[fd];
+    if (last.vertex > d.vertex || last.fragment > d.fragment) return false;
+    ++count.saved;
+    ++count.known_idle;
+    return true;
+}
+int wait(int fd, WaitBo* arg) {
+    Done last;
+    if (idle(fd, *arg, last)) return 0;
+    const int r = kernel().ioctl(fd, kWaitBo, arg);
+    if (r == 0) {
+        std::lock_guard<std::mutex> l(lock);
+        Done& d = done[fd];
+        d.vertex = std::max(d.vertex, last.vertex);
+        d.fragment = std::max(d.fragment, last.fragment);
+    }
+    return r;
+}
+
+// Mesa hands over a pass's vertex job and at once its fragment job, with the same list, the heap second to last. Only the
+// buffers in the list hold the fragment job back until the vertex job is done, and keep themselves from being used again.
+// The heap alone does the first, for this pass and against the one before. The fragment job, which ends last, does the
+// second for all. The vertex job gets no fence to give (out_sync) exactly when a fragment job follows.
+int submit(int fd, const Submit* arg) {
+    std::lock_guard<std::mutex> in_order(order);
+    const auto* const handles = reinterpret_cast<const std::uint32_t*>(std::uintptr_t(arg->handles));
+    const std::uint32_t n = handles ? arg->handle_count : 0;
+    const bool fragment = arg->requirements & kFragment;
+    std::uint32_t first = 0;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (!fragment && !arg->out_sync && n > 2)
+            if (const auto h = heaps.find(fd); h != heaps.end() && h->second == handles[n - 2]) first = n - 2;
+        const std::uint64_t job = ++jobs;
+        for (std::uint32_t i = first; i < n; ++i)
+            if (const auto e = buffers.find(key(fd, handles[i])); e != buffers.end())
+                (fragment ? e->second.fragment : e->second.vertex) = job;
+        ++count.jobs;
+        count.listed += n;
+        count.left_out += first;
+    }
+    Submit less = *arg;
+    less.handles += first * sizeof(std::uint32_t);
+    less.handle_count = n - first;
+    return kernel().ioctl(fd, kSubmit, &less);
+}
+
 int call(int fd, unsigned long request, void* arg) {
+    if (request == kCreateBo && arg && static_cast<const CreateBo*>(arg)->flags & kHeap) {
+        const int r = kernel().ioctl(fd, request, arg);
+        if (r == 0) {
+            std::lock_guard<std::mutex> l(lock);
+            heaps[fd] = static_cast<const CreateBo*>(arg)->handle;
+        }
+        return r;
+    }
     if (!enabled.load(std::memory_order_relaxed) || !arg) return kernel().ioctl(fd, request, arg);
     switch (request) {
+    case kSubmit: return submit(fd, static_cast<const Submit*>(arg));
+    case kWaitBo: return wait(fd, static_cast<WaitBo*>(arg));
+    case kHandleToPrime: {
+        std::lock_guard<std::mutex> l(lock);
+        if (auto e = buffers.find(key(fd, static_cast<const PrimeHandle*>(arg)->handle)); e != buffers.end())
+            e->second.shared = true;
+        return kernel().ioctl(fd, request, arg);
+    }
     case kMmapBo: return offset_of(fd, static_cast<MmapBo*>(arg));
     case kMadvise: return put_aside(fd, static_cast<Madvise*>(arg)) ? 0 : kernel().ioctl(fd, request, arg);
     case kCreateBo: {
@@ -278,6 +376,13 @@ void log(std::uint64_t frames) {
                     "saved; %.1f MB mapped and not in use; %zu MB of buffers, %zu MB of them put aside\n",
                     double(now.reused - before.reused) / n, double(now.saved - before.saved) / n,
                     double(now.mapped) / (1 << 20), now.total >> 20, now.aside >> 20);
+    }
+    if (now.jobs != before.jobs && frames > frames_before) {
+        const double n = double(frames - frames_before);
+        std::printf("driver: per frame %.1f jobs with %.0f buffers, %.0f of them not listed twice; %.1f buffers known to be "
+                    "idle\n",
+                    double(now.jobs - before.jobs) / n, double(now.listed - before.listed) / n,
+                    double(now.left_out - before.left_out) / n, double(now.known_idle - before.known_idle) / n);
     }
     if (now.refused != before.refused)
         std::printf("driver: %llu new buffers found no memory at first\n",

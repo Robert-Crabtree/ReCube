@@ -46,6 +46,12 @@ std::map<void*, std::size_t> mappings;
 std::uint64_t calls = 0, maps = 0;
 std::uint64_t move_by = 0;
 bool parts = false;
+struct Job {
+    bool fragment;
+    std::set<std::uint32_t> uses;
+};
+std::deque<Job> queue; // not done yet
+std::uint64_t listed = 0, waits = 0;
 std::uint64_t memory = ~std::uint64_t{0}; // of the device, less what is put aside with its knowledge
 
 int fake_ioctl(int fd, unsigned long request, ...) {
@@ -101,6 +107,30 @@ int fake_ioctl(int fd, unsigned long request, ...) {
         alive.erase(a[0]);
         free_handles.insert(a[0]);
         free_places.emplace(b.size, b.offset);
+        return 0;
+    }
+    case 0x40286440: { // submit: jobs, in_syncs, in_sync_count, out_sync, handles, handle_count, requirements
+        if (!a[0]) return 77;
+        std::uint64_t handles;
+        std::memcpy(&handles, a + 6, 8);
+        Job job{a[9] == 1, {}};
+        const auto* h = reinterpret_cast<const std::uint32_t*>(std::uintptr_t(handles));
+        for (std::uint32_t n = 0; n < a[8]; ++n) {
+            CHECK(alive.count(h[n]));
+            job.uses.insert(h[n]);
+        }
+        listed += a[8];
+        queue.push_back(job);
+        return 0;
+    }
+    case 0x40106441: { // wait: handle, pad, timeout
+        CHECK(alive.count(a[0]));
+        ++waits;
+        for (const Job& j : queue)
+            if (j.uses.count(a[0])) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
         return 0;
     }
     default: return 77;
@@ -238,6 +268,96 @@ double run(bool keep) {
     CHECK(driver_memory::stats().mapped == 0);
     return double(calls) / 9000;
 }
+
+int submit(bool fragment, const std::vector<std::uint32_t>& handles, std::uint32_t out_sync) {
+    const std::uint64_t at = reinterpret_cast<std::uintptr_t>(handles.data());
+    std::uint32_t a[10] = {1, 0, 0, 0, 0, out_sync, 0, 0, std::uint32_t(handles.size()), fragment ? 1u : 0u};
+    std::memcpy(a + 6, &at, 8);
+    return ioctl(device, 0x40286440, a);
+}
+bool idle(std::uint32_t handle) {
+    std::uint32_t a[4] = {handle, 0, 0, 0};
+    const int r = ioctl(device, 0x40106441, a);
+    CHECK(r == 0 || errno == ETIMEDOUT);
+    return r == 0;
+}
+// Passes as Mesa hands them over, and a chip that does the jobs of each kind in order. What the program is told of a
+// buffer has to agree with all jobs the driver meant, whether or not the kernel's list was shorter.
+void passes() {
+    std::mt19937 random(5);
+    std::uint32_t heap[6] = {128u << 20, 2 | 1, 0, 0, 0, 0};
+    CHECK(ioctl(device, 0xC0186442, heap) == 0);
+    std::vector<Buffer> all;
+    for (int n = 0; n < 40; ++n) all.push_back(create(4096));
+    const Buffer positions = create(4096);
+    std::deque<Job> meant;
+    std::uint64_t asked = 0, told_idle = 0, said = 0;
+    waits = listed = 0;
+    for (int n = 0; n < 20000; ++n) {
+        const unsigned what = random() % 16;
+        if (what < 2) {
+            std::vector<std::uint32_t> list;
+            for (const Buffer& b : all)
+                if (random() % 4 == 0) list.push_back(b.handle);
+            const bool draws = random() % 5, compute = random() % 10 == 0;
+            if (draws && !compute) list.push_back(heap[2]);
+            list.push_back(positions.handle);
+            const std::set<std::uint32_t> uses(list.begin(), list.end());
+            said += list.size();
+            if (compute) {
+                CHECK(submit(false, list, 7) == 0);
+                CHECK(queue.back().uses == uses);
+                meant.push_back({false, uses});
+                continue;
+            }
+            if (draws) {
+                CHECK(submit(false, list, 0) == 0);
+                CHECK(queue.back().uses == (std::set<std::uint32_t>{heap[2], positions.handle}));
+                meant.push_back({false, uses});
+                said += list.size();
+            }
+            CHECK(submit(true, list, 7) == 0);
+            CHECK(queue.back().uses == uses);
+            meant.push_back({true, uses});
+        } else if (what < 6) {
+            // The oldest job of either kind, unless one before it shares a buffer with it (the kernel's fences).
+            if (queue.empty()) continue;
+            std::size_t at = 0;
+            if (random() % 2) {
+                while (at < queue.size() && queue[at].fragment == queue[0].fragment) ++at;
+                if (at == queue.size()) at = 0;
+            }
+            for (std::size_t k = 0; k < at; ++k)
+                for (const auto h : queue[k].uses)
+                    if (queue[at].uses.count(h)) at = 0, k = at;
+            queue.erase(queue.begin() + std::ptrdiff_t(at));
+            meant.erase(meant.begin() + std::ptrdiff_t(at));
+        } else {
+            const std::uint32_t h = all[random() % all.size()].handle;
+            bool busy = false;
+            for (const Job& j : meant) busy |= j.uses.count(h) != 0;
+            ++asked;
+            const bool answer = idle(h);
+            CHECK(answer == !busy);
+            told_idle += answer;
+        }
+    }
+    CHECK(waits < asked && listed < said * 6 / 10 + said / 10);
+    std::printf("buffers listed: %llu of %llu; asked the kernel %llu times of %llu (%llu idle)\n",
+                (unsigned long long)listed, (unsigned long long)said, (unsigned long long)waits,
+                (unsigned long long)asked, (unsigned long long)told_idle);
+
+    // One that is shared is always asked about.
+    std::uint32_t prime[3] = {all[0].handle, 0, 0};
+    ioctl(device, 0xC00C642D, prime);
+    queue.clear();
+    const auto before = waits;
+    CHECK(idle(all[0].handle) && waits == before + 1);
+    for (const Buffer& b : all) close_buffer(b);
+    close_buffer(positions);
+    std::uint32_t closed[2] = {heap[2], 0};
+    CHECK(ioctl(device, 0x40086409, closed) == 0);
+}
 } // namespace
 
 int main() {
@@ -251,8 +371,10 @@ int main() {
     driver_memory::log(9000);
 
     // Everything else goes through.
-    std::uint32_t other[4] = {};
+    std::uint32_t other[10] = {};
     CHECK(ioctl(device, 0x40286440, other) == 77);
+
+    passes();
 
     // A mapping of only a part, and a second mapping of the same buffer, are not kept.
     Buffer b = create(1 << 16);

@@ -19,6 +19,8 @@ struct Stats {
     std::size_t total = 0;    // bytes of all buffers made since the start and still there
     std::size_t aside = 0;    // of these, put aside without the kernel's knowledge
     std::uint64_t refused = 0; // new buffers the kernel had no memory for at first
+    std::uint64_t jobs = 0, listed = 0, left_out = 0; // handed over, their buffers, and of these those left out
+    std::uint64_t known_idle = 0;                     // questions answered here
 };
 Stats stats();
 // A line for the log about the time since the last call, or nothing while the driver has not used it. frames: of the

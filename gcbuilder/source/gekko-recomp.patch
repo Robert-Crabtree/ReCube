@@ -26,10 +26,10 @@ index 38be026..c45f427 100644
  - Instruction behaviour: the PowerPC architecture and the 750CL manual (paired singles and
 diff --git a/backend/hot_code.cpp b/backend/hot_code.cpp
 new file mode 100644
-index 0000000..34e55ae
+index 0000000..b528d4c
 --- /dev/null
 +++ b/backend/hot_code.cpp
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,447 @@
 +#include "gcbe/hot_code.hpp"
 +
 +#include "gcbe/blob.h"
@@ -211,6 +211,7 @@ index 0000000..34e55ae
 +struct Library {
 +    std::uintptr_t from, to, base;
 +    std::string name;
++    bool readable;
 +};
 +
 +std::vector<Library> libraries() {
@@ -225,7 +226,8 @@ index 0000000..34e55ae
 +                const auto& part = info->dlpi_phdr[i];
 +                const std::uintptr_t from = info->dlpi_addr + part.p_vaddr;
 +                if (part.p_type == PT_LOAD && part.p_flags & PF_X)
-+                    out.push_back({from, from + part.p_memsz, info->dlpi_addr, name});
++                    out.push_back({from, from + part.p_memsz, info->dlpi_addr, name,
++                                   (part.p_flags & PF_R) != 0});
 +            }
 +            return 0;
 +        },
@@ -274,6 +276,36 @@ index 0000000..34e55ae
 +        add(name, n);
 +    }
 +    gcrt::log("hot: %s thread, %llu samples:%s\n", t.name, static_cast<unsigned long long>(all), line.c_str());
++}
++
++// Libraries come without names of their functions, so the log shows the machine code of their busiest places, once each.
++void log_library_code(const Thread& t, const std::vector<Library>& list) {
++    constexpr std::size_t kPlaces = 24;
++    constexpr double kBusy = 0.007;
++    static std::vector<std::uint64_t> told;
++    std::uint64_t all = 0;
++    for (const auto& [place, n] : t.seen) all += n;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> order;
++    for (const auto& [place, n] : t.seen)
++        if (!(place & (kCall | kFunction)) && double(n) >= kBusy * double(all)) order.push_back({n, place});
++    std::sort(order.begin(), order.end(), std::greater<>());
++    for (const auto& [n, place] : order) {
++        if (told.size() == kPlaces) return;
++        // Whole blocks inside a part the program may read and run.
++        const auto l = std::find_if(list.begin(), list.end(),
++                                    [&](const Library& at) { return place >= at.from && place + 256 <= at.to; });
++        if (l == list.end() || l->name == "app" || !l->readable ||
++            std::find(told.begin(), told.end(), place) != told.end()) continue;
++        told.push_back(place);
++        std::string hex;
++        for (std::uintptr_t at = place; at < place + 256; at += 4) {
++            char word[12];
++            std::snprintf(word, sizeof word, "%08x", *reinterpret_cast<const std::uint32_t*>(at));
++            hex += word;
++        }
++        gcrt::log("code: %.48s+%x %s\n", l->name.c_str(),
++                  static_cast<unsigned>(place - (l->base & ~std::uintptr_t{255})), hex.c_str());
++    }
 +}
 +
 +// Of the translated code. 0 where the kernel does not say.
@@ -365,6 +397,7 @@ index 0000000..34e55ae
 +    const std::vector<Library> list = libraries();
 +    for (Thread& t : threads) {
 +        log_hottest(t, list);
++        if (&t != threads) log_library_code(t, list);
 +        t.seen.clear(); // so that each line tells of its own minute
 +    }
 +    if (!learning) {
@@ -445,7 +478,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..66d829e 100644
+index ad423d9..e326f6b 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -453,7 +486,7 @@ index ad423d9..66d829e 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 57u
++#define GCBE_TRANSLATOR 58u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -2812,10 +2845,10 @@ index 43fcc4c..c52d830 100644
      std::uint32_t entry_ = 0, bss_address_ = 0, bss_size_ = 0;
 diff --git a/recompiler/kept_registers.cpp b/recompiler/kept_registers.cpp
 new file mode 100644
-index 0000000..72f6031
+index 0000000..fb4377a
 --- /dev/null
 +++ b/recompiler/kept_registers.cpp
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,248 @@
 +#include "program.hpp"
 +
 +#include "ppc.hpp"
@@ -2829,7 +2862,8 @@ index 0000000..72f6031
 +// on the host across a call and a function's own values never reach the context. Hand-written code can use them to pass
 +// values between functions (Rogue Leader's landscape hands the view's planes over in f14-f25). Such functions and their
 +// callers are translated in exact mode instead. So are the helpers that save and restore registers for others: exact code
-+// needs what they load, in this program or in a module that calls them.
++// needs what they load, in this program or in a module that calls them. So is a function that calls OSSaveContext: every
++// register reaches the context there, and only exact code puts its callers' values back before it returns.
 +namespace gcr {
 +namespace {
 +
@@ -2974,6 +3008,7 @@ index 0000000..72f6031
 +        std::vector<Step> steps;
 +        Regs breaks = 0; // read before they are saved or set, or changed without being saved; callees included
 +        bool skip = false;
++        bool switches = false; // calls OSSaveContext or the like
 +    };
 +    std::vector<Facts> facts(functions.size());
 +    std::vector<char> helper(functions.size(), 0);
@@ -2989,6 +3024,7 @@ index 0000000..72f6031
 +        bool frame_end = false; // r11 holds the end of the frame, as those helpers want it
 +        const auto call = [&](std::uint32_t target) {
 +            const auto at = program.by_start.find(target);
++            if (program.save_context.count(target)) facts[n].switches = true;
 +            // A module calls the main program's helpers, which can't be seen from here.
 +            if (at == program.by_start.end() && frame_end) {
 +                Step s;
@@ -3053,7 +3089,7 @@ index 0000000..72f6031
 +    const auto breaking = [&](std::size_t n) { return facts[n].breaks != 0; };
 +    for (std::size_t n = 0; n < functions.size(); ++n) {
 +        if (facts[n].skip) continue;
-+        if (helper[n] || breaking(n) || std::any_of(facts[n].steps.begin(), facts[n].steps.end(), [&](const Step& s) {
++        if (helper[n] || facts[n].switches || breaking(n) || std::any_of(facts[n].steps.begin(), facts[n].steps.end(), [&](const Step& s) {
 +                return s.callee >= 0 && breaking(static_cast<std::size_t>(s.callee));
 +            }))
 +            functions[n].exact = true;
@@ -4383,7 +4419,7 @@ index 9ebca1e..a16f3c2 100644
      void write(const std::uint8_t* b, std::size_t n) override {
          for (std::size_t i = 0; i < n; ++i) {
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 5988e2a..9f52efa 100644
+index 5988e2a..0645257 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
 @@ -4,6 +4,7 @@
@@ -4438,9 +4474,67 @@ index 5988e2a..9f52efa 100644
  struct Worker {
      struct Item {
          std::vector<std::uint8_t> bytes;
-@@ -141,7 +153,9 @@ struct Worker {
+@@ -99,6 +111,23 @@ struct Worker {
+     std::condition_variable work, progress;
+     std::deque<Item> items;
+     std::size_t queued = 0;
++    // Buffers of finished items, for the guest thread to fill again: the last one used is still in the cache.
++    std::vector<std::vector<std::uint8_t>> spare;
++    // Either thread soon has something for the other in most waits. Asleep it has to be woken by a kernel call, which
++    // costs both of them more than such a wait. The counters are only hints: the lock decides.
++    static constexpr std::uint64_t kSpinNs = 40000;
++    std::atomic<std::uint32_t> posted{0}, finished{0};
++    static void spin(const std::atomic<std::uint32_t>& counter, std::uint32_t seen) {
++        const std::uint64_t until = now_ns() + kSpinNs;
++        do {
++            for (unsigned n = 0; n < 64; ++n) {
++                if (counter.load(std::memory_order_acquire) != seen) return;
++#if defined(__aarch64__)
++                asm volatile("isb"); // rests longer than yield, which this core ignores
++#endif
++            }
++        } while (now_ns() < until);
++    }
+     bool busy = false;
+     std::thread thread;
+     std::thread::id id;
+@@ -108,13 +137,16 @@ struct Worker {
+             id = std::this_thread::get_id();
+             backend->attach();
+             std::uint64_t draw_dones_read = 0;
++            std::uint32_t taken = 0;
+             for (;;) {
+                 Item item;
++                spin(posted, taken);
+                 {
+                     std::unique_lock<std::mutex> lock(mutex);
+                     work.wait(lock, [this] { return !items.empty(); });
+                     item = std::move(items.front());
+                     items.pop_front();
++                    ++taken;
+                     busy = true;
+                 }
+                 if (item.task) item.task();
+@@ -131,6 +163,9 @@ struct Worker {
+                     std::lock_guard<std::mutex> lock(mutex);
+                     queued -= item.bytes.size();
+                     busy = false;
++                    if (item.bytes.capacity() && item.bytes.capacity() <= 4 * kFeedThreshold && spare.size() < 32)
++                        spare.push_back(std::move(item.bytes));
++                    finished.fetch_add(1, std::memory_order_release);
+                 }
+                 progress.notify_all();
+             }
+@@ -140,16 +175,39 @@ struct Worker {
+     template <class Ready> void wait(std::unique_lock<std::mutex>& lock, const char* what, Ready ready) {
          if (ready()) return;
          const std::uint64_t since = now_ns();
++        do {
++            const std::uint32_t seen = finished.load(std::memory_order_acquire);
++            lock.unlock();
++            spin(finished, seen);
++            lock.lock();
++        } while (!ready() && now_ns() - since < kSpinNs);
          progress.wait(lock, ready);
 -        note_stall(what, now_ns() - since);
 +        const std::uint64_t ns = now_ns() - since;
@@ -4449,7 +4543,30 @@ index 5988e2a..9f52efa 100644
      }
      void post(Item item, std::size_t limit) {
          std::unique_lock<std::mutex> lock(mutex);
-@@ -158,6 +172,45 @@ struct Worker {
+         wait(lock, "full graphics queue", [&] { return !queued || queued + item.bytes.size() <= limit; });
+         queued += item.bytes.size();
+         items.push_back(std::move(item));
++        posted.fetch_add(1, std::memory_order_release);
+         work.notify_one();
+     }
++    // Empty, with room for a full item.
++    std::vector<std::uint8_t> buffer() {
++        std::vector<std::uint8_t> bytes;
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            if (!spare.empty()) {
++                bytes = std::move(spare.back());
++                spare.pop_back();
++            }
++        }
++        bytes.clear();
++        bytes.reserve(kFeedThreshold + GC_GATHER_BATCH);
++        return bytes;
++    }
+     void drain() {
+         std::unique_lock<std::mutex> lock(mutex);
+         wait(lock, "graphics", [this] { return items.empty() && !busy; });
+@@ -158,6 +216,45 @@ struct Worker {
  };
  Worker* worker = nullptr;
  
@@ -4495,7 +4612,7 @@ index 5988e2a..9f52efa 100644
  struct CommandProcessor final : Device {
      std::uint16_t regs[0x40] = {};
      const char* name() const override { return "CP"; }
-@@ -183,6 +236,73 @@ struct CommandProcessor final : Device {
+@@ -183,6 +280,73 @@ struct CommandProcessor final : Device {
          const std::uint32_t write = pair(CP_FIFO_WRITE);
          return write >= read ? write - read : write + fifo_size() - read;
      }
@@ -4569,7 +4686,7 @@ index 5988e2a..9f52efa 100644
      // A high half read latches the value for the low half read after it (GXGetFifoPtrs).
      std::uint32_t latch = 0;
      unsigned latched = 0;
-@@ -195,8 +315,16 @@ struct CommandProcessor final : Device {
+@@ -195,8 +359,16 @@ struct CommandProcessor final : Device {
              latched = high ? lo : 0;
              return high ? value >> 16 : value & 0xFFFF;
          }
@@ -4587,7 +4704,7 @@ index 5988e2a..9f52efa 100644
          return o < 0x80 ? regs[o / 2] : 0;
      }
      void write16(std::uint32_t o, std::uint32_t v) override {
-@@ -206,9 +334,17 @@ struct CommandProcessor final : Device {
+@@ -206,9 +378,17 @@ struct CommandProcessor final : Device {
          if (o == CP_FIFO_READ || o == CP_FIFO_READ + 2) {
              gp_epoch.fetch_add(1, std::memory_order_relaxed);
              gp_read.store(pair(CP_FIFO_READ), std::memory_order_release);
@@ -4606,7 +4723,7 @@ index 5988e2a..9f52efa 100644
  };
  
  struct PixelEngine final : Device {
-@@ -229,8 +365,15 @@ struct PixelEngine final : Device {
+@@ -229,8 +409,15 @@ struct PixelEngine final : Device {
          read_y1 = std::max(read_y1, y);
          learn_bounds(token, read_x0, read_y0, read_x1, read_y1);
      }
@@ -4622,7 +4739,7 @@ index 5988e2a..9f52efa 100644
          snapshot = -1;
          gx_post([s] { backend->release_snapshot(s); });
      }
-@@ -297,10 +440,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
+@@ -297,10 +484,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
      if (bytes) std::memcpy(e.bytes, bytes, 32);
  }
  
@@ -4772,7 +4889,7 @@ index 5988e2a..9f52efa 100644
  
      void set_cpu_fifo(std::uint32_t b, std::uint32_t e, std::uint32_t w) override {
          if (verbosity > 3 && b != base)
-@@ -311,7 +591,10 @@ struct Pipe final : GatherPipe {
+@@ -311,7 +635,10 @@ struct Pipe final : GatherPipe {
          wptr = w & 0x03FFFFE0u;
          wrap = w & 0x04000000u;
      }
@@ -4784,7 +4901,7 @@ index 5988e2a..9f52efa 100644
  
      void write_bursts(const std::uint8_t* bytes, std::size_t count, bool linked) {
          for (std::size_t k = 0; k < count; ++k) {
-@@ -333,7 +616,8 @@ struct Pipe final : GatherPipe {
+@@ -333,7 +660,8 @@ struct Pipe final : GatherPipe {
  
      void burst(const std::uint8_t* bytes, std::size_t count) override {
          const bool linked = cp.linked();
@@ -4794,7 +4911,7 @@ index 5988e2a..9f52efa 100644
          if (!tracing && wptr >= 0x3100 && phys_ok(wptr, size) && (!end || wptr + size <= end)) {
              std::memcpy(phys(wptr), bytes, size);
              wptr += size;
-@@ -343,23 +627,96 @@ struct Pipe final : GatherPipe {
+@@ -343,23 +671,96 @@ struct Pipe final : GatherPipe {
          set_cpu_fifo_write(wptr | wrap);
          if (linked) {
              cp.set_pair(CP_FIFO_WRITE, wptr);
@@ -4901,7 +5018,7 @@ index 5988e2a..9f52efa 100644
      std::uint32_t read32(std::uint32_t a) override {
          static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
          static unsigned reads = 0;
-@@ -374,16 +731,23 @@ struct Efb final : EfbAccess {
+@@ -374,16 +775,23 @@ struct Efb final : EfbAccess {
                  ++sync_stats.snapshot_peeks;
                  if (backend->peek_snapshot(s, depth, x, y, value)) return value;
                  ++sync_stats.waited_peeks;
@@ -4928,7 +5045,7 @@ index 5988e2a..9f52efa 100644
      }
      void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
  };
-@@ -417,6 +781,12 @@ void gx_trace_dump() {
+@@ -417,6 +825,12 @@ void gx_trace_dump() {
      }
  }
  
@@ -4941,7 +5058,16 @@ index 5988e2a..9f52efa 100644
  void gx_flush() {
      if (gc_gp.fill >= 32) gc_gather_burst();
      if (pending.empty()) return;
-@@ -489,6 +859,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
+@@ -436,7 +850,7 @@ void gx_flush() {
+         item.fifo_end = pending_end;
+         item.epoch = gp_epoch.load(std::memory_order_relaxed);
+         item.draw_dones = draw_dones;
+-        pending.reserve(kFeedThreshold + GC_GATHER_BATCH);
++        pending = worker->buffer();
+         worker->post(std::move(item), cp.queue_limit());
+     } else if (backend) {
+         std::vector<std::uint8_t> bytes;
+@@ -489,6 +903,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
      gx_call([physical, size, write] { backend->before_dma(physical, size, write); });
  }
  
@@ -4958,7 +5084,7 @@ index 5988e2a..9f52efa 100644
  namespace {
  // From the GX thread, at the guest's next safepoint.
  void on_guest(std::function<void()> change) {
-@@ -511,6 +891,9 @@ struct Ordered {
+@@ -511,6 +935,9 @@ struct Ordered {
  };
  std::deque<Ordered> ordered;
  bool pump_scheduled = false;
@@ -4968,7 +5094,7 @@ index 5988e2a..9f52efa 100644
  
  void pump() {
      while (!ordered.empty()) {
-@@ -548,6 +931,7 @@ void deliver(int snapshot, std::function<void()> event) {
+@@ -548,6 +975,7 @@ void deliver(int snapshot, std::function<void()> event) {
          return;
      }
      ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
@@ -4976,7 +5102,7 @@ index 5988e2a..9f52efa 100644
      pump();
  }
  
-@@ -569,6 +953,35 @@ void gx_draw_done() {
+@@ -569,6 +997,35 @@ void gx_draw_done() {
      else finish_read(1, draw_dones);
  }
  
@@ -5012,7 +5138,7 @@ index 5988e2a..9f52efa 100644
  // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on
  // the console. The guest would otherwise wait at its first read for everything queued since.
  // GCRT_SYNC_LIVE=1 keeps the live reads, for A/B checks.
-@@ -576,7 +989,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -576,7 +1033,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
      static const bool live = std::getenv("GCRT_SYNC_LIVE") != nullptr;
      int snapshot = -1;
      if (interrupt && !live && worker && worker->on_worker() && !virtual_time && reads_efb(token))
@@ -5021,7 +5147,7 @@ index 5988e2a..9f52efa 100644
      on_guest([token, interrupt, snapshot] {
          deliver(snapshot, [token, interrupt, snapshot] {
              if (pe.snapshot >= 0) pe.drop_snapshot();
-@@ -593,6 +1006,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -593,6 +1050,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
      });
  }
  
@@ -7544,10 +7670,10 @@ index 0000000..df76097
 +}
 diff --git a/tests/kept_registers_run.cpp b/tests/kept_registers_run.cpp
 new file mode 100644
-index 0000000..b1bb18a
+index 0000000..eb14743
 --- /dev/null
 +++ b/tests/kept_registers_run.cpp
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,139 @@
 +// Hand-written code can hand its results back in registers that a function has to preserve, as Rogue Leader's landscape does
 +// in f14-f25. Such a function and its callers keep all registers.
 +// Usage: gc-kept-registers WORK_PREFIX
@@ -7561,6 +7687,7 @@ index 0000000..b1bb18a
 +#include "program.hpp"
 +
 +#include <cstdio>
++#include <fstream>
 +#include <string>
 +
 +namespace {
@@ -7573,6 +7700,9 @@ index 0000000..b1bb18a
 +constexpr std::uint32_t kCaller = kMain, kMiddle = kMain + 0x50, kHelper = kMain + 0x68, kUsual = kMain + 0x78;
 +// One that keeps r31 over a call to one that saves r30 and r31 through the compiler's helpers and calls the hand-written one.
 +constexpr std::uint32_t kOuter = kMain + 0x94, kInner = kOuter + 0x30, kSave = kInner + 0x44, kRestore = kSave + 0xC;
++// Saves its context as the SDK's SelectThread does, so its registers reach the shared context; and a caller that keeps
++// all registers.
++constexpr std::uint32_t kSaveContext = kRestore + 0xC, kSwitch = kSaveContext + 8, kKeeper = kSwitch + 0x34;
 +// In a module, with the helpers in the main program.
 +constexpr std::uint32_t kModule = 0x80200000u;
 +
@@ -7602,7 +7732,14 @@ index 0000000..b1bb18a
 +        0x3BE00005u, 0x3BC00006u, call(kInner + 0x1C, kHelper), 0x7C7FF214u,           // r31 = 5; r30 = 6; ..; add r3,r31,r30
 +        0x39610020u, call(kInner + 0x28, kRestore), 0x80010024u, 0x7C0803A6u, 0x38210020u, kBlr, 0x60000000u, 0x60000000u,
 +        0x93CBFFF8u, 0x93EBFFFCu, kBlr,  // kSave: stw r30,-8(r11); stw r31,-4(r11)
-+        0x83CBFFF8u, 0x83EBFFFCu, kBlr}; // kRestore
++        0x83CBFFF8u, 0x83EBFFFCu, kBlr,  // kRestore
++        kBlr, 0x60000000u,
++        // kSwitch: r31 = 5; OSSaveContext(0x80110000); r3 = r31 + 1
++        0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x93E1000Cu, 0x3BE00005u, 0x3C608011u,
++        call(kSwitch + 0x18, kSaveContext), 0x387F0001u, 0x83E1000Cu, 0x80010014u, 0x7C0803A6u, 0x38210010u, kBlr,
++        // kKeeper: r31 = 77, both calls, return r31.
++        0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x93E1000Cu, 0x3BE0004Du, call(kKeeper + 0x14, kSwitch),
++        call(kKeeper + 0x18, kMiddle), 0x7FE3FB78u, 0x83E1000Cu, 0x80010014u, 0x7C0803A6u, 0x38210010u, kBlr};
 +    return dolw::image(kMain, main, kData, dolw::Bytes(0x40));
 +}
 +dolw::Bytes module() {
@@ -7642,6 +7779,9 @@ index 0000000..b1bb18a
 +    request.dol_bytes = game();
 +    request.options.zero_mem = gcrt::memory_zero_based();
 +    request.out = std::string(argv[1]) + ".gcbe";
++    request.config = std::string(argv[1]) + ".config";
++    std::ofstream(request.config) << std::hex << "function 0x" << kSaveContext << " 0x4\nhle 0x" << kSaveContext
++                                  << " OSSaveContext\nsave_context 0x" << kSaveContext << "\n";
 +    gcbe::Stats stats;
 +    char message[256] = "";
 +    check(gcbe::translate_files(request, stats, {}, error), "translates");
@@ -7663,6 +7803,12 @@ index 0000000..b1bb18a
 +        c.r[1] = kStack;
 +        gc_call(&c, kOuter);
 +        check(c.r[3] == 77, "a register that a helper restores reaches a caller that keeps all registers");
++        c.r[1] = kStack;
++        gc_call(&c, kSwitch);
++        check(c.r[3] == 6, "a thread switch keeps its function's own values");
++        c.r[1] = kStack;
++        gc_call(&c, kKeeper);
++        check(c.r[3] == 77, "and leaves none of them to a caller that keeps all registers");
 +    }
 +    std::printf("kept registers: %d failures\n", failures);
 +    return failures != 0;

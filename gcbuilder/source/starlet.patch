@@ -466,6 +466,26 @@ index e362474..a3cfaec 100644
  struct GlesRasterResult {
      RasterStatus status;
      GlesRasterPlan plan;
+diff --git a/include/starlet/gx/state.hpp b/include/starlet/gx/state.hpp
+index a3ae5c1..537be73 100644
+--- a/include/starlet/gx/state.hpp
++++ b/include/starlet/gx/state.hpp
+@@ -121,6 +121,15 @@ public:
+         std::array<std::uint32_t, 278> words{};
+         // Four lanes each: words below 270, then the TEV colors.
+         std::array<std::uint32_t, 8> lanes{};
++        std::uint64_t wide = 0; // of the words below 270, with coefficients of their own
++        // Stands for the words below 270: 192 bits, so that a cache needn't keep and compare them all.
++        struct Digest {
++            std::uint64_t narrow[2] = {}, wide = 0;
++            bool operator==(const Digest& o) const {
++                return narrow[0] == o.narrow[0] && narrow[1] == o.narrow[1] && wide == o.wide;
++            }
++        };
++        Digest digest(bool indirect = true) const;
+         // batched leaves out the TEV colors, !indirect the indirect matrices.
+         std::uint64_t hash(bool batched, bool indirect = true) const;
+         bool matches(const DrawRegisters&, bool batched, bool indirect = true) const;
 diff --git a/include/starlet/gx/texture.hpp b/include/starlet/gx/texture.hpp
 index c5b81ad..ed903b6 100644
 --- a/include/starlet/gx/texture.hpp
@@ -1972,7 +1992,7 @@ index 7ca5ba7..894d828 100644
              if (offset > last) break;
              std::uint32_t words[Components];
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..e7c6594 100644
+index 25c4e8f..380494b 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -32,6 +32,31 @@
@@ -2071,7 +2091,15 @@ index 25c4e8f..e7c6594 100644
      std::array<GroupPlan<DirectTextureState, 160>, 1024> texture_plans;
      template <class Result, std::size_t N, std::size_t Entries, class Build>
      DrawStatus group_plan(std::array<GroupPlan<Result, N>, Entries>& cache, TextureCmprModel cmpr,
-@@ -788,11 +825,53 @@ struct GlesDirect::Impl {
+@@ -782,17 +819,68 @@ struct GlesDirect::Impl {
+         const Program* program = nullptr;
+         std::uint64_t hash = 0, segment = 0, used = 0;
+         TextureCmprModel cmpr{};
+-        State::DrawRegisters registers;
++        State::DrawRegisters::Digest registers;
++        std::array<std::uint32_t, 8> colors{}; // draw_registers' TEV colors
+         std::shared_ptr<const DirectRasterState> raster;
+         std::shared_ptr<const DirectTextureState> textures;
          TevUniforms tev;
          StateGroups groups;
          std::uint32_t index = 0;
@@ -2079,6 +2107,14 @@ index 25c4e8f..e7c6594 100644
          bool expanded = false;
      };
      std::array<std::array<StatePlan, 2>, 2048> state_plans;
++    // Of the palettes the last draws used. A load into any part of one raises its generation.
++    struct PaletteHash {
++        const State* state = nullptr;
++        std::uint64_t generation = 0;
++        std::size_t offset = 0, bytes = 0;
++        std::uint64_t hash = 0;
++    };
++    std::array<PaletteHash, 64> palette_hashes;
 +    // The one depth of all of a draw's pixels, or -1 where GL's depth range gives each its own. Two cases need it:
 +    // - Z freeze (GXSetCoPlanar): draws take the depth plane of the last primitive before them. Only planes of one depth
 +    //   are followed, which games draw as a small primitive of its own.
@@ -2126,7 +2162,7 @@ index 25c4e8f..e7c6594 100644
          unsigned n = 0;
          for (unsigned i = 0; i < 6; ++i) raster[n++] = state.xf(0x101a + i);
          for (auto address : {0, 0x20, 0x21, 0x22, 0x40, 0x41, 0x42, 0x43, 0x44, 0x59, 0x68})
-@@ -805,12 +884,16 @@ struct GlesDirect::Impl {
+@@ -805,12 +893,16 @@ struct GlesDirect::Impl {
          raster[n++] = state.bp(0xf4);
          raster[n++] = state.bp(0xf5);
          raster[n++] = state.efb().height;
@@ -2145,7 +2181,7 @@ index 25c4e8f..e7c6594 100644
              },
              stats.raster_plan_hits, out.groups.raster);
          if (!status) return status;
-@@ -823,8 +906,11 @@ struct GlesDirect::Impl {
+@@ -823,8 +915,11 @@ struct GlesDirect::Impl {
          for (unsigned i = 0; i < 16; ++i) {
              const bool sampled = i < plan.tev.stage_count && tev_stage_samples(plan.tev, i);
              const auto& stage = plan.tev.stages[i];
@@ -2159,8 +2195,13 @@ index 25c4e8f..e7c6594 100644
          }
          for (unsigned i = 0; i < 4; ++i) {
              const auto& lookup = plan.indirect.lookups[i];
-@@ -861,7 +947,7 @@ struct GlesDirect::Impl {
+@@ -858,17 +953,18 @@ struct GlesDirect::Impl {
+                           bool expanded = false) {
+         const auto& registers = state.draw_registers();
+         const bool indirect = program.plan->indirect.lookup_mask;
++        const auto digest = registers.digest(indirect);
          const auto hash = registers.hash(true, indirect);
++        const auto* colors = registers.words.data() + 270;
          auto& ways = state_plans[(hash ^ (reinterpret_cast<std::uintptr_t>(&program) >> 4)) % state_plans.size()];
          const auto holds = [&](const StatePlan& s) {
 -            return s.program == &program && s.hash == hash && s.cmpr == cmpr;
@@ -2168,7 +2209,24 @@ index 25c4e8f..e7c6594 100644
          };
          auto& cached = ways[holds(ways[0]) ? 0 : holds(ways[1]) ? 1 : ways[0].used > ways[1].used];
          cached.used = ++sequence;
-@@ -885,6 +971,7 @@ struct GlesDirect::Impl {
+-        if (holds(cached) && registers.matches(cached.registers, true, indirect)) {
++        if (holds(cached) && cached.registers == digest) {
+             ++stats.state_hits;
+-            const bool same_regular =
+-                !std::memcmp(registers.words.data() + 270, cached.registers.words.data() + 270, 32);
++            const bool same_regular = !std::memcmp(colors, cached.colors.data(), sizeof cached.colors);
+             if (cached.segment == segment && cached.expanded == expanded && (program.plan->batched || same_regular)) {
+                 index = cached.index;
+                 ++stats.state_reuses;
+@@ -878,19 +974,18 @@ struct GlesDirect::Impl {
+                 cached.tev = capture_tev_uniforms(state);
+                 cached.groups.tev = next_state_group++;
+             }
+-            if (!same_regular) {
+-                std::copy_n(registers.words.data() + 270, 8, cached.registers.words.data() + 270);
+-                std::copy_n(registers.lanes.data() + 4, 4, cached.registers.lanes.data() + 4);
+-            }
++            if (!same_regular) std::copy_n(colors, 8, cached.colors.data());
          } else {
              ++stats.state_misses;
              cached.program = nullptr;
@@ -2176,7 +2234,15 @@ index 25c4e8f..e7c6594 100644
              const auto status = grouped_state(state, program, cmpr, cached);
              if (!status) return status;
              cached.program = &program;
-@@ -906,6 +993,7 @@ struct GlesDirect::Impl {
+             cached.hash = hash;
+             cached.cmpr = cmpr;
+-            cached.registers = registers;
++            cached.registers = digest;
++            std::copy_n(colors, 8, cached.colors.data());
+         }
+         index = static_cast<std::uint32_t>(states.size());
+         const auto raster = snapshot_raster(cached.groups.raster, *cached.raster, expanded);
+@@ -906,6 +1001,7 @@ struct GlesDirect::Impl {
      std::uint64_t segment = 1, frame = 1, sequence = 0;
      // The last frame that used every texture.
      std::uint64_t textures_in_use = 0;
@@ -2184,7 +2250,7 @@ index 25c4e8f..e7c6594 100644
      // bp ignores TEV colour writes and cp array bindings, which change between most draws.
      struct {
          bool valid = false;
-@@ -920,6 +1008,11 @@ struct GlesDirect::Impl {
+@@ -920,6 +1016,11 @@ struct GlesDirect::Impl {
          std::uint64_t bp = 0;
          std::uint32_t word = 0;
      } last_registers;
@@ -2196,7 +2262,7 @@ index 25c4e8f..e7c6594 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1383,7 @@ struct GlesDirect::Impl {
+@@ -1290,6 +1391,7 @@ struct GlesDirect::Impl {
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
@@ -2204,7 +2270,7 @@ index 25c4e8f..e7c6594 100644
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,9 +1396,15 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1404,15 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -2221,7 +2287,7 @@ index 25c4e8f..e7c6594 100644
      }
      template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
          const auto range = program_index.equal_range(hash);
-@@ -1616,6 +1716,7 @@ struct GlesDirect::Impl {
+@@ -1616,6 +1724,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -2229,7 +2295,7 @@ index 25c4e8f..e7c6594 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -1644,14 +1745,21 @@ struct GlesDirect::Impl {
+@@ -1644,14 +1753,21 @@ struct GlesDirect::Impl {
          retire_texture(entry.name);
          stats.texture_bytes -= entry.bytes;
          entry.bytes = 0;
@@ -2254,7 +2320,7 @@ index 25c4e8f..e7c6594 100644
                             levels[0].height);
              glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-@@ -1660,11 +1768,18 @@ struct GlesDirect::Impl {
+@@ -1660,11 +1776,18 @@ struct GlesDirect::Impl {
              glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
              for (unsigned lod = 0; lod < levels.size(); ++lod) {
                  const auto& level = levels[lod];
@@ -2275,7 +2341,29 @@ index 25c4e8f..e7c6594 100644
          });
          stats.texture_bytes += entry.bytes;
          ++stats.texture_uploads;
-@@ -1700,7 +1815,10 @@ struct GlesDirect::Impl {
+@@ -1692,15 +1815,27 @@ struct GlesDirect::Impl {
+         if (const auto bytes = palette_bytes(d.format)) {
+             key.palette = d.bp_words[6];
+             // Unloaded 32-byte chunks hash as a marker; decoding rejects references to them.
+-            scratch.assign(bytes + bytes / 32, 0);
+-            for (std::size_t chunk = 0; chunk < bytes / 32; ++chunk)
+-                scratch[bytes + chunk] =
+-                    state.read_palette(d.palette_offset + chunk * 32, scratch.data() + chunk * 32, 32);
+-            key.palette_hash = hash_bytes(scratch.data(), scratch.size());
++            std::uint64_t generation = 0;
++            const bool loaded = state.palette_generation(d.palette_offset, bytes, generation);
++            auto& known = palette_hashes[(d.palette_offset / 512) % palette_hashes.size()];
++            if (loaded && known.state == &state && known.generation == generation && known.offset == d.palette_offset &&
++                known.bytes == bytes) {
++                key.palette_hash = known.hash;
++            } else {
++                scratch.assign(bytes + bytes / 32, 0);
++                for (std::size_t chunk = 0; chunk < bytes / 32; ++chunk)
++                    scratch[bytes + chunk] =
++                        state.read_palette(d.palette_offset + chunk * 32, scratch.data() + chunk * 32, 32);
++                key.palette_hash = hash_bytes(scratch.data(), scratch.size());
++                known = {loaded ? &state : nullptr, generation, d.palette_offset, bytes, key.palette_hash};
++            }
          }
          if (d.format == TextureFormat::cmpr) key.model = cmpr;
          composing.clear();
@@ -2287,7 +2375,7 @@ index 25c4e8f..e7c6594 100644
              if (const auto name = resident(state, d, key.levels, memory, key.palette_hash)) return name;
          const std::uint64_t fields[] = {key.address, key.image,        key.levels,
                                          key.palette, key.palette_hash, static_cast<std::uint64_t>(key.model)};
-@@ -1721,6 +1839,7 @@ struct GlesDirect::Impl {
+@@ -1721,6 +1856,7 @@ struct GlesDirect::Impl {
                  view = {scratch.data(), scratch.size()};
                  t.pointer = nullptr;
              } else t.pointer = view.data;
@@ -2295,7 +2383,7 @@ index 25c4e8f..e7c6594 100644
              stats.texture_hash_bytes += view.size;
              return hash_bytes(view.data, view.size);
          };
-@@ -1760,8 +1879,10 @@ struct GlesDirect::Impl {
+@@ -1760,8 +1896,10 @@ struct GlesDirect::Impl {
                      return false;
                  }
                  const auto rows = static_cast<GLsizei>(rgba.size() / 4 / d.width);
@@ -2307,7 +2395,7 @@ index 25c4e8f..e7c6594 100644
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, name);
                      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-@@ -1769,8 +1890,8 @@ struct GlesDirect::Impl {
+@@ -1769,8 +1907,8 @@ struct GlesDirect::Impl {
                      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                      glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
                      glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -2318,7 +2406,7 @@ index 25c4e8f..e7c6594 100644
                  });
                  ++stats.texture_row_updates;
                  stats.texture_row_texels += std::size_t{d.width} * static_cast<std::size_t>(rows);
-@@ -1785,10 +1906,13 @@ struct GlesDirect::Impl {
+@@ -1785,10 +1923,13 @@ struct GlesDirect::Impl {
              t.content = content(t);
          };
          if (entry) {
@@ -2330,11 +2418,11 @@ index 25c4e8f..e7c6594 100644
                  const bool full = limits.verify_textures || !generation || entry->volatile_data ||
 -                                  generation != entry->generation || ((frame + (entry->key_hash & 15)) & 15) == 0;
 +                                  generation != entry->generation ||
-+                                  (!preloaded && ((frame + (entry->key_hash & 15)) & 15) == 0);
++                                  (!preloaded && ((frame + (entry->key_hash & 63)) & 63) == 0);
                  if (full) {
                      ++stats.texture_validations;
                      const auto hash = content(*entry);
-@@ -1812,13 +1936,17 @@ struct GlesDirect::Impl {
+@@ -1812,13 +1953,17 @@ struct GlesDirect::Impl {
              created->generation = generation_of(*created);
              created->validated = frame;
              entry = created.get();
@@ -2352,7 +2440,7 @@ index 25c4e8f..e7c6594 100644
          return name;
      }
      std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> overlapping(std::uint32_t begin,
-@@ -1959,6 +2087,39 @@ struct GlesDirect::Impl {
+@@ -1959,6 +2104,39 @@ struct GlesDirect::Impl {
          publish();
          return 0;
      }
@@ -2392,7 +2480,7 @@ index 25c4e8f..e7c6594 100644
      // Fills composing, oldest first, with each overlapping copy's place in the lookup, or returns why it cannot.
      const char* composable(const TextureDescriptor& d, unsigned levels, std::size_t bytes) {
          composing.clear();
-@@ -2154,14 +2315,23 @@ struct GlesDirect::Impl {
+@@ -2154,14 +2332,23 @@ struct GlesDirect::Impl {
              publish();
          }
      }
@@ -2420,7 +2508,7 @@ index 25c4e8f..e7c6594 100644
      // GL thread. Leaves target bound to texture unit 0.
      static void copy_swizzle(GLuint from, GLuint target) {
          static constexpr GLenum channels[] = {GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
-@@ -2455,6 +2625,30 @@ struct GlesDirect::Impl {
+@@ -2455,6 +2642,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -2451,7 +2539,7 @@ index 25c4e8f..e7c6594 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2703,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2720,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -2459,7 +2547,7 @@ index 25c4e8f..e7c6594 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -2592,7 +2787,53 @@ struct GlesDirect::Impl {
+@@ -2592,7 +2804,53 @@ struct GlesDirect::Impl {
          textures_changed();
          publish();
      }
@@ -2513,7 +2601,7 @@ index 25c4e8f..e7c6594 100644
          while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
              const bool in_use_fits =
                  textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
-@@ -2602,22 +2843,42 @@ struct GlesDirect::Impl {
+@@ -2602,22 +2860,42 @@ struct GlesDirect::Impl {
                  if ((*it)->segment != segment && (oldest == textures.end() || (*it)->used < (*oldest)->used))
                      oldest = it;
              if (oldest == textures.end()) return; // Everything is pending.
@@ -2569,7 +2657,7 @@ index 25c4e8f..e7c6594 100644
      bool cacheable(const Draw& draw) const {
          if (draw.total_vertices() < std::max(3u, limits.geometry_min_vertices)) return false;
          const auto& l = draw.layout;
-@@ -3423,6 +3684,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3701,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -2585,7 +2673,7 @@ index 25c4e8f..e7c6594 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3935,36 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3952,36 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -2626,7 +2714,7 @@ index 25c4e8f..e7c6594 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3993,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +4010,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -2637,7 +2725,7 @@ index 25c4e8f..e7c6594 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4201,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4218,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -2734,7 +2822,7 @@ index 25c4e8f..e7c6594 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -3951,7 +4323,8 @@ struct GlesDirect::Impl {
+@@ -3951,7 +4340,8 @@ struct GlesDirect::Impl {
      }
      GLuint efb_framebuffer = 0;
      bool first_covers = false; // Of the segment's first draw (covers_scissor).
@@ -2744,7 +2832,7 @@ index 25c4e8f..e7c6594 100644
      // Mali revalidates draw state on every call, so only changed fields are sent.
      struct GlRaster {
          bool valid = false, strip = false;
-@@ -3982,12 +4355,12 @@ struct GlesDirect::Impl {
+@@ -3982,12 +4372,12 @@ struct GlesDirect::Impl {
          const auto& scissor = lower ? r.strip_scissor : r.scissor;
          if (fresh || !same(gl.viewport, viewport)) {
              const auto v = divide_rect(viewport, target.divisor);
@@ -2759,7 +2847,7 @@ index 25c4e8f..e7c6594 100644
              gl.scissor = scissor;
          }
          if (fresh || gl.depth_range != r.depth_range) {
-@@ -4201,7 +4574,34 @@ struct GlesDirect::Impl {
+@@ -4201,7 +4591,34 @@ struct GlesDirect::Impl {
                  glUniform4f(p.sampler_lod[map].location, s.sampler_lod[map][0], s.sampler_lod[map][1],
                              s.sampler_lod[map][2], s.sampler_lod[map][3]);
      }
@@ -2795,7 +2883,7 @@ index 25c4e8f..e7c6594 100644
          if (records.empty() && pending.empty() && retiring.empty() && warming.empty()) {
              reset_segment();
              return;
-@@ -4222,6 +4622,13 @@ struct GlesDirect::Impl {
+@@ -4222,6 +4639,13 @@ struct GlesDirect::Impl {
          auto& seg = *segment_data;
          seg.drop = drop;
          seg.tile = drop ? std::optional<StripTile>{} : strip_tile();
@@ -2809,7 +2897,7 @@ index 25c4e8f..e7c6594 100644
          seg.before.swap(pending);
          seg.warm.swap(warming);
          seg.records.swap(records);
-@@ -4308,14 +4715,21 @@ struct GlesDirect::Impl {
+@@ -4308,14 +4732,21 @@ struct GlesDirect::Impl {
          const auto& states = seg.states;
          const auto& runs = seg.runs;
          TilePlace tile;
@@ -2833,7 +2921,7 @@ index 25c4e8f..e7c6594 100644
          } else if (target.before_draws)
              target.before_draws(std::any_of(records.begin(), records.end(), [&](const Record& r) {
                  const auto& raster = seg.raster_states[states[r.state].raster].raster;
-@@ -4344,6 +4758,7 @@ struct GlesDirect::Impl {
+@@ -4344,6 +4775,7 @@ struct GlesDirect::Impl {
              return raster.depth_test && (raster.depth_compare != 7 || raster.depth_write);
          });
          fixed_state(depth, tile.framebuffer);
@@ -2841,7 +2929,7 @@ index 25c4e8f..e7c6594 100644
          const Program* program = nullptr;
          GLuint bound_vao = vao, bound_fog = 0;
          std::uint32_t run = ~0u, state = ~0u, active_unit = ~0u;
-@@ -4351,7 +4766,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4783,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -2850,7 +2938,7 @@ index 25c4e8f..e7c6594 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4806,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4823,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -2870,7 +2958,7 @@ index 25c4e8f..e7c6594 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4516,7 +4938,7 @@ struct GlesDirect::Impl {
+@@ -4516,7 +4955,7 @@ struct GlesDirect::Impl {
              pass.bind(GL_FRAMEBUFFER, efb_framebuffer);
              gl.strip = false;
          }
@@ -2879,7 +2967,7 @@ index 25c4e8f..e7c6594 100644
          gl_check("direct GX segment");
          ++stats.segments;
      }
-@@ -4553,6 +4975,9 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +4992,9 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -2889,7 +2977,7 @@ index 25c4e8f..e7c6594 100644
  void GlesDirect::discard_draws() { impl_->flush(true); }
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
-@@ -4585,6 +5010,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
+@@ -4585,6 +5027,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
  void GlesDirect::before_write(const void* data, std::size_t size) {
      impl_->before_write(reinterpret_cast<std::uintptr_t>(data), size);
  }
@@ -3710,10 +3798,28 @@ index bdc6cd1..a147aa6 100644
      return planned;
  }
 diff --git a/src/gx/state.cpp b/src/gx/state.cpp
-index 331605f..3baeef3 100644
+index 331605f..205db2d 100644
 --- a/src/gx/state.cpp
 +++ b/src/gx/state.cpp
-@@ -33,7 +33,7 @@ constexpr auto bp_mapping = [] {
+@@ -21,6 +21,17 @@ constexpr auto register_coefficients = [] {
+     return result;
+ }();
+ 
++constexpr auto wide_coefficients = [] {
++    std::array<std::uint64_t, 270> result{};
++    for (std::size_t i = 0; i < result.size(); ++i) {
++        auto value = (i + 1000) * 0x9e3779b97f4a7c15ull;
++        value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
++        value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
++        result[i] = (value ^ (value >> 31)) | 1;
++    }
++    return result;
++}();
++
+ struct RegisterMapping {
+     std::uint16_t program = 0xffff, draw = 0xffff;
+     std::uint32_t mask = ~0u;
+@@ -33,7 +44,7 @@ constexpr auto bp_mapping = [] {
          m = RegisterMapping{};
          if (a == 0) {
              m.program = 25;
@@ -3722,7 +3828,17 @@ index 331605f..3baeef3 100644
          } else if (a >= 0x10 && a < 0x20) m.program = 26 + a - 0x10;
          else if (a >= 0x25 && a < 0x30) m.program = 42 + a - 0x25;
          else if (a >= 0xc0 && a < 0xe0) m.program = 53 + a - 0xc0;
-@@ -170,7 +170,7 @@ void State::rebuild_registers() const {
+@@ -160,6 +171,9 @@ void State::rebuild_registers() const {
+     for (unsigned i = 0; i < 6; ++i) w[256 + i] = xf_[0x101a + i];
+     weighted_lanes(w.data(), 0, 270, draw_registers_.lanes.data());
+     weighted_lanes(w.data() + 270, 270, 8, draw_registers_.lanes.data() + 4);
++    std::uint64_t wide = 0;
++    for (unsigned i = 0; i < 270; ++i) wide += w[i] * wide_coefficients[i];
++    draw_registers_.wide = wide;
+     auto& p = program_registers_;
+     p[0] = xf_[0x1005];
+     p[1] = xf_[0x1009];
+@@ -170,7 +184,7 @@ void State::rebuild_registers() const {
          p[9 + i] = xf_[0x1040 + i];
          p[17 + i] = xf_[0x1050 + i];
      }
@@ -3731,6 +3847,40 @@ index 331605f..3baeef3 100644
      for (unsigned i = 0; i < 16; ++i) p[26 + i] = bp_[0x10 + i];
      for (unsigned i = 0; i < 11; ++i) p[42 + i] = bp_[0x25 + i];
      for (unsigned i = 0; i < 32; ++i) p[53 + i] = bp_[0xc0 + i];
+@@ -196,7 +210,7 @@ void State::sync_dirty() const {
+         count += __builtin_popcountll(bp[w]);
+     }
+     // From here a full rebuild is cheaper.
+-    if (count > 6) {
++    if (count > 48) {
+         xf_dirty_ = {};
+         rebuild_registers();
+         return;
+@@ -217,6 +231,16 @@ std::uint64_t State::DrawRegisters::hash(bool batched, bool indirect) const {
+         for (unsigned i = 6; i < 15; ++i) sums[i & 3] -= words[i] * register_coefficients[i];
+     return fold_lanes(sums.data()) ^ (batched ? 0 : fold_lanes(lanes.data() + 4) * 0xd6e8feb86659fd93ull);
+ }
++State::DrawRegisters::Digest State::DrawRegisters::digest(bool indirect) const {
++    std::array<std::uint32_t, 4> sums{lanes[0], lanes[1], lanes[2], lanes[3]};
++    auto rest = wide;
++    if (!indirect)
++        for (unsigned i = 6; i < 15; ++i) {
++            sums[i & 3] -= words[i] * register_coefficients[i];
++            rest -= words[i] * wide_coefficients[i];
++        }
++    return {{sums[0] | std::uint64_t{sums[1]} << 32, sums[2] | std::uint64_t{sums[3]} << 32}, rest};
++}
+ bool State::DrawRegisters::matches(const DrawRegisters& other, bool batched, bool indirect) const {
+     const unsigned first = indirect ? 0 : 15, end = batched ? 270 : words.size();
+     return (indirect || !std::memcmp(words.data(), other.words.data(), 6 * sizeof(words[0]))) &&
+@@ -226,6 +250,7 @@ void State::draw_word(unsigned index, std::uint32_t value) const {
+     auto& old = draw_registers_.words[index];
+     if (old == value) return;
+     draw_registers_.lanes[(index >= 270 ? 4 : 0) + (index & 3)] += (value - old) * register_coefficients[index];
++    if (index < 270) draw_registers_.wide += (std::uint64_t{value} - old) * wide_coefficients[index];
+     old = value;
+ }
+ std::uint32_t State::tev_register(bool konst, std::uint8_t half) const {
 diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
 index 0ec6db0..bcb8e6c 100644
 --- a/src/gx/texture.cpp
@@ -4731,7 +4881,7 @@ index 9a9069c..90ba050 100644
      wii_voices();
      wii_mix(true);
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
-index 03d0da0..13bd65e 100644
+index 03d0da0..14ab8dd 100644
 --- a/tests/gx/draw_tests.cpp
 +++ b/tests/gx/draw_tests.cpp
 @@ -323,9 +323,10 @@ void inactive_indirect_inputs() {
@@ -4857,7 +5007,53 @@ index 03d0da0..13bd65e 100644
  void direct_parity_cases() {
      {
          Fixture f;
-@@ -1176,6 +1235,7 @@ int main(int argc, char** argv) {
+@@ -1072,11 +1131,15 @@ void draw_register_groups() {
+     check(f.decoder.state().draw_registers().matches(original, false) &&
+               f.decoder.state().draw_registers().hash(false) == original.hash(false),
+           "register groups restore by value");
++    check(color.digest() == original.digest() && f.decoder.state().draw_registers().digest() == original.digest(),
++          "digests leave out the regular TEV colours and restore by value");
+     f.bp(0x08, 0x123);
+     const auto matrix = f.decoder.state().draw_registers();
+     check(matrix.hash(false, false) == original.hash(false, false) && matrix.matches(original, false, false) &&
+               matrix.hash(false) != original.hash(false) && !matrix.matches(original, false),
+           "keys without indirect lookups exclude the indirect matrices");
++    check(matrix.digest(false) == original.digest(false) && !(matrix.digest() == original.digest()),
++          "digests without indirect lookups exclude the indirect matrices");
+     f.bp(0x0f, 1);
+     check(!f.decoder.state().draw_registers().matches(matrix, false, false),
+           "the registers after the matrices stay in those keys");
+@@ -1115,6 +1178,9 @@ void lazy_register_sync() {
+                       b.draw_registers().hash(true) == registers.hash(true) &&
+                       b.program_register_hash() == program_hash && b.program_registers() == a.program_registers(),
+                   "burst-read register keys equal per-write keys");
++            check(b.draw_registers().digest() == registers.digest() &&
++                      b.draw_registers().digest(false) == registers.digest(false),
++                  "digests don't depend on how the registers were updated");
+         }
+     }
+ }
+@@ -1127,6 +1193,7 @@ void every_register_updates_its_keys() {
+         if (bp) f.bp(address, value);
+         else f.xf(address, value);
+     };
++    auto before = stepped.decoder.state().draw_registers();
+     for (unsigned pass = 0; pass < 2; ++pass) {
+         for (unsigned index = 0; index < 256 + 0x58; ++index) {
+             const bool bp = index < 256;
+@@ -1137,6 +1204,11 @@ void every_register_updates_its_keys() {
+             write(flat, bp, address, value);
+             std::vector<std::uint32_t> words;
+             direct_program_words(stepped.decoder.state(), layout, FramebufferFetch::none, DirectShading::fast, words);
++            const auto draw = stepped.decoder.state().draw_registers();
++            check((draw.digest() == before.digest()) == draw.matches(before, true) &&
++                      (draw.digest(false) == before.digest(false)) == draw.matches(before, true, false),
++                  "a digest differs exactly where the draw registers do");
++            before = draw;
+             const auto& registers = stepped.decoder.state().program_registers();
+             const bool same =
+                 words.size() > registers.size() && std::equal(registers.begin(), registers.end(), words.begin() + 1);
+@@ -1176,6 +1248,7 @@ int main(int argc, char** argv) {
          indirect_formats_and_lod();
          fast_indirect_offsets();
          indirect_lookup_and_offsets();
@@ -4898,7 +5094,7 @@ index 977e4f1..1fcbfaa 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..d02a3b8 100644
+index 465317c..c9b6e77 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -4998,6 +5194,32 @@ index 465317c..d02a3b8 100644
  void own_programs_are_listed() {
      char base[] = "/tmp/starlet-own-programs-XXXXXX";
      check(mkdtemp(base) != nullptr, "temporary directory");
+@@ -1237,14 +1320,14 @@ void texture_generations() {
+     renderer.draw_direct(f.decoder.state(), command, memory);
+     renderer.wait_until_idle();
+     const auto validations = renderer.stats().direct.texture_validations;
+-    for (int frame = 0; frame < 32; ++frame) {
++    for (int frame = 0; frame < 128; ++frame) {
+         renderer.present(640, 480);
+         renderer.draw_direct(f.decoder.state(), command, memory);
+         renderer.wait_until_idle();
+     }
+     auto s = renderer.stats().direct;
+     check(s.texture_validations - validations == 2,
+-          "an unchanged source generation skips all but one in sixteen source hashes");
++          "an unchanged source generation skips all but one in sixty-four source hashes");
+     const auto mutations = s.texture_mutations;
+     std::fill(memory.bytes.begin(), memory.bytes.end(), 0x42);
+     ++memory.generation;
+@@ -1256,7 +1339,7 @@ void texture_generations() {
+           "a new source generation hashes the source and sees the change");
+     check(renderer.unreported_writes().total(WriteCheck::texture) == 0, "a reported texture write is not counted");
+     std::fill(memory.bytes.begin(), memory.bytes.end(), 0x24);
+-    for (int frame = 0; frame < 16; ++frame) {
++    for (int frame = 0; frame < 64; ++frame) {
+         renderer.present(640, 480);
+         renderer.draw_direct(f.decoder.state(), command, memory);
+         renderer.wait_until_idle();
 @@ -1292,12 +1375,12 @@ void large_texture_working_set() {
          }
      }
