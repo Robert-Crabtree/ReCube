@@ -14,7 +14,8 @@ bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
 struct Video {
     bool half_size, present_thread;
     unsigned skip_one_in; // of the pictures; 0 draws them all, gcrt::kAutoSkip lets the engine decide
-    bool safe_drawing, own_driver;
+    bool safe_drawing, own_driver, game_boy;
+    std::string cartridge; // a GBA game's file, or nothing
 };
 Video load(const std::string& game_id);
 // Once the game's window is on its panel. Without a second panel all of this does nothing.
@@ -23,4 +24,8 @@ void open(SDL_Window* window);
 void field(std::uint64_t field);
 // Game thread, every read of the controller: adds the C-stick, or keeps the game's input while the menu is open.
 void pad(gcrt::PadState& pad);
+// How hard the handheld may shake (GameInfo::rumble).
+std::uint16_t rumble();
+// Any thread: something for this screen to show has changed.
+void wake_up();
 }

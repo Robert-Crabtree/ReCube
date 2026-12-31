@@ -12,6 +12,8 @@
 *.bnr
 *.sav
 *.gci
+*.gba
+*.srm
 recomps/
 
 # The app's own data and builds
@@ -19,6 +21,7 @@ gcbuilder/gcbuilder
 gcbuilder/driver/
 gcbuilder/conf/
 gcbuilder/saves/
+gcbuilder/gba-backups/
 gcbuilder/log.*
 gcbuilder/report*
 gcbuilder/stuck*

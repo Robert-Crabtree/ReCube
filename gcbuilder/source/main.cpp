@@ -5,6 +5,8 @@
 #include "driver_memory.hpp"
 #include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
+#include "cartridge.hpp"
+#include "gba_port.hpp"
 #include "gl_canvas.hpp"
 #include "home.hpp"
 #include "library.hpp"
@@ -111,6 +113,12 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
         lower_screen::open(SDL_GL_GetCurrentWindow());
     };
     game.pad = lower_screen::pad;
+    game.rumble = lower_screen::rumble;
+    game.second_socket = gba_port::socket(lower_screen::wake_up);
+    game.sound = gba_port::mix;
+    game.ending = gba_port::finish;
+    gba_port::insert(video.cartridge);
+    gba_port::plug_in(video.game_boy);
     game.retrace = [](std::uint64_t field) {
         quit_buttons();
         lower_screen::field(field);
@@ -163,6 +171,21 @@ int run_home(int argc, char** argv) {
     return std::fclose(f) ? 1 : kPlay;
 }
 
+// roms/gba on both cards, and BananaOS's saves/gba beside our saves/gc.
+void game_boy_folders(const std::string& saves) {
+    std::error_code ec;
+    const auto app = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+    const auto card = app.parent_path().parent_path().parent_path();
+    std::vector<std::string> roms{(card / "roms/gba").string()};
+    if (std::string second = read_choice("/run/banana/sd2/roms"); !second.empty()) {
+        second.erase(std::min(second.find('\n'), second.size()));
+        roms.push_back(second + "/gba");
+    }
+    const std::filesystem::path beside(saves);
+    cartridge::set_folders(roms, (beside.filename() == "gc" ? beside.parent_path() / "gba" : card / "saves/gba").string(),
+                           (app / "gba-backups").string());
+}
+
 // play CHOICE-FILE SAVES [the frontend's options]
 int run_play(int argc, char** argv) {
     const std::string path = read_choice(argv[2]);
@@ -174,6 +197,7 @@ int run_play(int argc, char** argv) {
                 std::string disc = r.disc, cache = r.folder;
                 std::vector<char*> args{argv[0], disc.data(), argv[3], cache.data()};
                 args.insert(args.end(), argv + 4, argv + argc);
+                game_boy_folders(argv[3]);
                 const lower_screen::Video video = lower_screen::load(r.id);
                 driver::use(video.own_driver, argv);
                 driver_memory::keep(video.present_thread);

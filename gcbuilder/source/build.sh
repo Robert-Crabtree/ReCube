@@ -32,6 +32,11 @@ cmake -S "$source" -B "$build" -G Ninja \
     -DSTARLET_GLES_INCLUDE_DIR=/usr/include \
     -DSTARLET_GLES_LIBRARY=/usr/lib/aarch64-linux-gnu/libGLESv2.so \
     -DZLIB_LIBRARY=/usr/lib/aarch64-linux-gnu/libz.a
+# With another profile everything has to be compiled anew, or the link fails with "IDs have conflicting values".
+if ! cmp -s "$source/player.profdata" "$build/player.profdata"; then
+    ninja -C "$build" -t clean
+    cp "$source/player.profdata" "$build/player.profdata"
+fi
 ninja -C "$build" gcbuilder
 
 # The program goes into the folder the release has.

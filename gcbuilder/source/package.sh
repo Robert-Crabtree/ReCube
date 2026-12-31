@@ -41,7 +41,7 @@ case "$engine" in
 esac
 
 # What a run leaves behind is not in the release.
-rm -rf "$stage/gcbuilder/conf" "$stage/gcbuilder/saves" "$stage/gcbuilder/recomps"
+rm -rf "$stage/gcbuilder/conf" "$stage/gcbuilder/saves" "$stage/gcbuilder/recomps" "$stage/gcbuilder/gba-backups"
 rm -f "$stage/gcbuilder"/log.* "$stage/gcbuilder"/report* "$stage/gcbuilder"/*.ppm
 find "$stage/gcbuilder" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 chmod +x "$stage/gcbuilder/gcbuilder"

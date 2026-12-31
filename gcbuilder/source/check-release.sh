@@ -44,7 +44,7 @@ done
 [ -f "$folder/source/engine/LICENSE" ] || { echo "The engine's licence is missing"; exit 1; }
 
 # What a run leaves behind must not be in the release.
-for junk in conf saves recomps; do
+for junk in conf saves recomps gba-backups; do
     [ -e "$folder/$junk" ] && { echo "The release holds $junk"; exit 1; }
 done
 [ -z "$(find "$folder" -maxdepth 1 -name 'log.*' -o -maxdepth 1 -name 'report*')" ] || { echo "The release holds a log"; exit 1; }

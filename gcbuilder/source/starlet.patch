@@ -142,10 +142,19 @@ index 45bed2d..07ec1bc 100644
  std::unique_ptr<DiscImage> open_disc_image(const std::string& path);
  
 diff --git a/include/starlet/dsp/microcode.hpp b/include/starlet/dsp/microcode.hpp
-index 9c44c63..c87e901 100644
+index 9c44c63..2907ad1 100644
 --- a/include/starlet/dsp/microcode.hpp
 +++ b/include/starlet/dsp/microcode.hpp
-@@ -35,7 +35,7 @@ class Host {
+@@ -21,6 +21,8 @@ constexpr std::uint32_t kAxHash = 0x3ea5d488;               // the SDK's AX libr
+ constexpr std::uint32_t kAxEarlyHash = 0x64bc6168;          // its early version, from MusyX (Mario Party 4, GMPE01)
+ constexpr std::uint32_t kAxWiiHash = 0x656c0732;            // the Wii SDK's AX (New Super Mario Bros. Wii, SMNE01)
+ 
++constexpr std::uint32_t kGbaTaskHash = 0xdd7e72d5;         // the SDK's GBAJoyBoot; Dolphin's hash of it
++
+ // For a host whose main memory holds the data in another byte order.
+ enum class DmaData {
+     samples, // 16-bit
+@@ -35,7 +37,7 @@ class Host {
  public:
      virtual ~Host() = default;
      // With `interrupt` the DSP interrupt rises when the mail reaches the mailbox. The later JASystem model calls this
@@ -154,10 +163,22 @@ index 9c44c63..c87e901 100644
      virtual void send_mail(std::uint32_t mail, bool interrupt) = 0;
      virtual void raise_interrupt() = 0;
      // From the render thread.
-@@ -82,6 +82,9 @@ public:
+@@ -78,10 +80,21 @@ public:
+     virtual void mail(std::uint32_t) = 0;
+     // The CPU's interrupt to the DSP (control register bit 1).
+     virtual void cpu_interrupt() {}
++    // The SDK's tasks take turns on the DSP. After a mail: whether it gives the DSP away. The CPU then names the next
++    // task in ten mails, or the boot ROM takes over.
++    enum class Turn { stays, next_task, boot_rom };
++    virtual Turn turn() const { return Turn::stays; }
++    // Its turn again, with the memory it had.
++    virtual void resume() {}
+ };
  
  // FNV-1a over the IRAM image as the boot ROM uploads it.
  std::uint32_t microcode_hash(const std::uint8_t* iram, std::uint32_t size);
++// kGbaTaskHash or 0.
++std::uint32_t recognise_gba_task(const std::uint8_t* iram, std::uint32_t size);
 +// The SDK shipped AX in many builds, which differ in what the model leaves alone. Reads which of the two modelled
 +// layouts an image has from its code: its hash (kAxHash, kAxEarlyHash), or 0 when it isn't AX.
 +std::uint32_t recognise_ax(const std::uint8_t* iram, std::uint32_t size);
@@ -607,6 +628,19 @@ index e5fed80..395c18e 100644
      std::uint16_t register_offset() const { return static_cast<std::uint16_t>(stride - (registers ? 32 : 0)); }
      std::uint16_t matrix_offset() const { return static_cast<std::uint16_t>(register_offset() - (matrices ? 12 : 0)); }
      bool operator==(const StreamFormat& o) const {
+diff --git a/include/starlet/host/controllers.hpp b/include/starlet/host/controllers.hpp
+index 8478de8..305dc4e 100644
+--- a/include/starlet/host/controllers.hpp
++++ b/include/starlet/host/controllers.hpp
+@@ -24,6 +24,8 @@ public:
+     Gamepad state(unsigned slot) const;
+     // Any thread, for the next update(). Without a motor it does nothing.
+     void motor(unsigned slot, bool on);
++    // Any thread: how hard the motors run, 0 for not at all. For the next update(), also for one that runs already.
++    void motor_strength(std::uint16_t);
+     unsigned slots() const noexcept;
+ 
+ private:
 diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
 index ff982f0..c596f30 100644
 --- a/include/starlet/pad/pad.hpp
@@ -1433,8 +1467,21 @@ index 604120b..f85ca10 100644
      if (be32(head + 0x1c) == gamecube_magic || be32(head + 0x18) == wii_magic) return std::make_unique<IsoImage>(path);
      if (ends_with_lower(path, ".wia") || ends_with_lower(path, ".rvz")) return std::make_unique<WiaImage>(path);
      if (ends_with_lower(path, ".iso") || ends_with_lower(path, ".gcm")) return std::make_unique<IsoImage>(path);
+diff --git a/src/dsp/CMakeLists.txt b/src/dsp/CMakeLists.txt
+index 80cfdf7..1c5d2f1 100644
+--- a/src/dsp/CMakeLists.txt
++++ b/src/dsp/CMakeLists.txt
+@@ -8,6 +8,8 @@ add_library(starlet_dsp STATIC
+     ax.cpp
+     ax_wii.cpp
+     coef_rom.cpp
++    gba_key.cpp
++    gba_task.cpp
+     jasystem.cpp
+     jasystem_later.cpp
+     jaudio_dsp.cpp
 diff --git a/src/dsp/ax.cpp b/src/dsp/ax.cpp
-index 2b62aad..f0eeafc 100644
+index 2b62aad..cb99da2 100644
 --- a/src/dsp/ax.cpp
 +++ b/src/dsp/ax.cpp
 @@ -4,9 +4,13 @@
@@ -1451,7 +1498,7 @@ index 2b62aad..f0eeafc 100644
  #include "starlet/dsp/coef_rom.hpp"
  
  #include <cstdarg>
-@@ -116,12 +120,14 @@ s64 rounded_product(s64 prod) {
+@@ -116,21 +120,26 @@ s64 rounded_product(s64 prod) {
  template <bool Early> class Ax final : public Microcode {
  public:
      Ax(Host& host, const Options& options)
@@ -1467,7 +1514,10 @@ index 2b62aad..f0eeafc 100644
          std::memset(dram_, 0, sizeof dram_);
          accel_ = Accelerator<AramMemory>{};
          accel_.memory.bytes = host_.aram();
-@@ -131,6 +137,8 @@ public:
+         dram_[0xE1B] = 0x0E80;
++        turn_ = Turn::stays;
+         wait_ = Wait::list_length;
+         host_.send_mail(0xDCD10000u, true);
      }
  
      void mail(u32 value) override {
@@ -1476,7 +1526,7 @@ index 2b62aad..f0eeafc 100644
          switch (wait_) {
          case Wait::list_length:
              if ((value >> 16) != 0xBABE) {
-@@ -142,8 +150,9 @@ public:
+@@ -142,8 +151,9 @@ public:
              return;
          case Wait::list_address:
              wait_ = Wait::list_length;
@@ -1488,7 +1538,33 @@ index 2b62aad..f0eeafc 100644
              return;
          case Wait::resume:
              switch (value & 0xFFFF) {
-@@ -199,6 +208,11 @@ private:
+@@ -152,14 +162,24 @@ public:
+                 host_.send_mail(0xDCD10001u, true);
+                 return;
+             case 3: wait_ = Wait::list_length; return;
+-            default: unsupported("resume mail %08x (task switch or boot ROM)", value); return;
++            case 1: turn_ = Turn::next_task; return;
++            case 2: turn_ = Turn::boot_rom; return;
++            default: unsupported("resume mail %08x", value); return;
+             }
+         case Wait::stalled: return;
+         }
+     }
+ 
++    Turn turn() const override { return turn_; }
++    void resume() override {
++        turn_ = Turn::stays;
++        wait_ = Wait::list_length;
++        host_.send_mail(0xDCD10001u, true);
++    }
++
+ private:
+     enum class Wait { list_length, list_address, resume, stalled };
++    Turn turn_ = Turn::stays;
+ 
+ #if defined(__GNUC__)
+     __attribute__((format(printf, 2, 3)))
+@@ -199,6 +219,11 @@ private:
          if (!host_.write_main(main, dram_ + index, words, data)) logf(host_, "DSP: AX DMA to %08x failed", main);
      }
  
@@ -1500,7 +1576,7 @@ index 2b62aad..f0eeafc 100644
      u16 next_word() { return dram_[ar0_++ & (kDramWords - 1)]; }
      u32 next_address() {
          const u16 hi = next_word();
-@@ -211,6 +225,7 @@ private:
+@@ -211,6 +236,7 @@ private:
              const u16 command = next_word();
              if (verbosity_ > 1) logf(host_, "DSP: AX command %x", command);
              if (command > v_.last_command) {
@@ -1508,7 +1584,7 @@ index 2b62aad..f0eeafc 100644
                  host_.send_mail(0xBAAD0000u | command, false);
                  wait_ = Wait::stalled;
                  return;
-@@ -841,14 +856,21 @@ private:
+@@ -841,14 +867,21 @@ private:
  
      Host& host_;
      const int verbosity_;
@@ -1531,7 +1607,7 @@ index 2b62aad..f0eeafc 100644
  };
  
  template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
-@@ -863,6 +885,28 @@ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
+@@ -863,6 +896,28 @@ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
  
  } // namespace
  
@@ -1560,6 +1636,202 @@ index 2b62aad..f0eeafc 100644
  std::unique_ptr<Microcode> create_ax(Host& host, std::uint32_t hash, const Options& options) {
      if (hash == kAxEarlyHash) return std::make_unique<Ax<true>>(host, options);
      return std::make_unique<Ax<false>>(host, options);
+diff --git a/src/dsp/gba_key.cpp b/src/dsp/gba_key.cpp
+new file mode 100644
+index 0000000..1a2c19c
+--- /dev/null
++++ b/src/dsp/gba_key.cpp
+@@ -0,0 +1,51 @@
++// The key exchange for sending a program to a Game Boy Advance (the SDK's GBAJoyBoot): the GBA's BIOS names a
++// challenge, and the DSP answers with the cipher's key and the encoded length and logo colours.
++// After ProcessGBACrypto in Dolphin's DSPHLE/UCodes/GBA.cpp (Copyright 2010 Dolphin Emulator Project,
++// GPL-2.0-or-later).
++#include "jaudio.hpp"
++
++#include <cstdint>
++
++namespace starlet::dsp {
++namespace {
++
++std::uint32_t load(const std::uint8_t* p) {
++    return std::uint32_t(p[0]) << 24 | std::uint32_t(p[1]) << 16 | std::uint32_t(p[2]) << 8 | p[3];
++}
++void store(std::uint8_t* p, std::uint32_t v) {
++    for (int n = 0; n < 4; ++n) p[n] = static_cast<std::uint8_t>(v >> (24 - 8 * n));
++}
++
++} // namespace
++
++GbaKey gba_key(std::uint32_t challenge, std::uint32_t colour, int speed, std::uint32_t length) {
++    constexpr std::uint32_t kSedo = 0x6f646573, kKawa = 0x6177614b;
++    std::uint32_t logo;
++    if (speed < 0) logo = static_cast<std::uint32_t>(2 - speed) * 2 | colour << 4;
++    else if (speed == 0) logo = colour * 2 | 0x70;
++    else logo = static_cast<std::uint32_t>(speed - 1) * 2 | colour << 4;
++    // In 8-byte steps after the header's 0x200 bytes: 15 bits, spread so that no byte's top bit is used. The first
++    // byte is the sum of the others.
++    const std::uint32_t whole = (length + 7) & ~7u, steps = whole > 0x200 ? ((whole - 0x200) / 8) & 0x7FFF : 0;
++    const std::uint32_t low = steps & 0x7F, high = steps >> 7 & 0x7F;
++    logo |= steps >> 14;
++    std::uint32_t word = (logo + high + low) << 24 | logo << 16 | high << 8 | low;
++    word |= 0x80808080u;
++    word ^= word & 0x200 ? kSedo : kKawa;
++    return {challenge ^ kSedo, word};
++}
++
++bool answer_gba_key(Host& host, std::uint32_t address) {
++    const std::uint8_t* p = host.main_memory(address & 0x01FFFFFFu, 20);
++    if (!p) return false;
++    const std::uint32_t challenge = __builtin_bswap32(load(p));
++    std::uint8_t* out = host.main_memory(load(p + 16) & 0x01FFFFFFu, 8);
++    if (!out) return false;
++    const GbaKey key =
++        gba_key(challenge, load(p + 4), static_cast<std::int8_t>(load(p + 8)), load(p + 12));
++    store(out, key.key);
++    store(out + 4, key.parameters);
++    return true;
++}
++
++} // namespace starlet::dsp
+diff --git a/src/dsp/gba_task.cpp b/src/dsp/gba_task.cpp
+new file mode 100644
+index 0000000..0cef198
+--- /dev/null
++++ b/src/dsp/gba_task.cpp
+@@ -0,0 +1,47 @@
++// The SDK's microcode for GBAJoyBoot. It runs as a task beside the game's sound: it works out one key and is done.
++// After GBAUCode in Dolphin's DSPHLE/UCodes/GBA.cpp (Copyright 2010 Dolphin Emulator Project, GPL-2.0-or-later).
++#include "jaudio.hpp"
++
++namespace starlet::dsp {
++namespace {
++
++class GbaTask final : public Microcode {
++public:
++    explicit GbaTask(Host& host) : host_(host) {}
++    const char* name() const override { return "GBA key"; }
++    void start() override {
++        wait_ = Wait::request;
++        host_.send_mail(0xDCD10000u, true);
++    }
++    void mail(std::uint32_t value) override {
++        turn_ = Turn::stays;
++        switch (wait_) {
++        case Wait::request:
++            if (value == 0xABBA0000u) wait_ = Wait::address;
++            else logf(host_, "DSP: GBA key: mail %08x is no request", value);
++            return;
++        case Wait::address:
++            if (!answer_gba_key(host_, value)) logf(host_, "DSP: GBA key: parameters at %08x", value);
++            wait_ = Wait::turn;
++            host_.send_mail(0xDCD10003u, true);
++            return;
++        case Wait::turn:
++            if (value == 0xCDD10001u) turn_ = Turn::next_task;
++            else if (value == 0xCDD10002u) turn_ = Turn::boot_rom;
++            else logf(host_, "DSP: GBA key: mail %08x after the end", value);
++            return;
++        }
++    }
++    Turn turn() const override { return turn_; }
++
++private:
++    enum class Wait { request, address, turn } wait_ = Wait::request;
++    Turn turn_ = Turn::stays;
++    Host& host_;
++};
++
++} // namespace
++
++std::unique_ptr<Microcode> create_gba_task(Host& host) { return std::make_unique<GbaTask>(host); }
++
++} // namespace starlet::dsp
+diff --git a/src/dsp/jaudio.hpp b/src/dsp/jaudio.hpp
+index 1abab83..2005698 100644
+--- a/src/dsp/jaudio.hpp
++++ b/src/dsp/jaudio.hpp
+@@ -12,6 +12,7 @@ std::unique_ptr<Microcode> create_jasystem(Host&, const Options&);
+ std::unique_ptr<Microcode> create_jasystem_later(Host&, std::uint32_t hash, const Options&);
+ std::unique_ptr<Microcode> create_ax(Host&, std::uint32_t hash, const Options&);
+ std::unique_ptr<Microcode> create_ax_wii(Host&, const Options&);
++std::unique_ptr<Microcode> create_gba_task(Host&);
+ 
+ // Task mails (DCD1xxxx), the CPU's action after a frame end (CDD1xxxx) and the shared commands.
+ constexpr std::uint16_t kTaskSync = 4, kTaskFrameEnd = 5, kActionContinue = 3;
+@@ -19,6 +20,14 @@ constexpr std::uint32_t kJasystemSetup = 1, kJasystemRender = 2;
+ inline void send_task(Host& host, std::uint16_t low) { host.send_mail(0xDCD10000u | low, true); }
+ inline void send_audio(Host& host, std::uint16_t low) { host.send_mail(0xF3550000u | low, false); }
+ 
++// The answer to a GBA's challenge for a program of `length` bytes; its two words go to the GBA's side of the SDK.
++struct GbaKey {
++    std::uint32_t key, parameters;
++};
++GbaKey gba_key(std::uint32_t challenge, std::uint32_t colour, int speed, std::uint32_t length);
++// Reads the SDK's GBASecParam at `address` and writes the answer where it says; false outside RAM.
++bool answer_gba_key(Host&, std::uint32_t address);
++
+ #if defined(__GNUC__)
+ __attribute__((format(printf, 2, 3)))
+ #endif
+diff --git a/src/dsp/jaudio_early.cpp b/src/dsp/jaudio_early.cpp
+index 0669f4d..e94534a 100644
+--- a/src/dsp/jaudio_early.cpp
++++ b/src/dsp/jaudio_early.cpp
+@@ -72,17 +72,24 @@ private:
+         case kCmdNoAck: return;
+         case kCmdNop:
+         case kCmdLoadTable: break;
++        case kCmdGbaKeyExchange: // its place in the early build's operands is not known
++            if (crossing_ && answer_gba_key(host_, words_[1])) break;
++            unknown();
++            break;
+         case 0x0A:
+         case 0x0D:
+             if (crossing_) break;
+             [[fallthrough]];
+         default:
+-            if (!reported_) logf(host_, "DSP: Jaudio command %08x not modelled", words_[0]);
+-            reported_ = true;
++            unknown();
+             break;
+         }
+         host_.send_mail(0x80000062u + 2 * command, false);
+     }
++    void unknown() {
++        if (!reported_) logf(host_, "DSP: Jaudio command %08x not modelled", words_[0]);
++        reported_ = true;
++    }
+     void render() {
+         dsp_.render_voices();
+         dsp_.finish_block();
+diff --git a/src/dsp/microcode.cpp b/src/dsp/microcode.cpp
+index 895211d..b7e51ff 100644
+--- a/src/dsp/microcode.cpp
++++ b/src/dsp/microcode.cpp
+@@ -37,6 +37,15 @@ std::uint32_t microcode_hash(const std::uint8_t* iram, std::uint32_t size) {
+     return h;
+ }
+ 
++std::uint32_t recognise_gba_task(const std::uint8_t* iram, std::uint32_t size) {
++    std::uint32_t h = 0; // Dolphin's HashEctor
++    for (std::uint32_t i = 0; i < size; ++i) {
++        h ^= iram[i];
++        h = h << 3 | h >> 29;
++    }
++    return h == kGbaTaskHash ? h : 0;
++}
++
+ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host& host, const Options& options) {
+     switch (hash) {
+     case kJaudioEarlyHash:
+@@ -49,6 +58,7 @@ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host& host, cons
+     case kAxHash:
+     case kAxEarlyHash: return create_ax(host, hash, options);
+     case kAxWiiHash: return create_ax_wii(host, options);
++    case kGbaTaskHash: return create_gba_task(host);
+     default: return nullptr;
+     }
+ }
 diff --git a/src/gx/decoder.cpp b/src/gx/decoder.cpp
 index 789c58c..3c92621 100644
 --- a/src/gx/decoder.cpp
@@ -5011,6 +5283,53 @@ index b9d3252..8c7826e 100644
      return f;
  }
  
+diff --git a/src/host/controllers.cpp b/src/host/controllers.cpp
+index bacb83d..d76b55a 100644
+--- a/src/host/controllers.cpp
++++ b/src/host/controllers.cpp
+@@ -58,7 +58,8 @@ struct Controllers::Impl {
+     mutable std::mutex mutex;
+     std::array<Gamepad, max_slots> latest{};
+     std::array<std::atomic<bool>, max_slots> motor{};
+-    std::array<bool, max_slots> motor_on{};
++    std::atomic<std::uint16_t> motor_strength{0xFFFF};
++    std::array<std::uint16_t, max_slots> motor_runs{};
+     int reported_unmapped = -1;
+ 
+     void say(const std::string& line) const {
+@@ -111,11 +112,10 @@ struct Controllers::Impl {
+ 
+     void run_motors() {
+         for (unsigned slot = 0; slot < slots; ++slot) {
+-            const bool on = motor[slot];
+-            if (!open[slot] || on == motor_on[slot]) continue;
+-            const Uint16 strength = on ? 0xFFFF : 0;
+-            SDL_GameControllerRumble(open[slot], strength, strength, on ? 0xFFFF : 0);
+-            motor_on[slot] = on;
++            const Uint16 strength = motor[slot] ? motor_strength.load() : 0;
++            if (!open[slot] || strength == motor_runs[slot]) continue;
++            SDL_GameControllerRumble(open[slot], strength, strength, strength ? 0xFFFF : 0);
++            motor_runs[slot] = strength;
+         }
+     }
+ 
+@@ -125,7 +125,7 @@ struct Controllers::Impl {
+             if (open[slot] && !SDL_GameControllerGetAttached(open[slot])) {
+                 SDL_GameControllerClose(open[slot]);
+                 open[slot] = nullptr;
+-                motor_on[slot] = false;
++                motor_runs[slot] = 0;
+                 say("Controller " + std::to_string(slot + 1) + ": removed");
+             }
+         attach();
+@@ -169,6 +169,7 @@ Gamepad Controllers::state(unsigned slot) const {
+ void Controllers::motor(unsigned slot, bool on) {
+     if (slot < impl_->slots) impl_->motor[slot] = on;
+ }
++void Controllers::motor_strength(std::uint16_t strength) { impl_->motor_strength = strength; }
+ 
+ unsigned Controllers::slots() const noexcept { return impl_->slots; }
+ 
 diff --git a/src/pad/pad.cpp b/src/pad/pad.cpp
 index 5d1e4e0..c5ef98f 100644
 --- a/src/pad/pad.cpp
@@ -5433,6 +5752,42 @@ index 9a9069c..90ba050 100644
      wii_protocol();
      wii_voices();
      wii_mix(true);
+diff --git a/tests/dsp/jaudio_tests.cpp b/tests/dsp/jaudio_tests.cpp
+index c0b48e6..f059e1a 100644
+--- a/tests/dsp/jaudio_tests.cpp
++++ b/tests/dsp/jaudio_tests.cpp
+@@ -104,6 +104,23 @@ void early_protocol() {
+     check(host.posted.load() == 0, "early: inline renders raise the interrupt directly");
+ }
+ 
++// The SDK's GBASecParam: the challenge as the GBA sent it, then colour, speed, length and where the answer goes.
++void gba_key_exchange() {
++    FakeHost host;
++    Options options;
++    options.render_inline = true;
++    auto m = create_microcode(kAnimalCrossingHash, host, options);
++    m->start();
++    host.take();
++    const std::uint8_t in[20] = {0xd4, 0xc3, 0xb2, 0xa1, 0,    0,    0,    1,    0,    0,
++                                 0,    2,    0,    0,    0xc8, 0x3c, 0x80, 0x00, 0x40, 0x20};
++    std::memcpy(&host.main[0x4000], in, sizeof in);
++    send(*m, {0x8C000008u, 0x80004000u});
++    check(host.take() == Mails{{0x8000007Au, false}} && host.lines.empty(), "Animal Crossing: the GBA key is modelled");
++    const std::uint8_t out[8] = {0xce, 0xd6, 0xa6, 0xa7, 0xea, 0xe5, 0xd0, 0x83}; // computed with Dolphin's formula
++    check(std::memcmp(&host.main[0x4020], out, 8) == 0, "Animal Crossing: the answer to a GBA's challenge");
++}
++
+ void early_threaded() {
+     FakeHost host;
+     auto m = create_microcode(kJaudioEarlyHash, host);
+@@ -321,6 +338,7 @@ int main() {
+     selection();
+     early_protocol();
+     early_threaded();
++    gba_key_exchange();
+     early_skipped_voices();
+     jasystem_protocol();
+     later_protocol(kWindWakerHash);
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
 index 03d0da0..14ab8dd 100644
 --- a/tests/gx/draw_tests.cpp
@@ -6707,6 +7062,26 @@ index 7f86af5..2ec5f83 100644
  }
  void eye_transform_parity() {
      std::mt19937 random(2345);
+diff --git a/tests/host/pad_tests.cpp b/tests/host/pad_tests.cpp
+index 388a66c..bc749bf 100644
+--- a/tests/host/pad_tests.cpp
++++ b/tests/host/pad_tests.cpp
+@@ -390,6 +390,15 @@ void motor() {
+     pads.update();
+     pads.update();
+     require(strengths == std::vector<unsigned>{0xFFFFFFFF}, "the motor starts once");
++    pads.motor_strength(0x5000);
++    pads.update();
++    pads.motor_strength(0);
++    pads.update();
++    pads.update();
++    pads.motor_strength(0xFFFF);
++    pads.update();
++    require(strengths == std::vector<unsigned>{0xFFFFFFFF, 0x50005000, 0, 0xFFFFFFFF}, "the strength changes at once");
++    strengths = {0xFFFFFFFF};
+     pads.motor(0, false);
+     pads.motor(1, true);
+     pads.update();
 diff --git a/tests/pad/CMakeLists.txt b/tests/pad/CMakeLists.txt
 new file mode 100644
 index 0000000..c8a1187

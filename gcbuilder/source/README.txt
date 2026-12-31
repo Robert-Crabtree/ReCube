@@ -32,3 +32,7 @@ tells BananaOS its name and picture.
 
 A game without a games/ID.layout learns its own while it is played: ID.hot (counts), ID.map and ID.layout in the recomp's
 folder. The game is recompiled with it at a later start.
+
+mgba/ is the part of mGBA that runs the Game Boy Advance on the lower screen (mgba/README.txt, Mozilla Public License 2.0). gba.cpp is
+the console, gba_port.cpp its thread and the link cable, cartridge.cpp the games from roms/gba and their saves. The cable's key exchange
+(Starlet, src/dsp) follows what Dolphin (GPLv2 or later) found out about it.

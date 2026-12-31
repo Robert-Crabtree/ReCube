@@ -10,12 +10,16 @@ CXX="clang++ -std=c++20 -Wall -Wextra -g -O1 -fsanitize=undefined -fsanitize-tra
 SDL="-l:libSDL2-2.0.so.0 -lpthread"
 [ -f "$S/zstd.o" ] || { for f in "$Z"/third_party/zstd/lib/common/*.c "$Z"/third_party/zstd/lib/decompress/*.c; do
     clang -O2 -DZSTD_DISABLE_ASM=1 -c "$f" -o "$S/z-$(basename "$f" .c).o" || exit 1; done; ld -r -o "$S/zstd.o" "$S"/z-*.o; }
+M="-Imgba/include -DM_CORE_GBA -DMINIMAL_CORE=2 -DDISABLE_THREADING -DHAVE_STRDUP -DHAVE_STRNDUP -DHAVE_LOCALE -D_GNU_SOURCE"
+[ -f "$S/mgba.a" ] || { mkdir -p "$S/mgba"; xargs -P 4 -I{} sh -c 'clang -std=gnu11 -O2 -w '"$M"' -Imgba/src -DMGBA_STANDALONE -DHAVE_LOCALTIME_R \
+    -c mgba/{} -o "$0/$(echo {} | tr / _).o"' "$S/mgba" < mgba/sources.txt && ar rcs "$S/mgba.a" "$S"/mgba/*.o || exit 1; }
+GBA="$M gba.cpp gba_port.cpp cartridge.cpp $S/mgba.a -lm"
 DISC="$Z/src/disc/image.cpp $Z/src/disc/compact.cpp $Z/src/disc/fst.cpp $Z/src/disc/sha1.cpp $S/zstd.o -l:libz.so.1"
 clang -shared -fPIC -o "$S/shim.so" tests/shim.c $I -ldl || exit 1
-$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver.cpp -o "$S/lstest" $SDL -l:libz.so.1 &
+$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver.cpp $GBA -o "$S/lstest" $SDL -l:libz.so.1 &
 A=$!; $CXX $I tests/library_test.cpp library.cpp $DISC -lpthread -o "$S/libtest" & B=$!
 $CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver.cpp \
-    $DISC -o "$S/hometest" $SDL -l:libGLESv2.so.2 & C=$!
+    $DISC $GBA -o "$S/hometest" $SDL -l:libGLESv2.so.2 & C=$!
 $CXX $I tests/driver_memory_test.cpp driver_memory.cpp -o "$S/drivertest" -lpthread -ldl & D=$!
 $CXX $I tests/cores_test.cpp cores.cpp -o "$S/corestest" & F=$!
 mkdir -p "$S/driver-test"; $CXX $I tests/driver_test.cpp driver.cpp -o "$S/driver-test/test" & G=$!

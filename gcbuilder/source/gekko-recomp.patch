@@ -963,7 +963,7 @@ index 9af98e2..d684136 100644
      gcbe_add_layout_tests(gcbe_differential_exact "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact.gcbe;${GCBE_FUZZ_SEED}"
          "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact-base.gcbe;${GCBE_FUZZ_SEED}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..de34c21 100644
+index a491a07..32921a6 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -975,10 +975,18 @@ index a491a07..de34c21 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,48 @@ struct GameInfo {
+@@ -26,18 +28,56 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
++    // Game thread, with the input: how hard the motor runs, 0 for not at all. Without it, as hard as it can.
++    std::uint16_t (*rumble)() = nullptr;
++    // Sits in the second controller socket.
++    SerialDevice* second_socket = nullptr;
++    // Audio sink's thread: may add to the sound about to be played.
++    void (*sound)(std::int16_t* stereo, std::size_t frames, unsigned rate) = nullptr;
++    // When the player quits, beside the saving of the memory cards.
++    void (*ending)() = nullptr;
 +    // Main thread with the window's GL context current, before the first picture.
 +    void (*display_ready)() = nullptr;
      // GL thread, with the overlay's lock held: sbc-port-overlay calls are allowed.
@@ -1025,7 +1033,7 @@ index a491a07..de34c21 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..ace3488 100644
+index c582959..56fed7c 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1229,7 +1237,23 @@ index c582959..ace3488 100644
  // The libEGL that SDL loaded, and the display of the context current at construction. Empty without EGL.
  struct Egl {
      void* display = nullptr;
-@@ -697,9 +751,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -520,6 +574,7 @@ struct Pads {
+     gcnav::Controller nav;
+     bool navigating = false;
+     void (*adjust)(PadState&) = nullptr;
++    std::uint16_t (*rumble)() = nullptr;
+     std::uint64_t start = now_ns();
+ 
+     // GameCube positions: A south, B west, X east, Y north.
+@@ -569,6 +624,7 @@ struct Pads {
+     void open_controllers() {
+         if (!controllers)
+             controllers = std::make_unique<starlet::host::Controllers>(1, [](const char* line) { log("%s\n", line); });
++        if (rumble) controllers->motor_strength(rumble());
+         controllers->update();
+     }
+     PadState sample() {
+@@ -697,9 +753,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -1243,7 +1267,7 @@ index c582959..ace3488 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +774,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +776,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -1263,7 +1287,7 @@ index c582959..ace3488 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +826,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +828,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -1273,7 +1297,7 @@ index c582959..ace3488 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +840,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +842,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -1293,7 +1317,7 @@ index c582959..ace3488 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +860,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +862,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -1302,7 +1326,7 @@ index c582959..ace3488 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -796,10 +871,92 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -796,10 +873,92 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  
  // The guest thread limits the speed: in NSMBW on an H700 it waited for a core 3-4% of the time, and 2.5% with this. New
  // threads inherit the priority, so call it once the others exist.
@@ -1396,7 +1420,23 @@ index c582959..ace3488 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +1037,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -809,6 +968,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         return 2;
+     }
+     setvbuf(stdout, nullptr, _IOLBF, 0);
++    if (game.ending) starlet::host::on_quit([ending = game.ending] { ending(); });
+     handle_quit();
+     std::string disc = argv[1], saves = argv[2], cache = argv[3], capture;
+     double seconds = 0;
+@@ -821,6 +981,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     unsigned draw_rate = game.draw_rate;
+     Pads pads;
+     pads.adjust = game.pad;
++    pads.rumble = game.rumble;
+     for (int n = 4; n < argc; ++n) {
+         std::string a = argv[n];
+         auto value = [&]() -> std::string { return n + 1 < argc ? argv[++n] : ""; };
+@@ -880,6 +1041,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -1404,7 +1444,7 @@ index c582959..ace3488 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1057,45 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1061,45 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -1454,7 +1494,7 @@ index c582959..ace3488 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1118,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1122,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1464,7 +1504,7 @@ index c582959..ace3488 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,42 +1129,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,42 +1133,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1524,15 +1564,26 @@ index c582959..ace3488 100644
          };
      } else {
          if (!std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, nullptr);
-@@ -995,6 +1188,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -995,9 +1192,17 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
+-    options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
 +    gx_late_reads(game.late_reads);
-     options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
++    options.audio = [mix = game.sound](const std::int16_t* s, std::size_t frames, unsigned rate) {
++        if (mix) {
++            static std::vector<std::int16_t> mixed;
++            mixed.assign(s, s + frames * 2);
++            mix(mixed.data(), frames, rate);
++            return audio.push(mixed.data(), frames, rate);
++        }
          return audio.push(s, frames, rate);
      };
-@@ -1007,7 +1201,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
++    if (game.second_socket) si_attach(1, game.second_socket);
+     options.pads = [&pads](int port) { return pads.read(port); };
+     options.motor = [&pads](int port, bool on) {
+         if (pads.controllers) pads.controllers->motor(static_cast<unsigned>(port), on);
+@@ -1007,7 +1212,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1541,7 +1592,7 @@ index c582959..ace3488 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1209,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1220,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -1686,7 +1737,7 @@ index c582959..ace3488 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1349,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1360,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1695,7 +1746,7 @@ index c582959..ace3488 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1357,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1368,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1704,7 +1755,7 @@ index c582959..ace3488 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1103,14 +1370,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1103,14 +1381,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const auto& d = r.direct;
              const auto& o = stats.gles.direct;
              log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
@@ -1721,7 +1772,7 @@ index c582959..ace3488 100644
                  (r.live_peeks - stats.gles.live_peeks) / f, (r.peek_waits - stats.gles.peek_waits) / f,
                  (r.shader_compiles - stats.gles.shader_compiles) / f,
                  (r.format_conversions - stats.gles.format_conversions) / f,
-@@ -1118,6 +1385,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1118,6 +1396,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -1735,7 +1786,7 @@ index c582959..ace3488 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1401,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1412,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1749,7 +1800,7 @@ index c582959..ace3488 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1415,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1426,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1791,7 +1842,7 @@ index c582959..ace3488 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1465,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1476,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -3675,7 +3726,7 @@ index 0000000..fed805c
 +
 +} // namespace gcrt
 diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
-index 547d13f..9805b6b 100644
+index 547d13f..ab01f63 100644
 --- a/runtime/include/gcrt/devices.hpp
 +++ b/runtime/include/gcrt/devices.hpp
 @@ -11,6 +11,7 @@ namespace gcrt {
@@ -3686,7 +3737,24 @@ index 547d13f..9805b6b 100644
  void vi_guest_idle(); // delivers a held retrace if the guest has come to wait for it
  
  struct PadState {
-@@ -51,6 +52,8 @@ void memory_cards_flush();
+@@ -23,6 +24,16 @@ using PadSource = std::function<PadState(int port)>;
+ using PadMotor = std::function<void(int port, bool on)>; // on changes, from the guest thread
+ void si_init(PadSource, PadMotor = {});
+ 
++// Something other than a controller in a controller socket, such as a GBA. Both on the guest thread.
++struct SerialDevice {
++    virtual ~SerialDevice() = default;
++    virtual bool connected() const { return true; } // false: the socket is a controller's
++    virtual void send(const std::uint8_t* command, unsigned size) = 0;
++    // What the last command brought, up to 128 bytes: their number, 0 when nothing answers, -1 when it isn't known yet.
++    virtual int receive(std::uint8_t* reply) = 0;
++};
++void si_attach(unsigned socket, SerialDevice*); // before the game runs; the device outlives it
++
+ // A Wii Remote without an extension.
+ namespace remote = starlet::ios::remote;
+ using RemoteState = starlet::ios::Remote;
+@@ -51,6 +62,8 @@ void memory_cards_flush();
  // Returns the frames queued before these, or -1 when nothing plays them.
  using AudioSink = std::function<int(const std::int16_t* stereo, std::size_t frames, unsigned rate)>;
  void dsp_init(AudioSink);
@@ -4441,26 +4509,107 @@ index 7e374ce..c9bed4a 100644
      if (!disc) return false;
      try {
 diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
-index e2c2474..5bfd94c 100644
+index e2c2474..f7b30ed 100644
 --- a/runtime/src/dsp.cpp
 +++ b/runtime/src/dsp.cpp
-@@ -96,6 +96,7 @@ struct ModelDsp {
+@@ -14,6 +14,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <map>
+ #include <memory>
+ #include <thread>
+ #include <vector>
+@@ -96,11 +97,18 @@ struct ModelDsp {
      starlet::dsp::Host* out = nullptr;
      bool booted = false, running = false;
      bool loaded_code = false;
 +    unsigned resets = 0;
      std::vector<std::uint32_t> boot_mails;
      std::unique_ptr<Microcode> ucode;
++    std::uint32_t code = 0;                                      // where the running microcode came from
++    std::map<std::uint32_t, std::unique_ptr<Microcode>> waiting; // the SDK's other tasks, by that
++    bool changing = false;                                       // boot_mails name the next task
  
-@@ -108,6 +109,7 @@ struct ModelDsp {
+     // At exit the model may still be rendering on its thread and posting to an event queue that is already gone.
+-    ~ModelDsp() { ucode.release(); }
++    ~ModelDsp() {
++        ucode.release();
++        for (auto& task : waiting) task.second.release();
++    }
+ 
+     void reset() {
+         running = false;
+@@ -108,6 +116,9 @@ struct ModelDsp {
          booted = false;
          boot_mails.clear();
          ucode = nullptr;
++        waiting.clear();
++        changing = false;
 +        ++resets;
      }
      void control(std::uint16_t v, bool halted_before, bool halted, bool load) {
          if (v & CR_RES) reset();
-@@ -166,8 +168,14 @@ struct ModelDsp {
+@@ -142,8 +153,43 @@ struct ModelDsp {
+             if (boot_mails.size() == kBootMailCount) boot();
+             return;
+         }
+-        if (ucode) ucode->mail(mail);
+-        else if (verbosity > 1) log("DSP: mail %08x to unknown microcode\n", mail);
++        if (changing) {
++            boot_mails.push_back(mail);
++            if (boot_mails.size() == kBootMailCount) change_task();
++            return;
++        }
++        if (ucode) {
++            ucode->mail(mail);
++            switch (ucode->turn()) {
++            case Microcode::Turn::stays: break;
++            case Microcode::Turn::next_task:
++                boot_mails.clear();
++                changing = true;
++                break;
++            case Microcode::Turn::boot_rom:
++                boot_mails.clear();
++                ucode = nullptr;
++                booted = false;
++                out->send_mail(kBootRomGreeting, false);
++                break;
++            }
++        } else if (verbosity > 1) log("DSP: mail %08x to unknown microcode\n", mail);
++    }
++    // __DSP_exec_task: where the task that ends its turn keeps its data memory (zeros when it is done), the next one's
++    // code, and its entry; or, when it had a turn before, where its data memory is.
++    void change_task() {
++        changing = false;
++        if (boot_mails[1]) waiting[code] = std::move(ucode);
++        ucode = nullptr;
++        const std::uint32_t iram_mmem = boot_mails[3] & 0x3FFFFFFFu;
++        if (const auto task = waiting.find(iram_mmem); boot_mails[8] && task != waiting.end() && task->second) {
++            code = iram_mmem;
++            ucode = std::move(task->second);
++            waiting.erase(task);
++            ucode->resume();
++            return;
++        }
++        load(iram_mmem, boot_mails[4] & 0xFFFF, boot_mails[6]);
+     }
+     void boot() {
+         // (command, value) pairs, in whatever order the game sends them.
+@@ -156,8 +202,11 @@ struct ModelDsp {
+             default: break;
+             }
+         }
+-        iram_mmem &= 0x3FFFFFFFu;
+         booted = true;
++        load(iram_mmem & 0x3FFFFFFFu, iram_length, init_vector);
++    }
++    void load(std::uint32_t iram_mmem, std::uint32_t iram_length, std::uint32_t init_vector) {
++        code = iram_mmem;
+         std::uint32_t hash = 0;
+         if (phys_ok(iram_mmem, iram_length)) {
+             recorder.main_access(iram_mmem, phys(iram_mmem), iram_length);
+@@ -166,8 +215,15 @@ struct ModelDsp {
          recorder.microcode(hash, iram_mmem, iram_length, static_cast<std::uint16_t>(init_vector));
          mail_thread = std::this_thread::get_id();
          ucode = starlet::dsp::create_microcode(hash, *out, model_options());
@@ -4468,8 +4617,9 @@ index e2c2474..5bfd94c 100644
 -            ucode ? ucode->name() : "no model");
 +        bool alike = false;
 +        if (!ucode && phys_ok(iram_mmem, iram_length)) {
-+            ucode = starlet::dsp::create_microcode(starlet::dsp::recognise_ax(phys(iram_mmem), iram_length), *out,
-+                                                   model_options());
++            std::uint32_t known = starlet::dsp::recognise_ax(phys(iram_mmem), iram_length);
++            if (!known) known = starlet::dsp::recognise_gba_task(phys(iram_mmem), iram_length);
++            ucode = starlet::dsp::create_microcode(known, *out, model_options());
 +            alike = ucode != nullptr;
 +        }
 +        log("DSP: microcode %08x (%u bytes at %08x, entry %04x): %s%s\n", hash, iram_length, iram_mmem, init_vector,
@@ -4477,7 +4627,7 @@ index e2c2474..5bfd94c 100644
          if (ucode) ucode->start();
      }
  };
-@@ -311,6 +319,7 @@ struct DspInterface final : Device {
+@@ -311,6 +367,7 @@ struct DspInterface final : Device {
          std::uint32_t cnt = (std::uint32_t(regs[0x28 / 2]) << 16) | regs[0x2A / 2];
          bool to_main = cnt & 0x80000000u;
          std::uint32_t length = cnt & 0x03FFFFE0u;
@@ -4485,7 +4635,7 @@ index e2c2474..5bfd94c 100644
          if (!phys_ok(mm, length)) fatal("ARAM DMA outside RAM: %08x+%x", mm, length);
          if (to_main) {
              watch_dma("ARAM to main", mm, length);
-@@ -372,6 +381,7 @@ struct DspInterface final : Device {
+@@ -372,6 +429,7 @@ struct DspInterface final : Device {
          ai_window = now;
          ai_low = INT64_MAX;
      }
@@ -4493,7 +4643,7 @@ index e2c2474..5bfd94c 100644
      void start_ai() {
          stop_ai();
          ai_due = ai_window = now_ns();
-@@ -384,7 +394,8 @@ struct DspInterface final : Device {
+@@ -384,7 +442,8 @@ struct DspInterface final : Device {
          ai_period = 0;
      }
      void play_block() {
@@ -4503,7 +4653,7 @@ index e2c2474..5bfd94c 100644
          std::uint32_t bytes = ai_blocks() * 32;
          if (verbosity > 2) log("AI DMA %08x+%x at %u Hz t=%.3f\n", address, bytes, rate(), now_ns() / 1e9);
          std::uint32_t frames = bytes / 4;
-@@ -397,6 +408,7 @@ struct DspInterface final : Device {
+@@ -397,6 +456,7 @@ struct DspInterface final : Device {
              const std::uint8_t* p = phys(address);
              for (std::uint32_t i = 0; i < frames * 2; ++i)
                  samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
@@ -4511,7 +4661,7 @@ index e2c2474..5bfd94c 100644
              steer(now, sink(samples.data(), frames, rate()));
          }
          // The DMA runs on while the guest is late. The blocks it owes follow at up to twice the rate, which leaves the
-@@ -408,6 +420,9 @@ struct DspInterface final : Device {
+@@ -408,6 +468,9 @@ struct DspInterface final : Device {
          ai_period = std::max(ai_due, now + length / 2) - now;
          ai_event = schedule_at(now + ai_period, [this] {
              ai_event = 0;
@@ -4521,7 +4671,7 @@ index e2c2474..5bfd94c 100644
              regs[5] |= CR_AIDINT;
              interrupts_changed();
              if (regs[0x36 / 2] & 0x8000) play_block();
-@@ -420,8 +435,11 @@ DspInterface dsp;
+@@ -420,8 +483,11 @@ DspInterface dsp;
  struct Api final : starlet::dsp::Host {
      void send_mail(std::uint32_t mail, bool interrupt) override {
          if (std::this_thread::get_id() != mail_thread && mail_thread != std::thread::id()) {
@@ -4535,7 +4685,7 @@ index e2c2474..5bfd94c 100644
              wake_guest();
              return;
          }
-@@ -477,16 +495,22 @@ struct AudioInterface final : Device {
+@@ -477,16 +543,22 @@ struct AudioInterface final : Device {
      std::uint32_t scnt_base = 0;
      std::uint64_t scnt_since = 0;
      const char* name() const override { return "AI"; }
@@ -4562,7 +4712,7 @@ index e2c2474..5bfd94c 100644
          case 0x0C: return dsp.ai_it;
          default: return 0;
          }
-@@ -498,11 +522,12 @@ struct AudioInterface final : Device {
+@@ -498,11 +570,12 @@ struct AudioInterface final : Device {
      void write32(std::uint32_t o, std::uint32_t v) override {
          switch (o) {
          case 0x00: {
@@ -4577,7 +4727,7 @@ index e2c2474..5bfd94c 100644
              interrupts_changed();
              break;
          }
-@@ -529,6 +554,17 @@ void dsp_finish() {
+@@ -529,6 +602,17 @@ void dsp_finish() {
      recorder.close();
  }
  
@@ -6301,6 +6451,88 @@ index 3729dd5..b08ce69 100644
      std::signal(signal, SIG_DFL);
      raise(signal);
  }
+diff --git a/runtime/src/si.cpp b/runtime/src/si.cpp
+index fe9311c..9dae356 100644
+--- a/runtime/src/si.cpp
++++ b/runtime/src/si.cpp
+@@ -17,6 +17,9 @@ struct SerialInterface final : Device {
+     PadMotor motor;
+     bool motor_on[4] = {};
+     EventId poller = 0;
++    SerialDevice* devices[4] = {};
++    bool transferring = false;
++    std::uint64_t due = 0;
+ 
+     const char* name() const override { return "SI"; }
+ 
+@@ -37,7 +40,10 @@ struct SerialInterface final : Device {
+         }
+         switch (o) {
+         case 0x30: return poll;
+-        case 0x34: return comcsr | ((status & 0x20202020u) ? RDSTINT : 0);
++        case 0x34:
++            // A game that waits here for the end of a transfer may do so with interrupts off.
++            if (transferring && now_ns() >= due) receive();
++            return comcsr | (transferring ? 1u : 0) | ((status & 0x20202020u) ? RDSTINT : 0);
+         case 0x38: return status;
+         case 0x3C: return exilk;
+         default: return 0;
+@@ -102,6 +108,16 @@ struct SerialInterface final : Device {
+         unsigned out = (comcsr >> 16) & 0x7F, in = (comcsr >> 8) & 0x7F;
+         if (!out) out = 128;
+         if (!in) in = 128;
++        if (SerialDevice* device = devices[chan]; device && device->connected()) {
++            comcsr &= ~COMERR;
++            device->send(buffer, out);
++            // The cable's bits take 5 us from the console, about 4 us from the device.
++            transferring = true;
++            const std::uint64_t takes = 20000 + out * 40000 + in * 32000;
++            due = now_ns() + takes;
++            schedule_in(takes, [this] { receive(); });
++            return;
++        }
+         PadState p = pad(chan);
+         comcsr &= ~COMERR;
+         if (!p.connected) {
+@@ -131,6 +147,29 @@ struct SerialInterface final : Device {
+         interrupts_changed();
+     }
+ 
++    void receive() {
++        if (!transferring || now_ns() < due) return;
++        const unsigned chan = (comcsr >> 1) & 3;
++        std::uint8_t reply[128] = {};
++        const int size = devices[chan]->receive(reply);
++        if (size < 0) {
++            constexpr std::uint64_t kAgain = 50000;
++            due = now_ns() + kAgain;
++            schedule_in(kAgain, [this] { receive(); });
++            return;
++        }
++        transferring = false;
++        if (size) {
++            const unsigned in = (comcsr >> 8) & 0x7F;
++            std::memcpy(buffer, reply, in ? in : 128);
++        } else {
++            comcsr |= COMERR;
++            status |= 0x08000000u >> (8 * chan);
++        }
++        comcsr |= TCINT;
++        interrupts_changed();
++    }
++
+     // mode, the poll command's second byte: how the C stick, the triggers and analog A and B share the last four bytes.
+     static void fill(const PadState& p, std::uint8_t mode, std::uint8_t* b) {
+         const auto packed = [](std::uint8_t high, std::uint8_t low) {
+@@ -189,6 +228,8 @@ SerialInterface si;
+ 
+ } // namespace
+ 
++void si_attach(unsigned socket, SerialDevice* device) { si.devices[socket & 3] = device; }
++
+ void si_init(PadSource source, PadMotor motor) {
+     si.source = std::move(source);
+     si.motor = std::move(motor);
 diff --git a/runtime/src/vi.cpp b/runtime/src/vi.cpp
 index 9806d51..24ef126 100644
 --- a/runtime/src/vi.cpp
@@ -6344,7 +6576,7 @@ index 9806d51..24ef126 100644
      if (!vi.held || !vi.engine_waiting()) return;
      cancel(vi.next);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5f0d452..7f6e48e 100644
+index 5f0d452..f0adab2 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -17,6 +17,14 @@ add_test(NAME gx_lifetime COMMAND gc-gx-lifetime-test)
@@ -6391,7 +6623,7 @@ index 5f0d452..7f6e48e 100644
  add_executable(gc-vi-slip-test vi_slip_run.cpp)
  target_link_libraries(gc-vi-slip-test PRIVATE gcrt)
  add_test(NAME vi_slip COMMAND gc-vi-slip-test)
-@@ -34,6 +64,10 @@ add_executable(gc-dsp-poll-test dsp_poll_run.cpp)
+@@ -34,6 +64,14 @@ add_executable(gc-dsp-poll-test dsp_poll_run.cpp)
  target_link_libraries(gc-dsp-poll-test PRIVATE gcrt)
  add_test(NAME dsp_poll COMMAND gc-dsp-poll-test)
  
@@ -6399,10 +6631,14 @@ index 5f0d452..7f6e48e 100644
 +target_link_libraries(gc-ax-thread-test PRIVATE gcrt)
 +add_test(NAME ax_thread COMMAND gc-ax-thread-test)
 +
++add_executable(gc-dsp-task-test dsp_task_run.cpp)
++target_link_libraries(gc-dsp-task-test PRIVATE gcrt)
++add_test(NAME dsp_task COMMAND gc-dsp-task-test)
++
  add_executable(gc-ai-dma-test ai_dma_run.cpp)
  target_link_libraries(gc-ai-dma-test PRIVATE gcrt)
  add_test(NAME ai_dma COMMAND gc-ai-dma-test)
-@@ -87,3 +121,6 @@ if(Python3_Interpreter_FOUND)
+@@ -87,3 +125,6 @@ if(Python3_Interpreter_FOUND)
      add_test(NAME compare_runs COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/compare_runs_test.py"
          "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compare_runs.py")
  endif()
@@ -7251,6 +7487,119 @@ index 6390033..f33bcff 100644
      options.draw_rate = 1;
      const std::unique_ptr<gcrt::GxBackend> slow(gcrt::starlet_backend(nullptr, options));
      check(!gcrt::begin_draw_pass() && !gcrt::begin_draw_pass(), "passes wait for the gap");
+diff --git a/tests/dsp_task_run.cpp b/tests/dsp_task_run.cpp
+new file mode 100644
+index 0000000..4928b97
+--- /dev/null
++++ b/tests/dsp_task_run.cpp
+@@ -0,0 +1,107 @@
++// The SDK's tasks take turns on the DSP: AX gives it to the GBA's key exchange, which gives it back when it is done.
++#include "gcrt/devices.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/runtime.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++
++namespace {
++constexpr std::uint32_t kMailTo = 0xCC005000u, kMailFrom = 0xCC005004u, kControl = 0xCC00500Au;
++constexpr std::uint32_t kGba = 0x80110000u, kKey = 0x80230000u, kAxMemory = 0x80240000u;
++constexpr std::uint32_t kImage = 0x80100000u, kList = 0x80200000u, kSettings = 0x80210000u, kBuses = 0x80220000u;
++
++void check(bool ok, const char* what, std::uint32_t got) {
++    if (ok) return;
++    std::printf("FAIL %s: %08x\n", what, got);
++    std::exit(1);
++}
++void to_dsp(std::uint32_t mail) {
++    gcrt::write16(kMailTo, mail >> 16);
++    gcrt::write16(kMailTo + 2, mail & 0xFFFF);
++}
++// 0 when there is none within a second.
++std::uint32_t poll() {
++    const std::uint64_t until = gcrt::now_ns() + 1000000000ull;
++    while (gcrt::now_ns() < until) {
++        const std::uint32_t high = gcrt::read16(kMailFrom);
++        if (high & 0x8000) return high << 16 | gcrt::read16(kMailFrom + 2);
++    }
++    return 0;
++}
++void put(std::uint32_t at, std::initializer_list<unsigned> words) {
++    for (unsigned w : words) {
++        gcrt::write16(at, w);
++        at += 2;
++    }
++}
++void expect(std::uint32_t mail, const char* what) {
++    const std::uint32_t got = poll();
++    check(got == mail, what, got);
++    gcrt::write16(kControl, 0x0880); // acknowledged
++}
++void boot(std::uint32_t image, std::uint32_t bytes) {
++    gcrt::write16(kControl, 0x0800);
++    gcrt::write16(kControl, 0x0801);
++    gcrt::write16(kControl, 0x0800);
++    check(poll() == 0x8071FEED, "the boot ROM greets", 0);
++    for (std::uint32_t mail : {0x80F3A001u, image & 0x3FFFFFFF, 0x80F3C002u, 0u, 0x80F3A002u, bytes, 0x80F3B002u, 0u,
++                               0x80F3D001u, 0x10u})
++        to_dsp(mail);
++    expect(0xDCD10000, "a task greets");
++}
++// __DSP_exec_task's mails.
++void change(std::initializer_list<std::uint32_t> task) {
++    to_dsp(0xCDD10001u);
++    for (std::uint32_t mail : task) to_dsp(mail);
++}
++void key_exchange() {
++    // Colour 1, speed 2, 0xc83c bytes; the answer, as Dolphin's formula has it, goes 32 bytes on.
++    const std::uint32_t words[] = {0xD4C3B2A1u, 1, 2, 0xC83C, (kKey + 32) & 0x3FFFFFFF, 0, 0, 0, 0, 0};
++    for (unsigned n = 0; n < 10; ++n) gcrt::write32(kKey + 4 * n, words[n]);
++    to_dsp(0xABBA0000u);
++    to_dsp(kKey);
++    expect(0xDCD10003, "the key is ready");
++    check(gcrt::read32(kKey + 32) == 0xCED6A6A7, "the key", gcrt::read32(kKey + 32));
++    check(gcrt::read32(kKey + 36) == 0xEAE5D083, "the parameters", gcrt::read32(kKey + 36));
++}
++void list(unsigned n) {
++    for (unsigned bus = 0; bus < 9; ++bus) put(kSettings + 6 * bus, {n, bus, 0});
++    to_dsp(0xBABE0000u | 14);
++    to_dsp(kList);
++    expect(0xDCD10002, "the end of a list");
++    check(gcrt::read32(kBuses) == n << 16, "main left", gcrt::read32(kBuses));
++}
++} // namespace
++
++int main() {
++    if (!gcrt::memory_init()) return 1;
++    gcrt::io_init();
++    gcrt::dsp_init({});
++    // Enough of AX's code for the model to be recognised, and bytes with the hash of the GBA's.
++    put(kImage, {0x0000, 0x16FC, 0xDCD1, 0x16FD, 0x0000, 0x16FB, 0x0001, 0x009F, 0xBABE, 0x16FC, 0xBAAD, 0x2EFD, 0x16CD,
++                 0x0B80, 0x16C9, 0x0000, 0x16CB, 0x00C4});
++    put(kGba, {0x2D02, 0x0703, 0x0503, 0x0704, 0x0700, 0x0000});
++    put(kList, {0x0, kSettings >> 16, kSettings & 0xFFFF, 0x6, kBuses >> 16, kBuses & 0xFFFF, 0xF});
++    boot(kImage, 36);
++    for (unsigned n = 1; n < 20; ++n) {
++        list(n);
++        change({kAxMemory, 0x2000, 0, kGba, 12, 0, 0x10, 0, 0, 0});
++        expect(0xDCD10000, "the key exchange greets");
++        key_exchange();
++        change({0, 0, 0, kImage, 36, 0, 0x30, kAxMemory, 0x2000, 0});
++        expect(0xDCD10001, "AX has its turn again");
++        list(n + 100);
++        to_dsp(0xCDD10000u);
++        expect(0xDCD10001, "AX is ready again");
++    }
++    // On its own, as in a game whose sound has not started. Then the boot ROM waits for the next.
++    boot(kGba, 12);
++    key_exchange();
++    to_dsp(0xCDD10002u);
++    check(poll() == 0x8071FEED, "the boot ROM greets after the last task", 0);
++    std::printf("dsp tasks: ok\n");
++    return 0;
++}
 diff --git a/tests/gather_redirect_run.cpp b/tests/gather_redirect_run.cpp
 new file mode 100644
 index 0000000..6176da6
@@ -8779,6 +9128,48 @@ index 0000000..24cf436
 +    std::printf("second program: %d failures\n", failures);
 +    return failures != 0;
 +}
+diff --git a/tests/si_run.cpp b/tests/si_run.cpp
+index e903619..b5b42a3 100644
+--- a/tests/si_run.cpp
++++ b/tests/si_run.cpp
+@@ -48,6 +48,37 @@ int main() {
+     if (motor != std::vector<std::pair<int, bool>>{{0, true}, {2, true}, {0, false}, {2, false}})
+         std::printf("FAIL motor: %zu changes\n", motor.size()), ++failures;
+ 
++    // A GBA in the second socket: the answer comes after the cable's time, once the device has it.
++    struct Device final : gcrt::SerialDevice {
++        std::vector<std::vector<std::uint8_t>> sent;
++        int asked = 0, late = 2;
++        bool there = true;
++        void send(const std::uint8_t* command, unsigned size) override { sent.emplace_back(command, command + size); }
++        int receive(std::uint8_t* reply) override {
++            if (++asked <= late) return -1;
++            asked = 0;
++            for (int n = 0; n < 5; ++n) reply[n] = static_cast<std::uint8_t>(0x11 * (n + 1));
++            return there ? 5 : 0;
++        }
++    } device;
++    gcrt::si_attach(1, &device);
++    const auto transfer = [] { // as SISync waits
++        gcrt::write32(0xCC006480u, 0x15AABBCCu);
++        gcrt::write32(0xCC006484u, 0xDD000000u);
++        gcrt::write32(0xCC006434u, 0x80000000u | 5u << 16 | 5u << 8 | 1u << 1 | 1u);
++        if (!(gcrt::read32(0xCC006434u) & 1)) return false;
++        while (gcrt::read32(0xCC006434u) & 1) {}
++        return true;
++    };
++    const std::uint64_t began = gcrt::now_ns();
++    bool ok = transfer() && gcrt::now_ns() - began >= 480000;
++    ok &= gcrt::read32(0xCC006480u) == 0x11223344u && gcrt::read32(0xCC006484u) >> 24 == 0x55;
++    ok &= gcrt::read32(0xCC006434u) >> 29 == 4; // done, no error
++    ok &= device.sent == std::vector<std::vector<std::uint8_t>>{{0x15, 0xAA, 0xBB, 0xCC, 0xDD}};
++    device.there = false;
++    ok &= transfer() && gcrt::read32(0xCC006434u) >> 29 == 5 && (gcrt::read32(0xCC006438u) & 0x00080000u);
++    if (!ok) std::printf("FAIL a device in the second socket\n"), ++failures;
++
+     if (failures) return 1;
+     std::printf("si: ok\n");
+     return 0;
 diff --git a/tests/small_pictures_run.cpp b/tests/small_pictures_run.cpp
 new file mode 100644
 index 0000000..def8c67

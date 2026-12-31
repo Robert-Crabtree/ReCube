@@ -16,6 +16,8 @@ ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com
 - Keeps your saves in `saves/gc`, beside BananaOS's other saves.
 - Uses the lower screen for a touch C-stick, a touch Z button and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
+- Has a Game Boy Advance on the lower screen for games that work together with one, such as Animal Crossing's island. It can also run your own
+  games from `roms/gba`, with the saves BananaOS keeps for them.
 - Learns which code a game uses most while you play, and places it together at a later start (one short recompile), so the processor waits less for it.
 - Leaves out pictures by itself, but only where drawing would make a game run in slow motion, and aims to keep 30 a second on the screen
   (frame skip: Auto, Off, or a fixed 1 in 2 to 1 in 6).
@@ -61,7 +63,23 @@ used a sound channel that doesn't exist. The library is told now that it is on t
 graphics. The graphics thread also has a little less work per point and per texture, and the file ReCube saves after a crash needs about
 1 MB of memory instead of up to 100. Not tried on the handheld yet. Every recomp is recompiled once at its next start.
 
+Test 54 brings the Game Boy Advance (see below) and a rumble setting: Off, which is the normal one now, Low or Normal.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
+
+## The Game Boy Advance on the lower screen
+
+A small Game Boy Advance icon in the lower left corner of the lower screen switches between it and the touch C-stick with its Z button. The
+buttons go with it: they play the Game Boy Advance while its picture shows, and the GameCube otherwise. It sits in the second controller
+socket, and Settings > Game Boy Advance turns it on or off for each game (it is on for Animal Crossing).
+
+- **Without a cartridge** it waits for what the GameCube game sends over the cable. For Animal Crossing's island, talk to Kapp'n at the dock.
+- **With a cartridge**: Settings > Game Boy Advance > Cartridge lists your own `.gba` and `.zip` files in `roms/gba`. The game starts when you tap the
+  icon, and uses the same save as in BananaOS (`saves/gba`). Before ReCube changes a save it keeps a copy in `gcbuilder/gba-backups`.
+  "Turn it off and on" restarts it, which some GameCube games ask for.
+
+Checked on a PC with Animal Crossing's own link code: the island goes over, shows, and comes back unchanged. Trading with a cartridge, as Pokémon
+Colosseum does, is built but has not been tried with real games yet. None of it has been tried on the handheld so far.
 
 ## You need your own games
 
@@ -86,5 +104,6 @@ card's `roms/ports`. The CI does the same and publishes a release with every bui
 ## License
 
 [GPLv3](LICENSE). The font is DejaVu ([license](gcbuilder/source/FONT-LICENSE.txt)), and zlib is linked in
-([license](gcbuilder/source/ZLIB-LICENSE.txt)). The graphics driver is [Mesa](https://www.mesa3d.org)'s, mostly MIT, with changes and measurements from
+([license](gcbuilder/source/ZLIB-LICENSE.txt)). The Game Boy Advance is a part of [mGBA](https://mgba.io) 0.10.5 (MPL 2.0), unchanged; see
+[gcbuilder/source/mgba/README.txt](gcbuilder/source/mgba/README.txt). How its cable's key exchange works is known from [Dolphin](https://dolphin-emu.org) (GPLv2 or later). The graphics driver is [Mesa](https://www.mesa3d.org)'s, mostly MIT, with changes and measurements from
 [Pocket Native](https://github.com/whovian64/pocket-native) (MIT); see [gcbuilder/source/driver/README.txt](gcbuilder/source/driver/README.txt).
