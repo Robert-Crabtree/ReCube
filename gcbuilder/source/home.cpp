@@ -88,6 +88,7 @@ public:
             Canvas plain(panel_.width(), panel_.height());
             plain.rect(0, 0, plain.w, plain.h, kLower);
             panel_.show(plain, 0, 0, plain.w, plain.h);
+            panel_.present(plain);
         } else {
             std::printf("Home: no lower screen, %s\n", error.c_str());
         }

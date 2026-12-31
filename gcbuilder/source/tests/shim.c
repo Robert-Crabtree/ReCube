@@ -7,6 +7,8 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <time.h>
 #include <linux/input.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 enum { DRM = 900 };
+static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
 static int panel_fd = -1, touch_fd = -1, keys_fd = -1;
 static const char* at(const char* name) { static char p[2][512]; static int n; n ^= 1; snprintf(p[n], 512, "%s/%s", getenv("SHIM"), name); return p[n]; }
 SDL_bool SDL_GetWindowWMInfo(SDL_Window* w, SDL_SysWMinfo* i) { (void)w; i->subsystem = SDL_SYSWM_KMSDRM; i->info.kmsdrm.drm_fd = DRM; return SDL_TRUE; }
@@ -45,6 +48,23 @@ FILE* fopen64(const char* p, const char* m) {
 }
 FILE* fopen(const char* p, const char* m) { return fopen64(p, m); }
 #define PTR(x) ((uint32_t*)(uintptr_t)(x))
+// The lower panel: its picture buffers lie one after the other in $SHIM/buffers. A flip takes effect at the next refresh, and until
+// then another one is refused. What is on the panel goes to $SHIM/panel; it must not change while it is there.
+static int buffers, on_show = -1, coming = -1;
+static uint64_t buffer_size, due;
+static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000ull + t.tv_nsec / 1000; }
+static void put_on(int n) {
+	static char *was, *is;
+	if (!was) was = calloc(1, buffer_size), is = malloc(buffer_size);
+	if (on_show >= 0 && pread(panel_fd, is, buffer_size, on_show * buffer_size) == (ssize_t)buffer_size && memcmp(is, was, buffer_size))
+		puts("shim: TORN, the picture changed while it was on the panel"), fflush(stdout), abort();
+	if (pread(panel_fd, was, buffer_size, n * buffer_size) < 0) return;
+	int f = open_any(at("panel"), O_RDWR | O_CREAT, 0644);
+	if (pwrite(f, was, buffer_size, 0) < 0) puts("shim: no panel file");
+	close(f); on_show = n; coming = -1;
+}
+static void refresh(void) { if (getenv("SHIM_NO_FLIP")) { static int t; if (++t % 8) return; int n = on_show; on_show = -1; put_on(n); return; } if (coming >= 0 && now_us() >= due) put_on(coming); }
+static void* refreshing(void* x) { for (;;) { usleep(2000); pthread_mutex_lock(&drm_lock); refresh(); pthread_mutex_unlock(&drm_lock); } return x; }
 static int drm(unsigned long r, void* a) {
 	switch (r) {
 	case DRM_IOCTL_MODE_GETRESOURCES: { struct drm_mode_card_res* c = a;
@@ -57,11 +77,18 @@ static int drm(unsigned long r, void* a) {
 		c->count_modes = c->count_encoders = 1; c->connection = 1; c->connector_type = DRM_MODE_CONNECTOR_DSI;
 		c->connector_type_id = c->connector_id - 49; c->encoder_id = c->connector_id == 51 ? 61 : 0; return 0; }
 	case DRM_IOCTL_MODE_GETENCODER: { struct drm_mode_get_encoder* e = a; e->crtc_id = e->encoder_id == 61 ? 70 : 0; e->possible_crtcs = 3; return 0; }
-	case DRM_IOCTL_MODE_CREATE_DUMB: { struct drm_mode_create_dumb* d = a; d->pitch = d->width * 4 + 256; d->size = (uint64_t)d->pitch * d->height; d->handle = 5;
-		panel_fd = open_any(at("panel"), O_RDWR | O_CREAT | O_TRUNC, 0644); return ftruncate(panel_fd, d->size); }
-	case DRM_IOCTL_MODE_ADDFB: ((struct drm_mode_fb_cmd*)a)->fb_id = 9; return 0;
-	case DRM_IOCTL_MODE_MAP_DUMB: ((struct drm_mode_map_dumb*)a)->offset = 0; return 0;
-	case DRM_IOCTL_MODE_SETCRTC: { struct drm_mode_crtc* c = a; printf("shim: SETCRTC crtc %u connector %u fb %u %dx%d\n", c->crtc_id, *PTR(c->set_connectors_ptr), c->fb_id, c->mode.hdisplay, c->mode.vdisplay); return 0; }
+	case DRM_IOCTL_MODE_CREATE_DUMB: { struct drm_mode_create_dumb* d = a; d->pitch = d->width * 4 + 256; d->size = (uint64_t)d->pitch * d->height; d->handle = 5 + buffers++; buffer_size = d->size;
+		if (panel_fd < 0) panel_fd = open_any(at("buffers"), O_RDWR | O_CREAT | O_TRUNC, 0644);
+		return ftruncate(panel_fd, buffers * d->size); }
+	case DRM_IOCTL_MODE_ADDFB: ((struct drm_mode_fb_cmd*)a)->fb_id = ((struct drm_mode_fb_cmd*)a)->handle + 4; return 0;
+	case DRM_IOCTL_MODE_MAP_DUMB: ((struct drm_mode_map_dumb*)a)->offset = (((struct drm_mode_map_dumb*)a)->handle - 5) * buffer_size; return 0;
+	case DRM_IOCTL_MODE_SETCRTC: { struct drm_mode_crtc* c = a; printf("shim: SETCRTC crtc %u connector %u fb %u %dx%d\n", c->crtc_id, *PTR(c->set_connectors_ptr), c->fb_id, c->mode.hdisplay, c->mode.vdisplay); put_on(c->fb_id - 9);
+		pthread_t t; pthread_create(&t, 0, refreshing, 0);
+		return 0; }
+	case DRM_IOCTL_MODE_PAGE_FLIP: { struct drm_mode_crtc_page_flip* f = a;
+		if (getenv("SHIM_NO_FLIP") || f->flags || f->crtc_id != 71 || f->fb_id < 9 || f->fb_id >= 9u + buffers) break;
+		if (coming >= 0) { errno = EBUSY; return -1; }
+		coming = f->fb_id - 9; due = (now_us() / 16667 + 1) * 16667; return 0; }
 	}
 	errno = EINVAL; return -1;
 }
@@ -69,7 +96,7 @@ int ioctl(int fd, unsigned long r, ...) {
 	static int (*real)(int, unsigned long, ...);
 	va_list v; va_start(v, r); void* a = va_arg(v, void*); va_end(v);
 	if (!real) real = dlsym(RTLD_NEXT, "ioctl");
-	if (fd == DRM) return drm(r, a);
+	if (fd == DRM) { pthread_mutex_lock(&drm_lock); int k = drm(r, a), e = errno; pthread_mutex_unlock(&drm_lock); errno = e; return k; }
 	if (fd < 0 || (fd != touch_fd && fd != keys_fd)) return real(fd, r, a);
 	unsigned char* b = a;
 	if (_IOC_NR(r) == 0x20 + EV_KEY && fd == keys_fd) b[BTN_Z / 8] |= 1 << BTN_Z % 8, b[BTN_MODE / 8] |= 1 << BTN_MODE % 8;

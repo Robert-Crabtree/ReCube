@@ -297,6 +297,7 @@ public:
         inputs_.open();
         draw_all();
         for (;;) {
+            panel_.present(canvas_); // all that this round changed
             const bool ticking = menu_open || settings[kFps].value || settings[kTemp].value;
             const bool touched = inputs_.wait(wake, ticking ? 1000 : -1);
             if (std::exchange(inputs_.menu_pressed, false)) set_menu(!menu_open);

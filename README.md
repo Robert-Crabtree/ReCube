@@ -67,6 +67,8 @@ Test 54 brings the Game Boy Advance (see below) and a rumble setting: Off, which
 
 Test 55 shows the Game Boy Advance on the whole lower screen, with its icon see-through on top.
 
+Test 56 removes the tearing on the lower screen: each new picture now appears at once, at the screen's refresh.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen

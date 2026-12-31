@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 int call(int fd, unsigned long request, void* arg) {
@@ -108,9 +109,37 @@ bool Panel::open(int fd, std::string& error) {
             mode = m;
             break;
         }
+    w_ = mode.hdisplay;
+    h_ = mode.vdisplay;
+    buffers_.assign(1, {});
+    if (!make(fd, buffers_[0], error)) return false;
+    drm_mode_crtc set{};
+    set.crtc_id = crtc;
+    set.fb_id = buffers_[0].id;
+    set.set_connectors_ptr = address(&panel.id);
+    set.count_connectors = 1;
+    set.mode = mode;
+    set.mode_valid = 1;
+    if (call(fd, DRM_IOCTL_MODE_SETCRTC, &set)) return fail("cannot switch the lower panel on");
+    fd_ = fd;
+    crtc_ = crtc;
+    std::string why;
+    for (Buffer more; buffers_.size() < 3 && make(fd, more, why); more = {}) buffers_.push_back(more);
+    if (buffers_.size() < 3) {
+        std::printf("Lower screen: one picture buffer only (%s), it can tear\n", why.c_str());
+        buffers_.resize(1);
+    }
+    return true;
+}
+
+bool Panel::make(int fd, Buffer& out, std::string& error) const {
+    const auto fail = [&](const char* what) {
+        error = std::string(what) + ": " + std::strerror(errno);
+        return false;
+    };
     drm_mode_create_dumb buffer{};
-    buffer.width = mode.hdisplay;
-    buffer.height = mode.vdisplay;
+    buffer.width = std::uint32_t(w_);
+    buffer.height = std::uint32_t(h_);
     buffer.bpp = 32;
     if (call(fd, DRM_IOCTL_MODE_CREATE_DUMB, &buffer)) return fail("no picture buffer");
     drm_mode_fb_cmd fb{};
@@ -127,29 +156,54 @@ bool Panel::open(int fd, std::string& error) {
     void* memory = mmap(nullptr, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(map.offset));
     if (memory == MAP_FAILED) return fail("cannot map the picture");
     std::memset(memory, 0, buffer.size);
-    drm_mode_crtc set{};
-    set.crtc_id = crtc;
-    set.fb_id = fb.fb_id;
-    set.set_connectors_ptr = address(&panel.id);
-    set.count_connectors = 1;
-    set.mode = mode;
-    set.mode_valid = 1;
-    if (call(fd, DRM_IOCTL_MODE_SETCRTC, &set)) return fail("cannot switch the lower panel on");
-    w_ = mode.hdisplay;
-    h_ = mode.vdisplay;
-    pitch_ = buffer.pitch;
-    map_ = static_cast<std::uint8_t*>(memory);
+    out = {fb.fb_id, buffer.pitch, static_cast<std::uint8_t*>(memory), 0, 0, 0, 0};
     return true;
 }
 
-// Straight into the picture on show: the changes are small, and a flip would mix with SDL's on the same descriptor.
 void Panel::show(const Canvas& canvas, int x, int y, int w, int h) {
     const int right = std::min({x + w, canvas.w, w_}), bottom = std::min({y + h, canvas.h, h_});
     x = std::max(x, 0);
-    if (x >= right) return;
-    for (y = std::max(y, 0); y < bottom; ++y)
-        std::memcpy(map_ + static_cast<std::size_t>(y) * pitch_ + static_cast<std::size_t>(x) * 4,
-                    &canvas.px[static_cast<std::size_t>(y) * canvas.w + x], static_cast<std::size_t>(right - x) * 4);
+    y = std::max(y, 0);
+    if (x >= right || y >= bottom) return;
+    for (Buffer& b : buffers_) {
+        const bool none = b.left >= b.right;
+        b.left = none ? x : std::min(b.left, x);
+        b.top = none ? y : std::min(b.top, y);
+        b.right = none ? right : std::max(b.right, right);
+        b.bottom = none ? bottom : std::max(b.bottom, bottom);
+    }
+}
+
+void Panel::fill(Buffer& b, const Canvas& canvas) const {
+    for (int y = b.top; y < b.bottom; ++y)
+        std::memcpy(b.map + static_cast<std::size_t>(y) * b.pitch + static_cast<std::size_t>(b.left) * 4,
+                    &canvas.px[static_cast<std::size_t>(y) * canvas.w + b.left], static_cast<std::size_t>(b.right - b.left) * 4);
+    b.left = b.right = 0;
+}
+
+void Panel::present(const Canvas& canvas) {
+    if (buffers_.empty() || buffers_[last_].left >= buffers_[last_].right) return;
+    if (buffers_.size() == 3) {
+        std::size_t next = 0;
+        while (next == last_ || next == before_) ++next;
+        fill(buffers_[next], canvas);
+        // Without an event: SDL reads the events on this descriptor and takes each for one of its own. The kernel refuses a flip while
+        // the one before it waits for the refresh, so that an accepted flip also says that `before_` is off the panel.
+        drm_mode_crtc_page_flip flip{};
+        flip.crtc_id = crtc_;
+        flip.fb_id = buffers_[next].id;
+        for (int tries = 0; tries < 50; ++tries) {
+            if (!call(fd_, DRM_IOCTL_MODE_PAGE_FLIP, &flip)) {
+                before_ = std::exchange(last_, next);
+                return;
+            }
+            if (errno != EBUSY) break;
+            usleep(2000);
+        }
+        if (!std::exchange(complained_, true))
+            std::printf("Lower screen: no change of pictures (%s), it can tear\n", std::strerror(errno));
+    }
+    fill(buffers_[last_], canvas); // into the picture on show
 }
 
 namespace {
