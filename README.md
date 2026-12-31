@@ -42,6 +42,8 @@ Tests 45 and 46 broke several games: Animal Crossing, The Simpsons: Hit & Run an
 Test 48 is speed work for every game, with the same pictures: far fewer buffers handed to the graphics driver twice, fewer wake-ups between the threads, and smaller tables. How much it brings on the handheld is not measured yet.
 
 Test 49 goes on with that. ReCube no longer copies about 340 KB of the game's memory for every picture in games such as Double Dash, the processor's cores stay out of their deep sleep while a game plays, the drawing threads come before less urgent work, and the program is optimised as a whole. Not measured on the handheld yet either.
+
+Test 50 is for The Sims: Bustin' Out, which closed right after its start (not yet confirmed).
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games

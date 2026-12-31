@@ -762,10 +762,18 @@ index 6af3a75..9588fd0 100644
  uint32_t gcbe_flags(const gcbe_program* p) { return p->flags; }
  void gcbe_dol_sha1(const gcbe_program* p, uint8_t out[20]) { std::memcpy(out, p->dol_sha1, 20); }
 diff --git a/backend/modules.cpp b/backend/modules.cpp
-index 6175182..e1aa72e 100644
+index 6175182..8f4a46e 100644
 --- a/backend/modules.cpp
 +++ b/backend/modules.cpp
-@@ -15,6 +15,7 @@
+@@ -6,6 +6,7 @@
+ #include "gcbe/loader.h"
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
++#include "ppc.hpp"
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -15,6 +16,7 @@
  #include <map>
  #include <set>
  #include <sys/stat.h>
@@ -773,7 +781,7 @@ index 6175182..e1aa72e 100644
  
  namespace gcbe {
  
-@@ -303,13 +304,94 @@ void sync() {
+@@ -303,13 +305,97 @@ void sync() {
      }
  }
  
@@ -843,7 +851,10 @@ index 6175182..e1aa72e 100644
 +    if (address & 3) return 0;
 +    std::uint32_t furthest = address; // that a branch inside goes to
 +    for (std::uint32_t at = address, op; at - address < kLongest; at += 4) {
-+        if (!read32(guest, at, op) || op >> 26 == 0) return 0; // no such instruction
++        if (!read32(guest, at, op)) return 0;
++        std::uint32_t before = 0;
++        if (op >> 26 == 0 && !(at > address && read32(guest, at - 4, before) && gcr::is_stop(before, op)))
++            return 0; // no such instruction
 +        const std::uint32_t kind = op >> 26;
 +        bool leaves = op == 0x4E800020u || op == 0x4E800420u; // blr, bctr
 +        if (kind == 16 && !(op & 2)) {
@@ -2707,7 +2718,7 @@ index cf62feb..2373ad4 100644
          fsimd(5);
          fsimd(16);
 diff --git a/recompiler/discover.cpp b/recompiler/discover.cpp
-index e81ce19..9da89f3 100644
+index e81ce19..34bdd84 100644
 --- a/recompiler/discover.cpp
 +++ b/recompiler/discover.cpp
 @@ -147,7 +147,7 @@ Discovery::Discovery(const Image& image) : image_(image) {
@@ -2719,6 +2730,14 @@ index e81ce19..9da89f3 100644
          for (std::uint32_t a = s.address; a + 4 <= s.address + s.size; a += 4) {
              std::uint32_t v = image.read32(a);
              if (!(v & 3) && image.in_text(v)) pointers_.push_back({a, v});
+@@ -265,6 +265,7 @@ void Discovery::walk(std::uint32_t pc, Regs r) {
+         cur_.end = std::max(cur_.end, pc + 4);
+         Insn i{word(pc)};
+         Op op = decode(i);
++        if (pc > start_ && is_stop(word(pc - 4), i.w)) return;
+         if (i.w == 0 || op == Op::invalid) {
+             cur_.valid = false;
+             return;
 diff --git a/recompiler/emit.cpp b/recompiler/emit.cpp
 index 581237a..aa21d63 100644
 --- a/recompiler/emit.cpp
@@ -3195,6 +3214,23 @@ index c7f5451..092f4a9 100644
      for (const auto& nat : natives()) {
          if (nat.support || nat.hook || nat.entry || nat.length != n || !native_at(image, start, nat)) continue;
          bool callees = true;
+diff --git a/recompiler/ppc.hpp b/recompiler/ppc.hpp
+index 4873bee..7a4d080 100644
+--- a/recompiler/ppc.hpp
++++ b/recompiler/ppc.hpp
+@@ -89,6 +89,12 @@ struct Insn {
+ 
+ Op decode(Insn);
+ 
++// A word that is no instruction, put behind a branch that skips it: the game stops itself there when a check fails (The
++// Sims Bustin' Out: ".long 2"). It is part of its function.
++inline bool is_stop(std::uint32_t before, std::uint32_t w) {
++    return w != 0 && w >> 26 == 0 && (before & 0xFC00FFFFu) == 0x40000008u && (before & 0x02800000u) != 0x02800000u;
++}
++
+ // MASK(mb, me) in IBM bit numbering (bit 0 is the most significant).
+ inline std::uint32_t rotate_mask(std::uint32_t mb, std::uint32_t me) {
+     std::uint32_t begin = 0xFFFFFFFFu >> mb;
 diff --git a/recompiler/program.cpp b/recompiler/program.cpp
 index e002b35..64ff184 100644
 --- a/recompiler/program.cpp
@@ -6715,6 +6751,50 @@ index 0000000..6574f59
 +    std::printf("%u failures\n", failures);
 +    return failures != 0;
 +}
+diff --git a/tests/discover_run.cpp b/tests/discover_run.cpp
+index 0b90606..b1a800d 100644
+--- a/tests/discover_run.cpp
++++ b/tests/discover_run.cpp
+@@ -169,9 +169,39 @@ bool check_rel() {
+     return true;
+ }
+ 
++// Only a data word points at P, and P holds a word that is no instruction behind a branch that skips it. The same word
++// without such a branch, in Q, shows data.
++bool check_stop() {
++    Asm a;
++    a.label("E");
++    a.op(blr);
++    a.label("P");
++    a.op(cmpwi(0, 3, 0));
++    a.bc(12, 2, "P_fine");
++    a.op(2);
++    a.label("P_fine");
++    a.op(li(3, 1));
++    a.op(blr);
++    a.label("Q");
++    a.op(cmpwi(0, 3, 0));
++    a.op(2);
++    a.op(li(3, 1));
++    a.op(blr);
++    a.label("end");
++    a.resolve();
++    dolw::Bytes data(8);
++    put32(data, 0, a.at("P"));
++    put32(data, 4, a.at("Q"));
++    gcr::Image image;
++    std::string error;
++    if (!image.load_dol_bytes(dolw::image(kText, a.code, kData, data), error)) return false;
++    return check_found(a, gcr::discover_functions(image), {{"E", "P"}, {"P", "Q"}}, "a stop in a function");
++}
++
+ } // namespace
+ 
+ int main() {
++    if (!check_stop()) return 1;
+     Asm a;
+     const W stwu = d(37, 1, 1, -16), pop = addi(1, 1, 16);
+     a.label("E");
 diff --git a/tests/display_parts_run.cpp b/tests/display_parts_run.cpp
 new file mode 100644
 index 0000000..726dd05
@@ -7859,10 +7939,10 @@ index 0000000..eb14743
 +}
 diff --git a/tests/loaded_code_run.cpp b/tests/loaded_code_run.cpp
 new file mode 100644
-index 0000000..6dd3e2a
+index 0000000..8cecc7a
 --- /dev/null
 +++ b/tests/loaded_code_run.cpp
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,89 @@
 +// A game that loads small routines as data and calls them, and puts others in their place later (Rogue Leader).
 +// Usage: gc-loaded-code WORK_PREFIX
 +#include "a64_translate.hpp"
@@ -7940,6 +8020,12 @@ index 0000000..6dd3e2a
 +        put(place, first);
 +        check(call(place, 5) == 140, "the first one again");
 +    }
++    // Stops itself with a word that is no instruction unless r3 is 0 (The Sims Bustin' Out).
++    put(0x80600000u, {0x2C030000u, 0x41820008u, 0x00000002u, 0x38600007u, kBlr});
++    check(gcbe::loaded_function_end(bytes, 0x80600000u) == 0x80600014u, "a routine with a stop in it");
++    check(call(0x80600000u, 0) == 7, "runs past the stop");
++    put(0x80600100u, {0x2C030000u, 0x00000002u, 0x38600007u, kBlr});
++    check(gcbe::loaded_function_end(bytes, 0x80600100u) == 0, "such a word without a branch over it is data");
 +    gcrt::write32(0x80700000u, 0);
 +    check(gcbe::loaded_function_end(bytes, 0x80700000u) == 0 && gcbe::loaded_function_end(bytes, 0x80700002u) == 0,
 +          "zeros are no code");
