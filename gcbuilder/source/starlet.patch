@@ -237,7 +237,7 @@ index 894fe25..867720f 100644
  
  } // namespace starlet::gx
 diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
-index f6f9c2c..2fbddf4 100644
+index f6f9c2c..679f445 100644
 --- a/include/starlet/gx/gles/direct.hpp
 +++ b/include/starlet/gx/gles/direct.hpp
 @@ -12,6 +12,7 @@
@@ -297,10 +297,38 @@ index f6f9c2c..2fbddf4 100644
      std::size_t texture_bytes = 0, textures = 0, programs = 0;
      std::uint64_t program_link_us = 0;
      // While the program builder compiled their program.
-@@ -224,6 +239,10 @@ public:
+@@ -162,6 +177,7 @@ struct GlesDirectStats {
+     std::uint64_t zero_alpha_draws = 0;
+     std::uint64_t vertex_fog_draws = 0;
+     std::uint64_t strip_tiles = 0;
++    std::uint64_t frame_tiles = 0;
+     std::uint64_t texture_lookups = 0;
+     GlesProgramCacheStats program_cache;
+ };
+@@ -186,6 +202,7 @@ public:
+     struct TilePlace {
+         unsigned framebuffer = 0;
+         int column = 0;
++        int row = 0;
+     };
+     struct Target {
+         unsigned framebuffer = 0; // GLuint of the EFB.
+@@ -208,6 +225,9 @@ public:
+         std::function<void(bool strip)> before_draws;
+         // GL thread: the target for strip tiles, and this one's column.
+         std::function<TilePlace(const StripTile&)> strip_tile;
++        // GL thread: the target and place for a segment drawn only inside a rectangle of the frame that is cleared so
++        // far and that the next copy copies and clears. Without a framebuffer it is drawn into the EFB.
++        std::function<TilePlace(const RasterRect&, bool rgba6)> frame_tile;
+         // GL thread, before a resident copy's texture is used: renders the copy if it still waits.
+         std::function<void(unsigned texture)> settle_copy;
+         // Any thread: none for unknown words.
+@@ -224,6 +244,12 @@ public:
      unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex,
                             const std::string& fragment);
      void flush();
++    // As flush(), before a copy that also clears what it copies: the draws may go to another target (Target::frame_tile).
++    void flush_before(const TextureCopy&);
 +    // Whether the draws since the last flush leave what the copy reads and clears alone, so it can run before them.
 +    bool leaves(const TextureCopy&);
 +    // Submits what the next copy needs, not the draws.
@@ -308,7 +336,7 @@ index f6f9c2c..2fbddf4 100644
      // As flush(), but the recorded draws are not rendered. Their textures, programs and geometry still reach the GL
      // side.
      void discard_draws();
-@@ -256,6 +275,9 @@ public:
+@@ -256,6 +282,9 @@ public:
      // Before a host transfer writes the range: resident copies there are dropped; partly covered ones keep their other
      // bytes.
      void before_write(const void* data, std::size_t size);
@@ -341,6 +369,60 @@ index 2c82874..3253b91 100644
      // Any thread: whether resident copies may hold bytes of the range. If not, the calls above change nothing.
      bool resident_in(const void* data, std::size_t bytes) const;
      // With the direct path active, a retrace showing the same XFB and extent as the last presentation returns false
+diff --git a/include/starlet/gx/indirect.hpp b/include/starlet/gx/indirect.hpp
+index 6997bc4..c46bc88 100644
+--- a/include/starlet/gx/indirect.hpp
++++ b/include/starlet/gx/indirect.hpp
+@@ -8,11 +8,15 @@ struct IndirectLookup {
+     std::uint8_t map = 0, coordinate = 0, shift_s = 0, shift_t = 0;
+ };
+ struct IndirectStage {
+-    std::uint8_t lookup = 0, matrix = 0, bias = 0; // matrix 0: no offset; 1..3: a static matrix.
++    // matrix 0: no offset; 1..3: a static matrix; 5..7 and 9..11: the coordinate times the sample's S or T, scaled by
++    // the exponent of matrix 1..3.
++    std::uint8_t lookup = 0, matrix = 0, bias = 0;
+     // 0 none, 1..5 modulo 256..16 texels, 6 zero.
+     std::uint8_t wrap_s = 0, wrap_t = 0;
+     std::uint8_t format = 0;         // 0 all 8 bits, 1..3 the low 5, 4 or 3 with a bias of 1.
+     std::uint8_t lod_unmodified = 0; // 1: LOD from the coordinate before wrapping and offset.
++    std::uint8_t previous = 0;       // 1: adds the previous stage's coordinate.
++    std::uint8_t chained = 0;        // 1: a later stage adds this one's coordinate. The stage might sample nothing.
+ };
+ struct IndirectMatrix {
+     std::array<std::array<std::int32_t, 4>, 2> rows{}; // Three signed 11-bit coefficients and the exponent.
+@@ -29,7 +33,7 @@ struct IndirectCapture {
+     std::shared_ptr<const IndirectSnapshot> snapshot;
+     explicit operator bool() const { return static_cast<bool>(status); }
+ };
+-// Feedback, bump alpha and dynamic matrices are errors.
++// Bump alpha has no effect: capture_tev refuses stages that would read it.
+ IndirectCapture capture_indirect(const State&, const TevPipeline&);
+ 
+ // S17.7; the hardware's exact rounding is unknown.
+@@ -39,7 +43,22 @@ std::array<std::int32_t, 2> evaluate_indirect_offset(const IndirectMatrix&, TevC
+ std::string indirect_sample_glsl(const IndirectStage&, const std::string& sample);
+ std::string indirect_bias_glsl(const IndirectStage&);
+ const char* indirect_offset_glsl();
+-inline bool indirect_coordinate(const IndirectStage& s) { return s.matrix || s.wrap_s || s.wrap_t; }
++// GLSL of the stage's offset in S17.7. base is its coordinate before wrapping.
++std::string indirect_offset_call(const IndirectStage&, const std::string& sample, const std::string& base);
++inline bool indirect_coordinate(const IndirectStage& s) {
++    return s.matrix || s.wrap_s || s.wrap_t || s.previous || s.chained;
++}
++// False if the stage's own coordinate has no influence on its offset or, with both lanes wrapped to zero, its result.
++inline bool indirect_base(const IndirectStage& s) { return s.matrix > 3 || s.wrap_s != 6 || s.wrap_t != 6; }
++// The stage reads its texture coordinate, to sample a texture or for a later stage.
++inline bool indirect_reads_coordinate(const TevPipeline& tev, const IndirectSnapshot& snapshot, unsigned stage) {
++    return tev_stage_samples(tev, stage) || (snapshot.stages[stage].chained && indirect_base(snapshot.stages[stage]));
++}
++inline bool indirect_chain(const IndirectSnapshot& snapshot) {
++    for (const auto& s : snapshot.stages)
++        if (s.previous) return true;
++    return false;
++}
+ inline bool indirect_coordinates(const IndirectSnapshot& snapshot) {
+     for (const auto& s : snapshot.stages)
+         if (indirect_coordinate(s)) return true;
 diff --git a/include/starlet/gx/raster.hpp b/include/starlet/gx/raster.hpp
 index e362474..a3cfaec 100644
 --- a/include/starlet/gx/raster.hpp
@@ -1464,7 +1546,7 @@ index 789c58c..3c92621 100644
          } else if (status_ && draw.vertex_count) {
              const auto matrix_bytes = static_cast<std::size_t>(
 diff --git a/src/gx/direct.cpp b/src/gx/direct.cpp
-index 777d9e9..5994346 100644
+index 777d9e9..d7155ac 100644
 --- a/src/gx/direct.cpp
 +++ b/src/gx/direct.cpp
 @@ -66,9 +66,10 @@ std::uint8_t affine_coordinates(const State& state, const TransformPipeline& p)
@@ -1496,6 +1578,15 @@ index 777d9e9..5994346 100644
      bp(0xf1, ((fog & 7u) << 21) | (((fog >> 3) & 1u) << 20));
      bp(0xe8, ((fog >> 4) & 1u) << 10);
      // Any out-of-range value sets the same wide flag.
+@@ -251,7 +253,7 @@ auto fields(const TevStage& s) {
+ }
+ auto fields(const IndirectLookup& l) { return std::tie(l.map, l.coordinate, l.shift_s, l.shift_t); }
+ auto fields(const IndirectStage& s) {
+-    return std::tie(s.lookup, s.matrix, s.bias, s.wrap_s, s.wrap_t, s.format, s.lod_unmodified);
++    return std::tie(s.lookup, s.matrix, s.bias, s.wrap_s, s.wrap_t, s.format, s.lod_unmodified, s.previous, s.chained);
+ }
+ template <class T, std::size_t N>
+ bool same(const std::array<T, N>& a, const std::array<T, N>& b, std::size_t count = N) {
 @@ -261,7 +263,7 @@ bool same(const std::array<T, N>& a, const std::array<T, N>& b, std::size_t coun
  auto fields(const TransformPipeline& t) {
      return std::tie(t.color_count, t.texgen_count, t.computed_colors, t.raster_colors, t.normal_components,
@@ -1505,7 +1596,23 @@ index 777d9e9..5994346 100644
  }
  auto fields(const TevPipeline& t) {
      return std::tie(t.stage_count, t.alpha_compare, t.alpha_logic, t.z_texture_op, t.z_texture_type,
-@@ -397,8 +399,7 @@ DrawStatus plan_direct_raster(const State& state, const DirectProgram& program,
+@@ -310,12 +312,11 @@ DirectProgramResult plan_direct_program(const State& state, const VertexLayout&
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~p->transform.computed_colors)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable raster color");
+-        if (!tev_stage_samples(p->tev, i)) continue;
+-        if (stage.texture_coord >= p->transform.texgen_count)
++        if (indirect_reads_coordinate(p->tev, p->indirect, i) && stage.texture_coord >= p->transform.texgen_count)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable texture coordinate");
+-        direct_maps |= 1u << stage.texture_map;
++        if (tev_stage_samples(p->tev, i)) direct_maps |= 1u << stage.texture_map;
+         const auto& s = p->indirect.stages[i];
+-        if (s.matrix > 3 || s.lookup > 3 || s.bias > 7 || s.wrap_s > 6 || s.wrap_t > 6 ||
++        if (s.matrix > 11 || (s.matrix && !(s.matrix & 3)) || s.lookup > 3 || s.bias > 7 || s.wrap_s > 6 || s.wrap_t > 6 ||
+             (s.matrix && !(p->indirect.lookup_mask & (1u << s.lookup))))
+             return fail(DrawError::unsupported_state, "invalid captured indirect stage");
+     }
+@@ -397,8 +398,7 @@ DrawStatus plan_direct_raster(const State& state, const DirectProgram& program,
      out.raster = plan.plan;
      if (out.raster.early_depth != program.early_depth)
          return reject(DrawError::unsupported_state, "early depth differs from program");
@@ -1515,6 +1622,24 @@ index 777d9e9..5994346 100644
          return reject(DrawError::unsupported_state, "fog differs from program");
      if (program.fast) {
          out.pixel_controls = {};
+@@ -449,10 +449,15 @@ DrawStatus plan_direct_textures(const State& state, const DirectProgram& program
+     };
+     for (unsigned i = 0; i < program.tev.stage_count; ++i) {
+         const auto& stage = program.tev.stages[i];
+-        if (!tev_stage_samples(program.tev, i)) continue;
++        if (!indirect_reads_coordinate(program.tev, program.indirect, i)) continue;
+         if (const auto error = check_scale(stage.texture_coord)) return reject(DrawError::unsupported_state, error);
+-        const auto& d = out.textures[stage.texture_map];
+         const auto scale = coordinate_scale(stage.texture_coord);
++        if (!tev_stage_samples(program.tev, i)) {
++            out.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++            out.image_size[i] = {{1, 1}};
++            continue;
++        }
++        const auto& d = out.textures[stage.texture_map];
+         // The register's size even with a TextureExtent: coordinates stay normalized to the whole texture.
+         const auto image = d.bp_words[2];
+         out.coordinate_scale[i] = {
 diff --git a/src/gx/display_copy.cpp b/src/gx/display_copy.cpp
 index 48d6728..e001923 100644
 --- a/src/gx/display_copy.cpp
@@ -1560,11 +1685,138 @@ index 48d6728..e001923 100644
          f.bytes.size < (std::size_t(f.height) - 1) * f.stride + std::size_t(f.width) * 2)
          throw std::invalid_argument("invalid native YUYV framebuffer view");
  }
+diff --git a/src/gx/draw.cpp b/src/gx/draw.cpp
+index 4229e9e..dd734bb 100644
+--- a/src/gx/draw.cpp
++++ b/src/gx/draw.cpp
+@@ -227,9 +227,10 @@ DrawCapture capture_draw(const State& state, const Draw& draw, MemoryReader& mem
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~transform.snapshot->pipeline.computed_colors)
+             return failure(DrawError::missing_input, "TEV consumes an unavailable raster color");
+-        if (!tev_stage_samples(tev.material->pipeline, i)) continue;
++        if (!indirect_reads_coordinate(tev.material->pipeline, *packet->indirect, i)) continue;
+         if (stage.texture_coord >= transform.snapshot->pipeline.texgen_count)
+             return failure(DrawError::missing_input, "TEV consumes an unavailable texture coordinate");
++        if (!tev_stage_samples(tev.material->pipeline, i)) continue;
+         const auto status = capture_map(stage.texture_map);
+         if (!status) return failure(status.error, status.message);
+     }
+@@ -317,24 +318,33 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~packet.transform->pipeline.computed_colors)
+             return reject("TEV raster input is absent from the transform");
+-        if (!tev_stage_samples(packet.tev->pipeline, i)) continue;
++        const auto& indirect = packet.indirect->stages[i];
++        if ((indirect.matrix && !(indirect.matrix & 3)) || indirect.matrix > 11 || indirect.lookup > 3 ||
++            indirect.bias > 7 || (indirect.matrix && !(packet.indirect->lookup_mask & (1u << indirect.lookup))))
++            return reject("invalid captured indirect stage");
++        if (!tev_stage_samples(packet.tev->pipeline, i)) {
++            if (!indirect_reads_coordinate(packet.tev->pipeline, *packet.indirect, i)) continue;
++            const auto& scale = packet.raster->coordinates[stage.texture_coord];
++            if ((scale.words[0] | scale.words[1]) & 0x20000)
++                return reject("GX cylindrical coordinate wrapping is not implemented");
++            p.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++            p.image_size[i] = {{1, 1}};
++            continue;
++        }
+         const auto error = sampling(stage.texture_map, stage.texture_coord);
+         if (!error.empty()) return reject(error);
+         const auto& desc = packet.textures[stage.texture_map]->descriptor();
+         const auto& scale = packet.raster->coordinates[stage.texture_coord];
+         p.coordinate_scale[i] = {{float(scale.s) / desc.width, float(scale.t) / desc.height}};
+         p.image_size[i] = {{float(desc.width), float(desc.height)}};
+-        const auto& indirect = packet.indirect->stages[i];
+-        if (indirect.matrix > 3 || indirect.lookup > 3 || indirect.bias > 7 ||
+-            (indirect.matrix && !(packet.indirect->lookup_mask & (1u << indirect.lookup))))
+-            return reject("invalid captured indirect stage");
+     }
+     p.key.push_back(packet.indirect->lookup_mask);
+     for (unsigned i = 0; i < packet.tev->pipeline.stage_count; ++i) {
+         const auto& stage = packet.indirect->stages[i];
+         p.key.insert(p.key.end(),
+                      {stage.matrix, stage.lookup,
+-                      static_cast<std::uint8_t>(stage.bias | stage.format << 3 | stage.lod_unmodified << 5),
++                      static_cast<std::uint8_t>(stage.bias | stage.format << 3 | stage.lod_unmodified << 5 |
++                                                stage.previous << 6 | stage.chained << 7),
+                       static_cast<std::uint8_t>(stage.wrap_s | stage.wrap_t << 3)});
+     }
+     if (packet.indirect->lookup_mask & ~15u) return reject("invalid indirect lookup mask");
+@@ -463,7 +473,8 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+              << "in vec4 gx_color0;\nin vec4 gx_color1;\n";
+     std::uint8_t coordinates = 0;
+     for (unsigned i = 0; i < tev_pipeline.stage_count; ++i)
+-        if (tev_stage_samples(tev_pipeline, i)) coordinates |= 1u << tev_pipeline.stages[i].texture_coord;
++        if (indirect_reads_coordinate(tev_pipeline, indirect, i))
++            coordinates |= 1u << tev_pipeline.stages[i].texture_coord;
+     for (unsigned i = 0; i < 4; ++i)
+         if (indirect.lookup_mask & (1u << i)) coordinates |= 1u << indirect.lookups[i].coordinate;
+     for (unsigned i = 0; i < 8; ++i)
+@@ -509,21 +520,27 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+                                                           std::to_string(i) + "].zw")
+                      << ");\n";
+         }
++    if (indirect_chain(indirect)) fragment << "    ivec2 gxPrevious=ivec2(0);\n";
+     for (unsigned i = 0; i < tev_pipeline.stage_count; ++i) {
+         const auto& stage = tev_pipeline.stages[i];
+-        if (!tev_stage_samples(tev_pipeline, i)) continue;
+         const auto& stage_indirect = indirect.stages[i];
++        const bool samples = tev_stage_samples(tev_pipeline, i);
++        if (!samples && !stage_indirect.chained) continue;
+         if (indirect_coordinate(stage_indirect)) {
+-            fragment << "    ivec2 base" << i << "=ivec2((gx_tex" << unsigned(stage.texture_coord) << ".xy/gx_tex"
+-                     << unsigned(stage.texture_coord) << ".z)*uGxCoordinateScale[" << i << "]*uGxImageSize[" << i
+-                     << "]*128.0);\n";
+-            if (stage_indirect.matrix)
+-                fragment << "    ivec2 offset" << i << "=gxIndirectOffset("
+-                         << indirect_sample_glsl(stage_indirect,
+-                                                 "indirectSample" + std::to_string(unsigned(stage_indirect.lookup)))
+-                         << ",uGxIndirectRows[" << (stage_indirect.matrix - 1) * 2 << "],uGxIndirectRows["
+-                         << (stage_indirect.matrix - 1) * 2 + 1 << "]," << indirect_bias_glsl(stage_indirect) << ");\n";
+-            else fragment << "    ivec2 offset" << i << "=ivec2(0);\n";
++            const auto base = "base" + std::to_string(i);
++            if (indirect_base(stage_indirect))
++                fragment << "    ivec2 " << base << "=ivec2((gx_tex" << unsigned(stage.texture_coord) << ".xy/gx_tex"
++                         << unsigned(stage.texture_coord) << ".z)*uGxCoordinateScale[" << i << "]*uGxImageSize[" << i
++                         << "]*128.0);\n";
++            fragment << "    ivec2 offset" << i << "="
++                     << indirect_offset_call(stage_indirect,
++                                             "indirectSample" + std::to_string(unsigned(stage_indirect.lookup)), base)
++                     << ";\n"
++                     << "    ivec2 fixed" << i << "=(" << indirect_wrap_glsl(stage_indirect, base) << "+offset" << i
++                     << (stage_indirect.previous ? "+gxPrevious" : "") << ")&ivec2(0xffffff);\n"
++                     << "    fixed" << i << "=(fixed" << i << "&ivec2(0x7fffff))-(fixed" << i << "&ivec2(0x800000));\n";
++            if (stage_indirect.chained) fragment << "    gxPrevious=fixed" << i << ";\n";
++            if (!samples) continue;
+             const auto uv = "vec2(fixed" + std::to_string(i) + ")/(128.0*uGxImageSize[" + std::to_string(i) + "])";
+             auto sampled = sample_expression(stage.texture_map, uv);
+             if (stage_indirect.lod_unmodified) {
+@@ -538,10 +555,7 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+                               : "textureGrad(uGxTexture" + map + "," + uv + ",dFdx(" + unmodified + "),dFdy(" +
+                                     unmodified + "))";
+             }
+-            fragment << "    ivec2 fixed" << i << "=(" << indirect_wrap_glsl(stage_indirect, "base" + std::to_string(i))
+-                     << "+offset" << i << ")&ivec2(0xffffff);\n"
+-                     << "    fixed" << i << "=(fixed" << i << "&ivec2(0x7fffff))-(fixed" << i << "&ivec2(0x800000));\n"
+-                     << "    samples[" << i << "]=gxQuantize(" << sampled << ");\n";
++            fragment << "    samples[" << i << "]=gxQuantize(" << sampled << ");\n";
+         } else {
+             fragment << "    samples[" << i << "]=gxQuantize("
+                      << sample_expression(stage.texture_map, "(gx_tex" + std::to_string(stage.texture_coord) +
 diff --git a/src/gx/fast_shader.cpp b/src/gx/fast_shader.cpp
-index f99a43f..a639b0b 100644
+index f99a43f..c64fc7c 100644
 --- a/src/gx/fast_shader.cpp
 +++ b/src/gx/fast_shader.cpp
-@@ -140,6 +140,50 @@ std::optional<unsigned> alpha_test_minimum(const TevPipeline& tev, const std::ar
+@@ -86,6 +86,9 @@ ivec2 gxIndirectOffset(ivec4 texel, ivec4 rowS, ivec4 rowT, ivec3 bias) {
+     ivec2 dots = ivec2(rowS.x*v.x + rowS.y*v.y + rowS.z*v.z, rowT.x*v.x + rowT.y*v.y + rowT.z*v.z);
+     return (dots >> rowS.w) * rowT.w;
+ }
++ivec2 gxIndirectScaled(ivec2 base, int value, ivec4 rowS, ivec4 rowT) {
++    return ((base*value) >> (rowS.w + 5)) * rowT.w;
++}
+ )";
+ }
+ 
+@@ -140,6 +143,50 @@ std::optional<unsigned> alpha_test_minimum(const TevPipeline& tev, const std::ar
      return {};
  }
  
@@ -1615,6 +1867,65 @@ index f99a43f..a639b0b 100644
  std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot& indirect, std::uint8_t maps,
                                   bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
                                   std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
+@@ -151,7 +198,7 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+       << "in mediump vec4 gx_color0;\nin mediump vec4 gx_color1;\n";
+     std::uint8_t coordinates = 0;
+     for (unsigned i = 0; i < tev.stage_count; ++i)
+-        if (tev_stage_samples(tev, i)) coordinates |= 1u << tev.stages[i].texture_coord;
++        if (indirect_reads_coordinate(tev, indirect, i)) coordinates |= 1u << tev.stages[i].texture_coord;
+     for (unsigned i = 0; i < 4; ++i)
+         if (indirect.lookup_mask & (1u << i)) coordinates |= 1u << indirect.lookups[i].coordinate;
+     for (unsigned i = 0; i < 8; ++i)
+@@ -213,6 +260,20 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+         f << "    vec4 r" << i << "="
+           << (batched ? "gx_register" + std::to_string(i) : "uGxTevRegisters[" + std::to_string(i) + "]") << ";\n";
+     f << "    vec4 l0,l1,l2,l3;\n";
++    const bool chain = indirect_chain(indirect);
++    if (chain) f << "    ivec2 gxPrevious=ivec2(0);\n";
++    const auto fixed_uv = [&](unsigned i) {
++        const auto& s = indirect.stages[i];
++        const auto n = std::to_string(i);
++        if (indirect_base(s))
++            f << "        ivec2 base=ivec2(" << uv_of(tev.stages[i].texture_coord) << "*uGxCoordinateScale[" << n
++              << "]*uGxImageSize[" << n << "]*128.0);\n";
++        f << "        ivec2 offset="
++          << indirect_offset_call(s, "indirectSample" + std::to_string(unsigned(s.lookup)), "base") << ";\n"
++          << "        ivec2 fixedUV=((" << indirect_wrap_glsl(s, "base") << "+offset" << (s.previous ? "+gxPrevious" : "")
++          << ")<<8)>>8;\n";
++        if (s.chained) f << "        gxPrevious=fixedUV;\n";
++    };
+     std::array<bool, 4> low_current{};
+     // Known to hold 0..1.
+     std::array<bool, 4> unit_color{}, unit_alpha{};
+@@ -230,15 +291,7 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+             const auto& s = indirect.stages[i];
+             std::string uv;
+             if (indirect_coordinate(s)) {
+-                f << "        ivec2 base=ivec2(" << uv_of(stage.texture_coord) << "*uGxCoordinateScale[" << i
+-                  << "]*uGxImageSize[" << i << "]*128.0);\n";
+-                if (s.matrix)
+-                    f << "        ivec2 offset=gxIndirectOffset("
+-                      << indirect_sample_glsl(s, "indirectSample" + std::to_string(unsigned(s.lookup)))
+-                      << ",uGxIndirectRows[" << (s.matrix - 1) * 2 << "],uGxIndirectRows[" << (s.matrix - 1) * 2 + 1
+-                      << "]," << indirect_bias_glsl(s) << ");\n";
+-                else f << "        ivec2 offset=ivec2(0);\n";
+-                f << "        ivec2 fixedUV=((" << indirect_wrap_glsl(s, "base") << "+offset)<<8)>>8;\n";
++                fixed_uv(i);
+                 uv = "vec2(fixedUV)/(128.0*uGxImageSize[" + std::to_string(i) + "])";
+             } else uv = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
+             auto sampled = sample(stage.texture_map, uv);
+@@ -252,8 +305,10 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+             }
+             if (z_lookup) f << "        gxZLookup=ivec4(" << sampled << "*255.0+0.5);\n        vec4 tex=vec4(0.0);\n";
+             else f << "        vec4 tex=" << sampled << "." << swizzle(stage.texture_swap) << ";\n";
+-        } else
++        } else {
++            if (indirect_coordinate(indirect.stages[i])) fixed_uv(i);
+             f << "        vec4 tex=vec4(" << (use.constant_texture && tev.disabled_texture ? "1.0" : "0.0") << ");\n";
++        }
+         f << "        vec4 ras="
+           << (stage.raster == TevRaster::zero
+                   ? std::string("vec4(0.0)")
 diff --git a/src/gx/float_array.hpp b/src/gx/float_array.hpp
 index 7ca5ba7..894d828 100644
 --- a/src/gx/float_array.hpp
@@ -1632,7 +1943,7 @@ index 7ca5ba7..894d828 100644
              if (offset > last) break;
              std::uint32_t words[Components];
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..f395416 100644
+index 25c4e8f..28268e4 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -32,6 +32,31 @@
@@ -1688,15 +1999,32 @@ index 25c4e8f..f395416 100644
          Program* batched = nullptr;
          std::array<Program*, batched_options_mask + 1> variants{};
          bool instanceable = false;
-@@ -293,6 +323,7 @@ struct GlesDirect::Impl {
+@@ -293,6 +323,8 @@ struct GlesDirect::Impl {
          std::uint64_t key_hash = 0, content = 0, validated = 0, used = 0, segment = 0;
          GLuint name = 0;
          std::size_t bytes = 0, source_bytes = 0;
++        std::size_t slot = SIZE_MAX; // In textures and texture_ranges.
 +        unsigned lanes = 4; // Bytes per texel.
          const std::uint8_t* pointer = nullptr;
          // Source write generation at the last content check.
          std::uint64_t generation = 0;
-@@ -646,6 +677,7 @@ struct GlesDirect::Impl {
+@@ -600,6 +632,8 @@ struct GlesDirect::Impl {
+         std::vector<std::uint32_t> indices;
+         bool drop = false;
+         std::optional<StripTile> tile;
++        std::optional<RasterRect> frame_tile;
++        bool rgba6 = false; // Of frame_tile.
+     };
+     std::uint64_t rendered_flushes = 0, strip_states = 0;
+     std::vector<std::function<void()>> pending, retiring;
+@@ -640,12 +674,14 @@ struct GlesDirect::Impl {
+     };
+     std::unordered_multimap<std::uint64_t, ProgramWords> program_index;
+     std::vector<std::unique_ptr<Texture>> textures;
++    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> texture_ranges; // Of their sources; see invalidate_pointer.
+     std::unordered_multimap<std::uint64_t, Texture*> texture_index;
+     std::vector<std::pair<std::uint32_t, GLuint>> samplers;
+     std::map<std::uint32_t, GlesResidentCopy> copies;
      // Copies that newer ones partly overlap, oldest first. No two copies own the same byte.
      std::vector<GlesResidentCopy> shadowed;
      static constexpr std::size_t max_shadowed = 8;
@@ -1704,7 +2032,7 @@ index 25c4e8f..f395416 100644
      std::uint64_t stamps = 0, serials = 0;
      // The most bytes a copy spans, so only copies starting this close before an address can reach it.
      std::size_t widest = 0;
-@@ -751,7 +783,7 @@ struct GlesDirect::Impl {
+@@ -751,7 +787,7 @@ struct GlesDirect::Impl {
          std::array<std::uint32_t, N> words{};
          std::shared_ptr<const Result> result;
      };
@@ -1713,7 +2041,7 @@ index 25c4e8f..f395416 100644
      std::array<GroupPlan<DirectTextureState, 160>, 1024> texture_plans;
      template <class Result, std::size_t N, std::size_t Entries, class Build>
      DrawStatus group_plan(std::array<GroupPlan<Result, N>, Entries>& cache, TextureCmprModel cmpr,
-@@ -788,11 +820,53 @@ struct GlesDirect::Impl {
+@@ -788,11 +824,53 @@ struct GlesDirect::Impl {
          TevUniforms tev;
          StateGroups groups;
          std::uint32_t index = 0;
@@ -1768,7 +2096,7 @@ index 25c4e8f..f395416 100644
          unsigned n = 0;
          for (unsigned i = 0; i < 6; ++i) raster[n++] = state.xf(0x101a + i);
          for (auto address : {0, 0x20, 0x21, 0x22, 0x40, 0x41, 0x42, 0x43, 0x44, 0x59, 0x68})
-@@ -805,12 +879,16 @@ struct GlesDirect::Impl {
+@@ -805,12 +883,16 @@ struct GlesDirect::Impl {
          raster[n++] = state.bp(0xf4);
          raster[n++] = state.bp(0xf5);
          raster[n++] = state.efb().height;
@@ -1787,7 +2115,21 @@ index 25c4e8f..f395416 100644
              },
              stats.raster_plan_hits, out.groups.raster);
          if (!status) return status;
-@@ -861,7 +939,7 @@ struct GlesDirect::Impl {
+@@ -823,8 +905,11 @@ struct GlesDirect::Impl {
+         for (unsigned i = 0; i < 16; ++i) {
+             const bool sampled = i < plan.tev.stage_count && tev_stage_samples(plan.tev, i);
+             const auto& stage = plan.tev.stages[i];
+-            textures[n++] = sampled ? 1u | (stage.texture_map << 1) | (stage.texture_coord << 4) : 0;
+-            if (sampled) coordinates |= 1u << stage.texture_coord;
++            const bool reads = i < plan.tev.stage_count && indirect_reads_coordinate(plan.tev, plan.indirect, i);
++            textures[n++] = sampled ? 1u | (stage.texture_map << 1) | (stage.texture_coord << 4)
++                            : reads ? 1u << 8 | (stage.texture_coord << 4)
++                                    : 0;
++            if (reads) coordinates |= 1u << stage.texture_coord;
+         }
+         for (unsigned i = 0; i < 4; ++i) {
+             const auto& lookup = plan.indirect.lookups[i];
+@@ -861,7 +946,7 @@ struct GlesDirect::Impl {
          const auto hash = registers.hash(true, indirect);
          auto& ways = state_plans[(hash ^ (reinterpret_cast<std::uintptr_t>(&program) >> 4)) % state_plans.size()];
          const auto holds = [&](const StatePlan& s) {
@@ -1796,7 +2138,7 @@ index 25c4e8f..f395416 100644
          };
          auto& cached = ways[holds(ways[0]) ? 0 : holds(ways[1]) ? 1 : ways[0].used > ways[1].used];
          cached.used = ++sequence;
-@@ -885,6 +963,7 @@ struct GlesDirect::Impl {
+@@ -885,6 +970,7 @@ struct GlesDirect::Impl {
          } else {
              ++stats.state_misses;
              cached.program = nullptr;
@@ -1804,7 +2146,7 @@ index 25c4e8f..f395416 100644
              const auto status = grouped_state(state, program, cmpr, cached);
              if (!status) return status;
              cached.program = &program;
-@@ -906,6 +985,7 @@ struct GlesDirect::Impl {
+@@ -906,6 +992,7 @@ struct GlesDirect::Impl {
      std::uint64_t segment = 1, frame = 1, sequence = 0;
      // The last frame that used every texture.
      std::uint64_t textures_in_use = 0;
@@ -1812,7 +2154,7 @@ index 25c4e8f..f395416 100644
      // bp ignores TEV colour writes and cp array bindings, which change between most draws.
      struct {
          bool valid = false;
-@@ -920,6 +1000,11 @@ struct GlesDirect::Impl {
+@@ -920,6 +1007,11 @@ struct GlesDirect::Impl {
          std::uint64_t bp = 0;
          std::uint32_t word = 0;
      } last_registers;
@@ -1824,7 +2166,7 @@ index 25c4e8f..f395416 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1375,7 @@ struct GlesDirect::Impl {
+@@ -1290,6 +1382,7 @@ struct GlesDirect::Impl {
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
@@ -1832,7 +2174,7 @@ index 25c4e8f..f395416 100644
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,9 +1388,15 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1395,15 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -1849,7 +2191,7 @@ index 25c4e8f..f395416 100644
      }
      template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
          const auto range = program_index.equal_range(hash);
-@@ -1616,6 +1708,7 @@ struct GlesDirect::Impl {
+@@ -1616,6 +1715,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -1857,7 +2199,7 @@ index 25c4e8f..f395416 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -1644,14 +1737,16 @@ struct GlesDirect::Impl {
+@@ -1644,14 +1744,16 @@ struct GlesDirect::Impl {
          retire_texture(entry.name);
          stats.texture_bytes -= entry.bytes;
          entry.bytes = 0;
@@ -1877,7 +2219,7 @@ index 25c4e8f..f395416 100644
                             levels[0].height);
              glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-@@ -1660,8 +1755,13 @@ struct GlesDirect::Impl {
+@@ -1660,8 +1762,13 @@ struct GlesDirect::Impl {
              glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
              for (unsigned lod = 0; lod < levels.size(); ++lod) {
                  const auto& level = levels[lod];
@@ -1893,7 +2235,7 @@ index 25c4e8f..f395416 100644
              }
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
-@@ -1700,7 +1800,10 @@ struct GlesDirect::Impl {
+@@ -1700,7 +1807,10 @@ struct GlesDirect::Impl {
          }
          if (d.format == TextureFormat::cmpr) key.model = cmpr;
          composing.clear();
@@ -1905,7 +2247,15 @@ index 25c4e8f..f395416 100644
              if (const auto name = resident(state, d, key.levels, memory, key.palette_hash)) return name;
          const std::uint64_t fields[] = {key.address, key.image,        key.levels,
                                          key.palette, key.palette_hash, static_cast<std::uint64_t>(key.model)};
-@@ -1760,8 +1863,10 @@ struct GlesDirect::Impl {
+@@ -1721,6 +1831,7 @@ struct GlesDirect::Impl {
+                 view = {scratch.data(), scratch.size()};
+                 t.pointer = nullptr;
+             } else t.pointer = view.data;
++            place_range(t);
+             stats.texture_hash_bytes += view.size;
+             return hash_bytes(view.data, view.size);
+         };
+@@ -1760,8 +1871,10 @@ struct GlesDirect::Impl {
                      return false;
                  }
                  const auto rows = static_cast<GLsizei>(rgba.size() / 4 / d.width);
@@ -1917,7 +2267,7 @@ index 25c4e8f..f395416 100644
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, name);
                      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-@@ -1769,8 +1874,8 @@ struct GlesDirect::Impl {
+@@ -1769,8 +1882,8 @@ struct GlesDirect::Impl {
                      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                      glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
                      glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -1928,7 +2278,7 @@ index 25c4e8f..f395416 100644
                  });
                  ++stats.texture_row_updates;
                  stats.texture_row_texels += std::size_t{d.width} * static_cast<std::size_t>(rows);
-@@ -1785,10 +1890,13 @@ struct GlesDirect::Impl {
+@@ -1785,10 +1898,13 @@ struct GlesDirect::Impl {
              t.content = content(t);
          };
          if (entry) {
@@ -1944,7 +2294,18 @@ index 25c4e8f..f395416 100644
                  if (full) {
                      ++stats.texture_validations;
                      const auto hash = content(*entry);
-@@ -1959,6 +2067,39 @@ struct GlesDirect::Impl {
+@@ -1812,7 +1928,10 @@ struct GlesDirect::Impl {
+             created->generation = generation_of(*created);
+             created->validated = frame;
+             entry = created.get();
++            entry->slot = textures.size();
+             textures.push_back(std::move(created));
++            texture_ranges.emplace_back();
++            place_range(*entry);
+             texture_index.emplace(key_hash, entry);
+         }
+         entry->used = ++sequence;
+@@ -1959,6 +2078,39 @@ struct GlesDirect::Impl {
          publish();
          return 0;
      }
@@ -1984,7 +2345,35 @@ index 25c4e8f..f395416 100644
      // Fills composing, oldest first, with each overlapping copy's place in the lookup, or returns why it cannot.
      const char* composable(const TextureDescriptor& d, unsigned levels, std::size_t bytes) {
          composing.clear();
-@@ -2455,6 +2596,30 @@ struct GlesDirect::Impl {
+@@ -2154,14 +2306,23 @@ struct GlesDirect::Impl {
+             publish();
+         }
+     }
++    // Every copy asks this of all textures, so their ranges stand side by side.
+     void invalidate_pointer(const std::uint8_t* begin, std::size_t size) {
+-        for (auto& t : textures)
+-            if (!t->pointer || (t->pointer < begin + size && begin < t->pointer + t->source_bytes)) {
+-                t->validated = 0;
+-                t->generation = 0;
++        const auto from = reinterpret_cast<std::uintptr_t>(begin), to = from + size;
++        for (std::size_t i = 0; i < texture_ranges.size(); ++i)
++            if (texture_ranges[i].first < to && from < texture_ranges[i].second) {
++                textures[i]->validated = 0;
++                textures[i]->generation = 0;
+             }
+         textures_changed();
+     }
++    // After a texture's pointer or size changed. Unknown memory can be anywhere.
++    void place_range(const Texture& t) {
++        const auto at = reinterpret_cast<std::uintptr_t>(t.pointer);
++        if (t.slot < texture_ranges.size())
++            texture_ranges[t.slot] = t.pointer ? std::pair(at, at + t.source_bytes)
++                                               : std::pair(std::uintptr_t{0}, UINTPTR_MAX);
++    }
+     // GL thread. Leaves target bound to texture unit 0.
+     static void copy_swizzle(GLuint from, GLuint target) {
+         static constexpr GLenum channels[] = {GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
+@@ -2455,6 +2616,30 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -2015,7 +2404,7 @@ index 25c4e8f..f395416 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2509,6 +2674,7 @@ struct GlesDirect::Impl {
+@@ -2509,6 +2694,7 @@ struct GlesDirect::Impl {
          } else if (limits.stamp_resident_copies) {
              entry.stamp = ++stamps;
              entry.write_stamps();
@@ -2023,7 +2412,7 @@ index 25c4e8f..f395416 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -2592,7 +2758,28 @@ struct GlesDirect::Impl {
+@@ -2592,7 +2778,28 @@ struct GlesDirect::Impl {
          textures_changed();
          publish();
      }
@@ -2052,7 +2441,7 @@ index 25c4e8f..f395416 100644
          while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
              const bool in_use_fits =
                  textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
-@@ -2602,9 +2789,16 @@ struct GlesDirect::Impl {
+@@ -2602,9 +2809,16 @@ struct GlesDirect::Impl {
                  if ((*it)->segment != segment && (oldest == textures.end() || (*it)->used < (*oldest)->used))
                      oldest = it;
              if (oldest == textures.end()) return; // Everything is pending.
@@ -2072,7 +2461,21 @@ index 25c4e8f..f395416 100644
              }
              const auto range = texture_index.equal_range((*oldest)->key_hash);
              for (auto it = range.first; it != range.second; ++it)
-@@ -3423,6 +3617,15 @@ struct GlesDirect::Impl {
+@@ -2614,7 +2828,12 @@ struct GlesDirect::Impl {
+                 }
+             retire_texture((*oldest)->name);
+             stats.texture_bytes -= (*oldest)->bytes;
+-            textures.erase(oldest);
++            const std::size_t slot = (*oldest)->slot;
++            std::swap(textures[slot], textures.back());
++            texture_ranges[slot] = texture_ranges.back();
++            textures[slot]->slot = slot;
++            textures.pop_back();
++            texture_ranges.pop_back();
+             textures_changed();
+         }
+     }
+@@ -3423,6 +3642,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -2088,7 +2491,7 @@ index 25c4e8f..f395416 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +3868,36 @@ struct GlesDirect::Impl {
+@@ -3665,24 +3893,36 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -2129,7 +2532,7 @@ index 25c4e8f..f395416 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +3926,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +3951,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -2140,7 +2543,7 @@ index 25c4e8f..f395416 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4134,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4159,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -2237,7 +2640,100 @@ index 25c4e8f..f395416 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -4351,7 +4656,7 @@ struct GlesDirect::Impl {
+@@ -3951,7 +4281,8 @@ struct GlesDirect::Impl {
+     }
+     GLuint efb_framebuffer = 0;
+     bool first_covers = false; // Of the segment's first draw (covers_scissor).
+-    int tile_offset = 0;       // From the strip's columns to the tile's.
++    int tile_offset = 0;       // From the EFB's or the strip's columns to the tile's.
++    int tile_row_offset = 0;
+     // Mali revalidates draw state on every call, so only changed fields are sent.
+     struct GlRaster {
+         bool valid = false, strip = false;
+@@ -3982,12 +4313,12 @@ struct GlesDirect::Impl {
+         const auto& scissor = lower ? r.strip_scissor : r.scissor;
+         if (fresh || !same(gl.viewport, viewport)) {
+             const auto v = divide_rect(viewport, target.divisor);
+-            glViewport(v.x + tile_offset, v.y, v.width, v.height);
++            glViewport(v.x + tile_offset, v.y + tile_row_offset, v.width, v.height);
+             gl.viewport = viewport;
+         }
+         if (fresh || !same(gl.scissor, scissor)) {
+             const auto v = divide_rect(scissor, target.divisor);
+-            glScissor(v.x + tile_offset, v.y, v.width, v.height);
++            glScissor(v.x + tile_offset, v.y + tile_row_offset, v.width, v.height);
+             gl.scissor = scissor;
+         }
+         if (fresh || gl.depth_range != r.depth_range) {
+@@ -4201,7 +4532,22 @@ struct GlesDirect::Impl {
+                 glUniform4f(p.sampler_lod[map].location, s.sampler_lod[map][0], s.sampler_lod[map][1],
+                             s.sampler_lod[map][2], s.sampler_lod[map][3]);
+     }
+-    void flush(bool drop = false) {
++    // Whether every open draw stays inside the pixels p copies and clears.
++    bool only_for(const TextureCopy& p) const {
++        if (!target.frame_tile || target.divisor != 1 || records.empty() || p.strip || p.split || !p.clear ||
++            !p.clear->color_write || !p.clear->alpha_write || !p.clear->depth_write || p.width > EfbLayout::width / 2)
++            return false;
++        const auto& area = p.clear->rectangle;
++        return std::all_of(records.begin(), records.end(), [&](const Record& r) {
++            const auto& raster = raster_states[states[r.state].raster].raster;
++            const auto& s = raster.scissor;
++            // Range-adjusted fog reads the pixel's column.
++            return r.program->plan->fast && r.program->plan->rgba6 == p.rgba6 && !raster.strip && !raster.split &&
++                   !raster.fog.range && s.x >= area.x && s.y >= area.y && s.x + s.width <= area.x + area.width &&
++                   s.y + s.height <= area.y + area.height;
++        });
++    }
++    void flush(bool drop = false, const TextureCopy* copy = nullptr) {
+         if (records.empty() && pending.empty() && retiring.empty() && warming.empty()) {
+             reset_segment();
+             return;
+@@ -4222,6 +4568,11 @@ struct GlesDirect::Impl {
+         auto& seg = *segment_data;
+         seg.drop = drop;
+         seg.tile = drop ? std::optional<StripTile>{} : strip_tile();
++        seg.frame_tile.reset();
++        if (!drop && copy && only_for(*copy)) {
++            seg.frame_tile = copy->clear->rectangle;
++            seg.rgba6 = copy->rgba6;
++        }
+         seg.before.swap(pending);
+         seg.warm.swap(warming);
+         seg.records.swap(records);
+@@ -4308,14 +4659,21 @@ struct GlesDirect::Impl {
+         const auto& states = seg.states;
+         const auto& runs = seg.runs;
+         TilePlace tile;
+-        if (seg.tile && std::all_of(records.begin(), records.end(),
+-                                    [&](const Record& r) { return r.program->name || ready(*r.program); })) {
++        const bool tiles = (seg.tile || seg.frame_tile) &&
++                           std::all_of(records.begin(), records.end(),
++                                       [&](const Record& r) { return r.program->name || ready(*r.program); });
++        if (tiles)
+             for (const auto& r : records)
+                 for (unsigned maps = r.program->plan->maps; maps; maps &= maps - 1)
+                     settle_copy(r.textures[__builtin_ctz(maps)]);
++        if (tiles && seg.tile) {
+             tile = target.strip_tile(*seg.tile);
+             tile_offset = tile.column - seg.tile->rectangle.x;
+             ++stats.strip_tiles;
++        } else if (tiles && (tile = target.frame_tile(*seg.frame_tile, seg.rgba6)).framebuffer) {
++            tile_offset = tile.column - seg.frame_tile->x;
++            tile_row_offset = tile.row - seg.frame_tile->y;
++            ++stats.frame_tiles;
+         } else if (target.before_draws)
+             target.before_draws(std::any_of(records.begin(), records.end(), [&](const Record& r) {
+                 const auto& raster = seg.raster_states[states[r.state].raster].raster;
+@@ -4344,6 +4702,7 @@ struct GlesDirect::Impl {
+             return raster.depth_test && (raster.depth_compare != 7 || raster.depth_write);
+         });
+         fixed_state(depth, tile.framebuffer);
++        if (!seg.tile) gl.strip = false;
+         const Program* program = nullptr;
+         GLuint bound_vao = vao, bound_fog = 0;
+         std::uint32_t run = ~0u, state = ~0u, active_unit = ~0u;
+@@ -4351,7 +4710,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -2246,7 +2742,7 @@ index 25c4e8f..f395416 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4696,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4750,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -2266,16 +2762,26 @@ index 25c4e8f..f395416 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4553,6 +4865,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4516,7 +4882,7 @@ struct GlesDirect::Impl {
+             pass.bind(GL_FRAMEBUFFER, efb_framebuffer);
+             gl.strip = false;
+         }
+-        tile_offset = 0;
++        tile_offset = tile_row_offset = 0;
+         gl_check("direct GX segment");
+         ++stats.segments;
+     }
+@@ -4553,6 +4919,9 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
++void GlesDirect::flush_before(const TextureCopy& p) { impl_->flush(false, &p); }
 +bool GlesDirect::leaves(const TextureCopy& p) { return impl_->leaves(p); }
 +void GlesDirect::submit_creations() { impl_->submit_creations(); }
  void GlesDirect::discard_draws() { impl_->flush(true); }
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
-@@ -4585,6 +4899,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
+@@ -4585,6 +4954,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
  void GlesDirect::before_write(const void* data, std::size_t size) {
      impl_->before_write(reinterpret_cast<std::uintptr_t>(data), size);
  }
@@ -2286,7 +2792,7 @@ index 25c4e8f..f395416 100644
      return impl_->resident_in(reinterpret_cast<std::uintptr_t>(data), size);
  }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..6976308 100644
+index 38f1868..536ef8f 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
 @@ -376,11 +376,11 @@ struct GlesRenderer::Impl {
@@ -2303,7 +2809,133 @@ index 38f1868..6976308 100644
      bool rgb_xfb() const { return direct && limits.direct.shading == DirectShading::fast; }
      std::array<GLint, 16> clear_colors{};
      struct Texture {
-@@ -1907,6 +1907,7 @@ precision highp int;
+@@ -480,6 +480,107 @@ struct GlesRenderer::Impl {
+         tile_column = (column + t.rectangle.width + 1) & ~1;
+         return {tile_framebuffer, column};
+     }
++    // Copies wait until something else reaches the renderer, because until then they read the same EFB and can share
++    // passes.
++    struct PendingCopy {
++        TextureCopy plan;
++        GlesDirect::ResidentTarget target;
++        std::uint64_t token, bytes;
++    };
++    // GL thread. Rectangles of the frame that a game clears, draws into, copies and clears again, as Rogue Squadron II
++    // does for each distant ship: drawn beside each other in a target of their own, in one pass. The EFB never needs
++    // their pixels, because the clear follows.
++    static constexpr int frame_tiles_width = 640, frame_tiles_height = 512;
++    GLuint frame_tile_framebuffer = 0, frame_tile_color = 0, frame_tile_depth = 0;
++    int frame_tile_column = 0, frame_tile_row = 0, frame_tile_shelf = 0;
++    struct FrameTile {
++        RasterRect rectangle;
++        int column, row;
++    };
++    std::optional<FrameTile> frame_tile; // Drawn; its copy comes next.
++    GlesDirect::TilePlace place_frame_tile(const RasterRect& r, bool format) {
++        if (offscreen_attached || r.width > frame_tiles_width || r.height > frame_tiles_height) return {};
++        const auto& waiting = waiting_clears[0];
++        const auto background = std::find_if(waiting.rbegin(), waiting.rend(),
++                                             [&](const EfbClear& c) { return overlaps(c.rectangle, r); });
++        if (background == waiting.rend() || !contains(background->rectangle, r) || background->rgba6 != format ||
++            !background->color_write || !background->alpha_write || !background->depth_write)
++            return {};
++        if (!frame_tile_framebuffer) {
++            glGenFramebuffers(1, &frame_tile_framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, frame_tile_framebuffer);
++            glActiveTexture(GL_TEXTURE0);
++            glGenTextures(1, &frame_tile_color);
++            glBindTexture(GL_TEXTURE_2D, frame_tile_color);
++            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, frame_tiles_width, frame_tiles_height);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, frame_tile_color, 0);
++            glGenTextures(1, &frame_tile_depth);
++            glBindTexture(GL_TEXTURE_2D, frame_tile_depth);
++            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, frame_tiles_width, frame_tiles_height);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, frame_tile_depth, 0);
++            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++                throw std::runtime_error("EFB frame tile allocation failed");
++        }
++        // Even places keep the shaders' 2x2 quads.
++        int column = frame_tile_column + (r.x & 1), row = frame_tile_row + (r.y & 1);
++        if (column + r.width > frame_tiles_width) {
++            row = frame_tile_row = frame_tile_shelf;
++            row += r.y & 1;
++            column = r.x & 1;
++        }
++        if (row + r.height > frame_tiles_height) render_frame_tile_copies();
++        render_pass.bind(GL_FRAMEBUFFER, frame_tile_framebuffer);
++        if (frame_tile_copies.empty()) {
++            column = r.x & 1;
++            row = r.y & 1;
++            frame_tile_row = frame_tile_shelf = 0;
++            const GLenum attachments[] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT};
++            glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
++            // The whole target at once: tilers load nothing, and scissored clears cost a draw each.
++            clear_frame_tiles(*background, nullptr);
++            frame_tile_background = *background;
++        } else if (background->depth != frame_tile_background.depth ||
++                   background->tile != frame_tile_background.tile) {
++            const RasterRect place{column, row, r.width, r.height};
++            clear_frame_tiles(*background, &place);
++        }
++        frame_tile_column = (column + r.width + 1) & ~1;
++        frame_tile_shelf = std::max(frame_tile_shelf, (row + r.height + 1) & ~1);
++        frame_tile = FrameTile{r, column, row};
++        return {frame_tile_framebuffer, column, row};
++    }
++    EfbClear frame_tile_background;
++    void clear_frame_tiles(const EfbClear& c, const RasterRect* place) {
++        if (place) {
++            glEnable(GL_SCISSOR_TEST);
++            glScissor(place->x, place->y, place->width, place->height);
++        } else glDisable(GL_SCISSOR_TEST);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glDepthMask(GL_TRUE);
++        const auto& color = c.tile[0];
++        glClearColor(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f);
++        glClearDepthf(c.depth / 16777215.0f);
++        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++        render_pass.drawn();
++    }
++    // Their plan.x and plan.y are those of the tile, counted as in the strip.
++    std::vector<PendingCopy> frame_tile_copies;
++    void render_frame_tile_copies() {
++        if (frame_tile_copies.empty()) return;
++        const auto copies = std::move(frame_tile_copies);
++        frame_tile_copies.clear();
++        const GLenum attachment = GL_DEPTH_ATTACHMENT;
++        render_pass.bind(GL_FRAMEBUFFER, frame_tile_framebuffer);
++        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
++        strip_passes(copies, frame_tile_color);
++    }
++    // Whether the copy after the draws can read them from a frame tile.
++    bool frame_tile_copy(const TextureCopy& p) const {
++        return p.clear && !p.strip && !p.split && !p.depth && !p.half_scale && !p.filtered() && divisor == 1 &&
++               (blit_copy(p) || !fast_copy(p)) &&
++               std::all_of(p.clear->tile.begin(), p.clear->tile.end(),
++                           [&](const auto& c) { return c == p.clear->tile[0]; });
++    }
+     static GlesDrawPipeline tiles_pipeline() {
+         GlesDrawPipeline p;
+         p.vertex = fullscreen_vertex;
+@@ -1438,6 +1539,9 @@ void main(){
+         if (tile_framebuffer) glDeleteFramebuffers(1, &tile_framebuffer);
+         if (tile_color) glDeleteTextures(1, &tile_color);
+         if (tile_depth) glDeleteTextures(1, &tile_depth);
++        if (frame_tile_framebuffer) glDeleteFramebuffers(1, &frame_tile_framebuffer);
++        if (frame_tile_color) glDeleteTextures(1, &frame_tile_color);
++        if (frame_tile_depth) glDeleteTextures(1, &frame_tile_depth);
+         if (tile_program) glDeleteProgram(tile_program);
+         if (strip_color) glDeleteTextures(1, &strip_color);
+         if (strip_depth) glDeleteTextures(1, &strip_depth);
+@@ -1476,6 +1580,7 @@ void main(){
+                                    if (strip && !g.tiles.empty()) g.settle_strip();
+                                },
+                                [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); },
++                               [&g](const RasterRect& r, bool format) { return g.place_frame_tile(r, format); },
+                                [&g](unsigned texture) { g.settle_copy(texture); },
+                                [&g](const std::vector<std::uint32_t>& words) { return g.internal_sources(words); }});
+         shared_direct.store(direct.get(), std::memory_order_release);
+@@ -1907,6 +2012,7 @@ precision highp int;
  uniform sampler2D uImage;
  uniform ivec4 uGeometry;
  uniform ivec4 uFilter;
@@ -2311,7 +2943,7 @@ index 38f1868..6976308 100644
  layout(location=0) out vec4 color;
  ivec3 sampleRgb(int x,int y){return ivec3(floor(texelFetch(uImage,ivec2(x,GX_EFB_TOP-y),0).rgb*255.0+0.5));}
  ivec3 filtered(int x,int y){
-@@ -1920,7 +1921,7 @@ ivec3 filtered(int x,int y){
+@@ -1920,7 +2026,7 @@ ivec3 filtered(int x,int y){
                (439*c.r-368*c.g-71*c.b+128000)/1000);
  }
  void main(){
@@ -2320,7 +2952,7 @@ index 38f1868..6976308 100644
   ivec3 l=filtered(x-1,y),m=filtered(x,y),r=filtered(x+1,y);
   color=vec4(m.x,(l.y+2*m.y+r.y)/4,r.x,(l.z+2*m.z+r.z)/4)/255.0;
  })GLSL";
-@@ -1964,6 +1965,7 @@ void main(){
+@@ -1964,6 +2070,7 @@ void main(){
          if (copy) {
              copy_geometry = glGetUniformLocation(name, "uGeometry");
              copy_filter = glGetUniformLocation(name, "uFilter");
@@ -2328,7 +2960,7 @@ index 38f1868..6976308 100644
          } else {
              present_source = glGetUniformLocation(name, "uSource");
              present_destination = glGetUniformLocation(name, "uDestination");
-@@ -1979,9 +1981,10 @@ precision highp int;
+@@ -1979,9 +2086,10 @@ precision highp int;
  uniform sampler2D uImage;
  uniform ivec4 uGeometry;
  uniform ivec4 uFilter;
@@ -2340,7 +2972,7 @@ index 38f1868..6976308 100644
   int top=((uFilter.w&1)!=0)?uGeometry.y:0;
   int bottom=((uFilter.w&2)!=0)?uGeometry.y+uGeometry.w-1:GX_EFB_TOP;
   vec3 sum=texelFetch(uImage,ivec2(x,GX_EFB_TOP-clamp(y-1,top,bottom)),0).rgb*float(uFilter.x)+
-@@ -2036,6 +2039,7 @@ void main(){
+@@ -2036,6 +2144,7 @@ void main(){
          glUniform1i(glGetUniformLocation(copy_rgb_program, "uImage"), 0);
          copy_rgb_geometry = glGetUniformLocation(copy_rgb_program, "uGeometry");
          copy_rgb_filter = glGetUniformLocation(copy_rgb_program, "uFilter");
@@ -2348,7 +2980,80 @@ index 38f1868..6976308 100644
          glUseProgram(present_rgb_program);
          glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
          gl_check("native RGB display-copy/presentation shader");
-@@ -2621,10 +2625,12 @@ ivec4 pair(int x,int y){
+@@ -2151,13 +2260,6 @@ void main(){
+         p.split = mode >> 16 & 1;
+         return p;
+     }
+-    // Copies wait until something else reaches the renderer, because until then they read the same EFB and can share
+-    // passes.
+-    struct PendingCopy {
+-        TextureCopy plan;
+-        GlesDirect::ResidentTarget target;
+-        std::uint64_t token, bytes;
+-    };
+     std::vector<PendingCopy> pending_copies;
+     static constexpr std::size_t merged_targets = 4; // guaranteed by GLES 3
+     static constexpr std::size_t strip_targets = 8, strip_run_limit = 4 * strip_targets;
+@@ -2502,6 +2604,7 @@ ivec4 pair(int x,int y){
+     // GL thread. Waiting to share a pass; plan.x is the tile target's column.
+     std::vector<PendingCopy> tile_copies;
+     void render_tile_copies() {
++        render_frame_tile_copies();
+         if (tile_copies.empty()) return;
+         const auto copies = std::move(tile_copies);
+         tile_copies.clear();
+@@ -2510,6 +2613,9 @@ ivec4 pair(int x,int y){
+             render_pass.bind(GL_FRAMEBUFFER, tile_framebuffer);
+             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+         }
++        strip_passes(copies, tile_color);
++    }
++    void strip_passes(const std::vector<PendingCopy>& copies, GLuint source) {
+         for (std::size_t from = 0; from < copies.size();) {
+             const auto& p = copies[from].plan;
+             unsigned count = 1;
+@@ -2522,12 +2628,15 @@ ivec4 pair(int x,int y){
+                     break;
+                 ++count;
+             }
+-            strip_pass(&copies[from], count, tile_color);
++            strip_pass(&copies[from], count, source);
+             stats.merged_copies += count - 1;
+             from += count;
+         }
+     }
+     void settle_copy(GLuint texture) {
++        if (std::any_of(frame_tile_copies.begin(), frame_tile_copies.end(),
++                        [&](const PendingCopy& c) { return c.target.texture == texture; }))
++            render_frame_tile_copies();
+         if (std::any_of(tile_copies.begin(), tile_copies.end(),
+                         [&](const PendingCopy& c) { return c.target.texture == texture; }))
+             render_tile_copies();
+@@ -2559,6 +2668,23 @@ ivec4 pair(int x,int y){
+     }
+     // GL thread. Only a strip run has more than one clear.
+     void render_copies(const std::vector<PendingCopy>& copies) {
++        if (frame_tile) {
++            const auto tile = *frame_tile;
++            frame_tile.reset();
++            auto c = copies.front();
++            const auto& r = c.plan.clear->rectangle;
++            if (copies.size() != 1 || r.x != tile.rectangle.x || r.y != tile.rectangle.y)
++                throw std::logic_error("EFB frame tile without its copy");
++            if (c.plan.rgba6 != rgba6) settle_clear();
++            reinterpret_format(c.plan.rgba6);
++            ++stats.texture_copies;
++            clear_efb_gl(*c.plan.clear);
++            c.plan.strip = true;
++            c.plan.x = tile.column;
++            c.plan.y = EfbLayout::rows - tile.row - c.plan.height;
++            frame_tile_copies.push_back(std::move(c));
++            return;
++        }
+         if (queue_tile_copies(copies)) return;
+         render_tile_copies();
+         const auto &p = copies.front().plan, &last = copies.back().plan;
+@@ -2621,10 +2747,12 @@ ivec4 pair(int x,int y){
      }
      void materialize(const GlesResidentCopy& c) {
          // The game reused the memory.
@@ -2364,7 +3069,7 @@ index 38f1868..6976308 100644
          // Its bytes have landed in memory.
          if (c.landed) return;
          const auto width = c.plan.destination_width(), height = c.plan.destination_height();
-@@ -2638,7 +2644,8 @@ ivec4 pair(int x,int y){
+@@ -2638,7 +2766,8 @@ ivec4 pair(int x,int y){
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
              gl_check("resident texture-copy materialization");
@@ -2374,7 +3079,7 @@ index 38f1868..6976308 100644
              return;
          }
          const auto bytes = GLsizeiptr(width) * height * 4;
-@@ -2664,7 +2671,7 @@ ivec4 pair(int x,int y){
+@@ -2664,7 +2793,7 @@ ivec4 pair(int x,int y){
          std::vector<std::uint8_t> pixels(mapped, mapped + bytes);
          glUnmapBuffer(GL_COPY_READ_BUFFER);
          glBindBuffer(GL_COPY_READ_BUFFER, 0);
@@ -2383,7 +3088,7 @@ index 38f1868..6976308 100644
          gl_check("resident texture-copy materialization");
      }
      // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
-@@ -3454,11 +3461,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
+@@ -3454,11 +3583,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
          throw std::invalid_argument("invalid display-copy clear operation");
      if (p.clear) g.count_strip_write(*p.clear);
      const auto serial = ++g.display_copies;
@@ -2398,7 +3103,7 @@ index 38f1868..6976308 100644
      sync_stats::Context ctx("gl: display copy");
      g.execute([&g, p, destination] { g.copy_display_gl(p, destination); }, false);
  }
-@@ -3469,19 +3477,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3469,19 +3599,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
          g.copy_surface();
          g.display_programs(true);
          g.fullscreen_state();
@@ -2425,7 +3130,7 @@ index 38f1868..6976308 100644
                  glGenTextures(1, &created.texture);
                  glActiveTexture(GL_TEXTURE0);
                  glBindTexture(GL_TEXTURE_2D, created.texture);
-@@ -3491,6 +3501,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3491,6 +3623,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
                  glGenFramebuffers(1, &created.framebuffer);
                  render_pass.bind(GL_FRAMEBUFFER, created.framebuffer);
                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
@@ -2443,7 +3148,7 @@ index 38f1868..6976308 100644
                  g.xfbs.push_back(created);
                  xfb = g.xfbs.end() - 1;
              }
-@@ -3504,11 +3525,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3504,11 +3647,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              }
              render_pass.bind(GL_FRAMEBUFFER, g.copy_framebuffer);
          }
@@ -2458,7 +3163,7 @@ index 38f1868..6976308 100644
                            p.filter[0] + p.filter[1] + p.filter[2] == 64;
          if (taps) {
              glUseProgram(g.copy_rgb_taps_program);
-@@ -3520,6 +3542,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3520,6 +3664,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              glUniform4i(rgb ? g.copy_rgb_geometry : g.copy_geometry, p.x, p.y, p.width, p.height);
              glUniform4i(rgb ? g.copy_rgb_filter : g.copy_filter, p.filter[0], p.filter[1], p.filter[2],
                          int(p.clamp_top) | (int(p.clamp_bottom) << 1));
@@ -2466,7 +3171,7 @@ index 38f1868..6976308 100644
          }
          render_pass.draw_full_viewport();
          glBindSampler(0, 0);
-@@ -3666,8 +3689,13 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3666,8 +3811,14 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          return;
      }
      try {
@@ -2477,11 +3182,12 @@ index 38f1868..6976308 100644
          if (!g.merges(p, token, required)) g.flush_copies();
 -        g.flush_direct();
 +        if (early) g.direct->submit_creations();
++        else if (g.frame_tile_copy(p) && !contents && !g.writes_back(token, required)) g.direct->flush_before(p);
 +        else g.flush_direct();
          if (p.clear) g.count_strip_write(*p.clear);
          std::shared_ptr<Impl::WriteBack> write_back;
          if (contents || g.writes_back(token, required)) {
-@@ -3694,7 +3722,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3694,7 +3845,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          }
          const auto target = g.direct->resident_copy(p, token, destination, capacity,
                                                      write_back ? write_back->sequence : 0, contents != nullptr);
@@ -2495,7 +3201,7 @@ index 38f1868..6976308 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
-@@ -3800,7 +3833,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3800,7 +3956,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
      bool done;
      {
          sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
@@ -2504,7 +3210,7 @@ index 38f1868..6976308 100644
      }
      if (q.failure) std::rethrow_exception(q.failure);
      if (!done) throw std::runtime_error(timeout);
-@@ -3808,7 +3841,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3808,7 +3964,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
  void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
      wait_collected([&] { collect_write_backs(sequence); },
                     [&] { return read_write_backs.load(std::memory_order_acquire) >= sequence; },
@@ -2513,7 +3219,7 @@ index 38f1868..6976308 100644
  }
  void GlesRenderer::release_resident(std::uint32_t token, std::size_t bytes) {
      STARLET_GX_TRACE_RENDERER(release_resident, [&](trace::Encoder& e) {
-@@ -3854,6 +3887,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
+@@ -3854,6 +4010,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
          throw;
      }
  }
@@ -2527,7 +3233,7 @@ index 38f1868..6976308 100644
  bool GlesRenderer::resident_in(const void* data, std::size_t bytes) const {
      const auto* direct = impl_->shared_direct.load(std::memory_order_acquire);
      return direct && direct->resident_in(data, bytes);
-@@ -4157,7 +4197,7 @@ void GlesRenderer::wait_snapshot(int index) {
+@@ -4157,7 +4320,7 @@ void GlesRenderer::wait_snapshot(int index) {
  }
  void GlesRenderer::Impl::wait_readback(int index) {
      wait_collected([&] { collect_snapshots(index); }, [&] { return snapshot_ready(index); },
@@ -2537,21 +3243,158 @@ index 38f1868..6976308 100644
  namespace {
  std::uint32_t packed_depth(const std::uint8_t* p) {
 diff --git a/src/gx/indirect.cpp b/src/gx/indirect.cpp
-index 0644927..14d65db 100644
+index 0644927..d1c0190 100644
 --- a/src/gx/indirect.cpp
 +++ b/src/gx/indirect.cpp
-@@ -23,7 +23,10 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+@@ -22,19 +22,39 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+         if (!(word & ~0x7fu)) continue;
          const unsigned lookup = word & 3, wrap_s = (word >> 13) & 7, wrap_t = (word >> 16) & 7;
          unsigned matrix = (word >> 9) & 15;
-         if ((word & ~0xffe7fu) || matrix > 3 || wrap_s == 7 || wrap_t == 7)
+-        if ((word & ~0xffe7fu) || matrix > 3 || wrap_s == 7 || wrap_t == 7)
 -            return fail("indirect mapping requires static matrices without feedback or bump alpha");
-+            return IndirectCapture{{TevError::unsupported_state,
-+                                    "indirect mapping requires static matrices without feedback or bump alpha (stage " +
-+                                        std::to_string(i) + ": " + std::to_string(word) + ")"},
++        if (!(matrix & 3)) matrix = 0;
++        if ((word & ~0x1fffffu) || matrix > 11 || wrap_s == 7 || wrap_t == 7)
++            return IndirectCapture{{TevError::unsupported_state, "reserved indirect mapping (stage " +
++                                                                     std::to_string(i) + ": " + std::to_string(word) +
++                                                                     ")"},
 +                                   {}};
          // Undefined on the console.
          if (lookup >= count) matrix = 0;
-         if (!tev_stage_samples(tev, i) || (!matrix && !wrap_s && !wrap_t)) continue;
+-        if (!tev_stage_samples(tev, i) || (!matrix && !wrap_s && !wrap_t)) continue;
++        const bool previous = (word >> 20) & 1;
++        if (!matrix && !wrap_s && !wrap_t && !previous) continue;
+         result->stages[i] = {static_cast<std::uint8_t>(matrix ? lookup : 0),
+                              static_cast<std::uint8_t>(matrix),
+                              static_cast<std::uint8_t>(matrix ? (word >> 4) & 7 : 0),
+                              static_cast<std::uint8_t>(wrap_s),
+                              static_cast<std::uint8_t>(wrap_t),
+                              static_cast<std::uint8_t>(matrix ? (word >> 2) & 3 : 0),
+-                             static_cast<std::uint8_t>((word >> 19) & 1)};
+-        if (matrix) result->lookup_mask |= 1u << lookup;
++                             static_cast<std::uint8_t>((word >> 19) & 1),
++                             static_cast<std::uint8_t>(previous),
++                             0};
++    }
++    // A stage that neither samples nor has indirect state passes on what the one before it left.
++    bool chained = false;
++    for (unsigned i = tev.stage_count; i-- > 0;) {
++        auto& stage = result->stages[i];
++        const bool active = indirect_coordinate(stage), samples = tev_stage_samples(tev, i);
++        if (!active && !samples) continue;
++        if (!samples && !chained) {
++            stage = {};
++            continue;
++        }
++        stage.chained = chained;
++        chained = stage.previous;
++        if (stage.matrix) result->lookup_mask |= 1u << stage.lookup;
+     }
+     for (unsigned i = 0; i < count; ++i) {
+         const auto order = state.bp(0x27) >> (i * 6);
+@@ -104,6 +124,16 @@ std::string indirect_bias_glsl(const IndirectStage& stage) {
+            "," + std::to_string((stage.bias & 4) ? bias : 0) + ")";
+ }
+ 
++std::string indirect_offset_call(const IndirectStage& stage, const std::string& sample, const std::string& base) {
++    if (!stage.matrix) return "ivec2(0)";
++    const unsigned row = ((stage.matrix & 3) - 1) * 2;
++    const auto rows = "uGxIndirectRows[" + std::to_string(row) + "],uGxIndirectRows[" + std::to_string(row + 1) + "]";
++    const auto texel = indirect_sample_glsl(stage, sample), bias = indirect_bias_glsl(stage);
++    if (stage.matrix <= 3) return "gxIndirectOffset(" + texel + "," + rows + "," + bias + ")";
++    return "gxIndirectScaled(" + base + ",((" + texel + ").abg-" + bias + ")" + (stage.matrix < 8 ? ".x" : ".y") + "," +
++           rows + ")";
++}
++
+ const char* indirect_offset_glsl() {
+     return R"(
+ int gxIndirectRow(ivec3 value, ivec4 row) {
+@@ -116,6 +146,11 @@ ivec2 gxIndirectOffset(ivec4 sampleValue, ivec4 rowS, ivec4 rowT, ivec3 bias) {
+     ivec3 value = sampleValue.abg - bias;
+     return ivec2(gxIndirectRow(value,rowS), gxIndirectRow(value,rowT));
+ }
++ivec2 gxIndirectScaled(ivec2 base, int value, ivec4 rowS, ivec4 rowT) {
++    ivec2 scaled = (base*value) >> 8;
++    scaled = rowS.w < 0 ? scaled >> (-rowS.w) : (rowS.w < 24 ? scaled << rowS.w : ivec2(0));
++    return (scaled << 8) >> 8;
++}
+ )";
+ }
+ } // namespace starlet::gx
+diff --git a/src/gx/line_point.cpp b/src/gx/line_point.cpp
+index 9382d65..8df5ba1 100644
+--- a/src/gx/line_point.cpp
++++ b/src/gx/line_point.cpp
+@@ -34,14 +34,24 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+         y = cy / e.w * setup.viewport_y;
+     };
+     // dx and dy are in pixels; ds and dt (0 or 1) select the S and T offsets.
+-    const auto emit = [&](std::uint32_t source, float dx, float dy, float ds, float dt) {
+-        const auto at = vertices.size();
+-        vertices.insert(vertices.end(), records + source * stride, records + (source + 1) * stride);
+-        auto* out = vertices.data() + at;
+-        const auto e = eye(source);
+-        const float position[2] = {e.x + dx / setup.viewport_x * e.w / p[0], e.y + dy / setup.viewport_y * e.w / p[2]};
++    const float unit_x = 1 / (setup.viewport_x * p[0]), unit_y = 1 / (setup.viewport_y * p[2]);
++    bool offset = false;
++    for (unsigned k = 0; k < 8; ++k)
++        if (format.texcoords & (1u << k))
++            for (const float o : setup.offsets[k]) offset = offset || o != 0;
++    // Room for all of them once; the end is cut below.
++    const std::size_t start = vertices.size();
++    const std::size_t most = primitive == 0xb8 ? count : primitive == 0xa8 ? count / 2 : count ? count - 1 : 0;
++    vertices.resize(start + most * 4 * stride);
++    indices.reserve(indices.size() + most * 6);
++    auto* next = vertices.data() + start;
++    const auto emit = [&](std::uint32_t source, const Eye& e, float dx, float dy, float ds, float dt) {
++        auto* out = next;
++        next += stride;
++        std::memcpy(out, records + source * stride, stride);
++        const float position[2] = {e.x + dx * e.w * unit_x, e.y + dy * e.w * unit_y};
+         std::memcpy(out, position, sizeof position);
+-        if (!ds && !dt) return;
++        if (!offset || (!ds && !dt)) return;
+         for (unsigned k = 0; k < 8; ++k) {
+             if (!(format.texcoords & (1u << k))) continue;
+             const auto& o = setup.offsets[k];
+@@ -61,13 +71,15 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+     const float half = setup.size / 2;
+     if (primitive == 0xb8) {
+         for (std::uint32_t v = 0; v < count; ++v) {
+-            if (!(eye(v).w > 0)) continue;
+-            emit(v, -half, -half, 0, 0);
+-            emit(v, half, -half, 1, 0);
+-            emit(v, half, half, 1, 1);
+-            emit(v, -half, half, 0, 1);
++            const auto e = eye(v);
++            if (!(e.w > 0)) continue;
++            emit(v, e, -half, -half, 0, 0);
++            emit(v, e, half, -half, 1, 0);
++            emit(v, e, half, half, 1, 1);
++            emit(v, e, -half, half, 0, 1);
+             quad();
+         }
++        vertices.resize(start + result.vertices * stride);
+         return result;
+     }
+     const std::uint32_t step = primitive == 0xa8 ? 2 : 1;
+@@ -80,12 +92,13 @@ LinePointResult expand_lines_points(std::uint8_t primitive, const std::uint8_t*
+         screen(eb, bx, by);
+         const bool tall = std::fabs(by - ay) > std::fabs(bx - ax);
+         const float dx = tall ? half : 0, dy = tall ? 0 : half;
+-        emit(a, -dx, -dy, 0, 0);
+-        emit(a, dx, dy, 1, 0);
+-        emit(b, dx, dy, 1, 0);
+-        emit(b, -dx, -dy, 0, 0);
++        emit(a, ea, -dx, -dy, 0, 0);
++        emit(a, ea, dx, dy, 1, 0);
++        emit(b, eb, dx, dy, 1, 0);
++        emit(b, eb, -dx, -dy, 0, 0);
+         quad();
+     }
++    vertices.resize(start + result.vertices * stride);
+     return result;
+ }
+ 
 diff --git a/src/gx/raster.cpp b/src/gx/raster.cpp
 index bdc6cd1..a147aa6 100644
 --- a/src/gx/raster.cpp
@@ -3648,10 +4491,66 @@ index 9a9069c..90ba050 100644
      wii_voices();
      wii_mix(true);
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
-index 03d0da0..a804aa0 100644
+index 03d0da0..13bd65e 100644
 --- a/tests/gx/draw_tests.cpp
 +++ b/tests/gx/draw_tests.cpp
-@@ -711,7 +711,7 @@ void rejection_and_limits() {
+@@ -323,9 +323,10 @@ void inactive_indirect_inputs() {
+                   planned.pipeline.vertex == reference.pipeline.vertex,
+               "inactive format, lookup and bias preserve direct shader identity");
+     }
+-    for (unsigned effect : {128u, 256u, 1u << 20}) {
++    for (unsigned effect : {128u, 256u}) {
+         f.bp(0x10, 0x70 | effect);
+-        check(!f.capture(), "matrix-off does not bypass active unsupported feedback or bump alpha");
++        const auto planned = plan_gles_draw(packet(f.capture()));
++        check(pipeline(planned).key == pipeline(reference).key, "a bump alpha that no stage reads changes nothing");
+     }
+     f.bp(0x10, 0x7c | 1u << 19);
+     {
+@@ -399,9 +400,9 @@ void indirect_formats_and_lod() {
+               plain_gpu.fragment.find("textureGrad") == std::string::npos &&
+               plain_gpu.fragment.find("indirectSample0&ivec4(31)") != std::string::npos,
+           "5-bit offsets with derived LOD");
+-    for (unsigned effect : {128u, 256u, 1u << 20}) {
+-        f.bp(0x10, 0x0da208 | effect);
+-        check(!f.capture(), "bump alpha and feedback stay unsupported");
++    for (unsigned effect : {128u, 256u}) {
++        f.bp(0x10, 0x05a204 | effect);
++        check(pipeline(plan_gles_draw(packet(f.capture()))).key == plain_gpu.key, "an unread bump alpha beside an offset");
+     }
+ }
+ 
+@@ -514,9 +515,9 @@ void indirect_lookup_and_offsets() {
+     f.bp(0, 0x50012);
+     check(!f.capture(), "more than four indirect lookups rejected");
+     f.bp(0, 0x10012);
+-    for (const auto extra : {128u, 256u, 7u << 13, 7u << 16, 1u << 20}) {
++    for (const auto extra : {7u << 13, 7u << 16, 1u << 21, 3u << 11}) {
+         f.bp(0x10, 0x270 | extra);
+-        check(!f.capture(), "unimplemented indirect effects fail explicitly");
++        check(!f.capture(), "reserved indirect state fails explicitly");
+     }
+     f.bp(0x10, 0x270 | (6u << 13) | (1u << 16));
+     const auto wrapped = f.capture();
+@@ -525,8 +526,15 @@ void indirect_lookup_and_offsets() {
+               pipeline(plan_gles_draw(packet(wrapped))).fragment.find("fixed0=(ivec2(0,(base0.y&32767))+offset0)") !=
+                   std::string::npos,
+           "indirect wrap modes apply to the regular coordinate");
+-    f.bp(0x10, 0xa70);
+-    check(!f.capture(), "dynamic matrices remain explicit");
++    for (const auto& [word, value] : {std::pair{0xa70u, ".x"}, std::pair{0x1270u, ".y"}}) {
++        f.bp(0x10, word);
++        const auto scaled_plan = plan_gles_draw(packet(f.capture()));
++        check(pipeline(scaled_plan).fragment.find(std::string("offset0=gxIndirectScaled(base0,((indirectSample0).abg-"
++                                                              "ivec3(128,128,128))") +
++                                                  value + ",uGxIndirectRows[0],uGxIndirectRows[1])") !=
++                  std::string::npos,
++              "dynamic matrices scale the coordinate by the sample");
++    }
+     f.bp(0x10, 0x670);
+     const auto matrix2 = f.capture();
+     pipeline(plan_gles_draw(packet(matrix2)));
+@@ -711,7 +719,7 @@ void rejection_and_limits() {
      check(!bad && bad.status.error == DrawError::missing_input, "missing raster channel rejected");
      f.xf(0x1009, 1);
      const std::pair<unsigned, unsigned> unsupported[] = {
@@ -3660,6 +4559,72 @@ index 03d0da0..a804aa0 100644
      for (auto [reg, value] : unsupported) {
          Fixture t;
          t.bp(reg, value);
+@@ -785,6 +793,57 @@ void direct_parity(Fixture& f, FramebufferFetch fetch, const char* name) {
+     direct_program_words(f.decoder.state(), command.layout, fetch, DirectShading::exact, changed);
+     check(words == changed, "alpha references and matrices are not program words");
+ }
++// Rogue Leader's horizon: a stage without a texture makes an offset that the next one adds to its own.
++void indirect_chains() {
++    Fixture f;
++    f.bp(0, 0x10412);
++    f.bp(0x27, 1);
++    f.bp(6, 0xc00200);
++    f.bp(7, 0xd00000);
++    f.bp(8, 0);
++    f.bp(0x81, 0);
++    f.bp(0x85, 0);
++    f.bp(0x89, 0x100c07);
++    f.bp(0x95, 0x8000 >> 5);
++    f.bp(0x28, 0x4bu << 12); // Only the second stage samples a texture.
++    f.bp(0xc0, 0x8ffff);
++    f.bp(0xc1, 0x8fff0);
++    f.bp(0xc2, 0x8f8af);
++    f.bp(0xc3, 0x8f2f0);
++    f.bp(0x10, 0x6c270);
++    f.bp(0x11, 0x100200);
++    const auto captured = f.capture();
++    const auto& draw = packet(captured);
++    check(draw.indirect->stages[0].chained && !draw.indirect->stages[0].previous && draw.indirect->stages[1].previous &&
++              !draw.indirect->stages[1].chained && draw.indirect->lookup_mask == 1,
++          "a stage without a texture is part of the chain");
++    const auto planned = plan_gles_draw(draw);
++    const auto& fragment = pipeline(planned).fragment;
++    check(fragment.find("fixed0=(ivec2(0,0)+offset0)") != std::string::npos &&
++              fragment.find("gxPrevious=fixed0;") != std::string::npos &&
++              fragment.find("fixed1=(base1+offset1+gxPrevious)") != std::string::npos &&
++              fragment.find("base0") == std::string::npos && fragment.find("samples[0]=") == std::string::npos,
++          "its offset is added to the next stage's coordinate");
++    direct_parity(f, FramebufferFetch::none, "direct indirect chain");
++    // The first stage's own coordinate counts too.
++    f.bp(0x10, 0x270);
++    direct_parity(f, FramebufferFetch::none, "direct indirect chain with a coordinate");
++    const auto own = plan_gles_draw(packet(f.capture()));
++    check(pipeline(own).image_size[0] == std::array<float, 2>{{1, 1}} &&
++              pipeline(own).coordinate_scale[0] != std::array<float, 2>{} && pipeline(own).key != planned.pipeline.key,
++          "a stage without a texture has the coordinate's own scale");
++    const auto command = f.command();
++    const auto fast = plan_direct_program(f.decoder.state(), command.layout, FramebufferFetch::none, DirectShading::fast);
++    check(fast && fast.program->fragment.find("gxPrevious=fixedUV;") != std::string::npos &&
++              fast.program->fragment.find("+offset+gxPrevious)") != std::string::npos,
++          "the fast shader follows the chain");
++    // Nothing adds what the first stage makes.
++    f.bp(0x11, 0x200);
++    const auto unread = f.capture();
++    check(!packet(unread).indirect->stages[0].matrix && packet(unread).indirect->stages[1].matrix == 1,
++          "an offset that no stage reads is left out");
++}
++
+ void direct_parity_cases() {
+     {
+         Fixture f;
+@@ -1176,6 +1235,7 @@ int main(int argc, char** argv) {
+         indirect_formats_and_lod();
+         fast_indirect_offsets();
+         indirect_lookup_and_offsets();
++        indirect_chains();
+         rgb8_full_replacement();
+         rgb8_alpha_update();
+         rgba6_fetch_boundary();
 diff --git a/tests/gx/gles/fake_gles.cpp b/tests/gx/gles/fake_gles.cpp
 index 977e4f1..8e8aa4b 100644
 --- a/tests/gx/gles/fake_gles.cpp
@@ -3685,7 +4650,7 @@ index 977e4f1..8e8aa4b 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..4b61947 100644
+index 465317c..f8474aa 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -4023,7 +4988,76 @@ index 465317c..4b61947 100644
  void dma_over_resident_copies() {
      Fixture f;
      f.memory.bytes.resize(512, 0xa5);
-@@ -3591,6 +3883,51 @@ void direct_batched_vertex_fog() {
+@@ -2658,6 +2950,68 @@ GlesLimits batching_limits() {
+     limits.direct.background_programs = false;
+     return limits;
+ }
++// Rogue Squadron II draws each distant ship into a corner of the empty EFB, copies and clears it, and draws the next there.
++void frame_tiles() {
++    alignas(32) static std::array<std::uint8_t, 16 * 1024> bytes{};
++    GlesRenderer renderer(batching_limits());
++    Fixture f;
++    f.full_opaque_quad();
++    f.bp(0x43, 1);
++    f.bp(0x41, 0x18);
++    const auto scissor = [&](int right) {
++        f.bp(0x20, 342u << 12 | (342u + 32));
++        f.bp(0x21, unsigned(341 + right) << 12 | (341u + 32 + 32));
++    };
++    const auto cleared = [](int width, int height) {
++        EfbClear c;
++        c.rectangle = {0, 456 - 32 - height, width, height};
++        c.color_write = c.alpha_write = c.depth_write = c.rgba6 = true;
++        return c;
++    };
++    const auto draw = [&] { renderer.draw_direct(f.decoder.state(), f.command(), f.memory); };
++    const auto copy = [&](int slot) {
++        TextureCopy p;
++        p.y = 32;
++        p.width = p.height = 32;
++        p.format = 5;
++        p.stride = 256;
++        p.rgba6 = true;
++        p.clear = cleared(32, 32);
++        renderer.copy_texture_resident(p, bytes.data() + slot * 2048, 2048, 0x8000 + std::uint32_t(slot) * 2048);
++    };
++    const auto tiles = [&] {
++        renderer.wait_until_idle();
++        return renderer.stats().direct.frame_tiles;
++    };
++    auto whole = cleared(640, 456);
++    whole.rectangle.y = 0;
++    scissor(32);
++    draw(); // The first one makes the direct renderer, which settles clears, and sets the EFB's format.
++    renderer.clear_efb(whole);
++    renderer.clear_efb(whole);
++    const auto before = fake::array_draws.size();
++    const auto blits = fake::blits;
++    for (int i = 0; i < 3; ++i) {
++        draw();
++        copy(i);
++    }
++    check(tiles() == 3 && fake::array_draws.size() == before && fake::blits == blits,
++          "pictures drawn over a clear and cleared again go beside each other, and their copies wait");
++    renderer.peek_color(5, 5);
++    check(fake::array_draws.size() == before + 1 && fake::array_targets.size() == 3 && fake::blits == blits,
++          "the copies are one draw");
++    // The EFB's clears have run for the peek.
++    draw();
++    copy(0);
++    check(tiles() == 3, "without a waiting clear what lies under the draws is unknown");
++    draw();
++    copy(1);
++    check(tiles() == 4, "the copy's own clear is one");
++    scissor(33);
++    draw();
++    copy(2);
++    check(tiles() == 4, "a draw that reaches out of the copy stays in the EFB");
++}
+ void strip_tiles() {
+     alignas(32) static std::array<std::uint8_t, 16 * 1024> bytes{};
+     const auto copy = [](GlesRenderer& r, int slot, bool cleared, unsigned format = 5, int width = 32,
+@@ -3591,6 +3945,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -4075,7 +5109,7 @@ index 465317c..4b61947 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5202,6 +5539,8 @@ int main() {
+@@ -5202,6 +5601,8 @@ int main() {
          efb_layout_boundary();
          display_copy_boundary();
          repeated_presentation();
@@ -4084,7 +5118,7 @@ index 465317c..4b61947 100644
          own_programs_are_listed();
          large_texture_working_set();
          direct_draw_path();
-@@ -5226,8 +5565,12 @@ int main() {
+@@ -5226,8 +5627,12 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -4097,7 +5131,15 @@ index 465317c..4b61947 100644
          stamped_resident_copies();
          written_back_copies();
          known_copies();
-@@ -5263,6 +5606,8 @@ int main() {
+@@ -5243,6 +5648,7 @@ int main() {
+         merged_copies();
+         strip_copy_runs();
+         strip_tiles();
++        frame_tiles();
+         direct_batched_draws();
+         direct_batched_normals();
+         direct_batch_merging();
+@@ -5263,6 +5669,8 @@ int main() {
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();
