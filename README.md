@@ -49,6 +49,13 @@ spends less time in it. BananaOS itself is not changed. If no picture comes up w
 BananaOS's by itself; Speed and picture > Graphics driver chooses by hand. In a model on a PC the driver has about 30 to 43% fewer cache misses for code
 and about 25% fewer instructions; how much faster games run on the handheld is not measured yet.
 
+Test 51's driver works on the handheld, and Super Mario Sunshine and Metroid Prime run better with it.
+
+Test 52 is for Rogue Leader's training: ReCube could not draw a kind of thin line the game uses there, up to 3,000 of them in every picture, and
+finding that out each time took about half of the drawing thread's time. The lines are drawn now. The game's hand-written code hands its points over with less
+work too, and every game spends a few percent less time on ReCube's own bookkeeping. Not measured on the handheld yet. Every recomp is
+recompiled once at its next start.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games

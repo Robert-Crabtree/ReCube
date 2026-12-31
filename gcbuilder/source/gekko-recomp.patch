@@ -478,7 +478,7 @@ index 0000000..b528d4c
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..e326f6b 100644
+index ad423d9..6ad4b81 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -486,7 +486,7 @@ index ad423d9..e326f6b 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 58u
++#define GCBE_TRANSLATOR 59u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -1841,7 +1841,7 @@ index 20aec06..4922efe 100644
      void ins_d1(unsigned d, unsigned n) { emit(0x6E180400u | (n << 5) | d); } // Vd.D[1] <- Vn.D[0]
      void rev16_8b(unsigned d, unsigned n) { emit(0x0E201800u | (n << 5) | d); }
 diff --git a/recompiler/a64_backend.cpp b/recompiler/a64_backend.cpp
-index 90d1a0f..8d508ac 100644
+index 90d1a0f..37434ba 100644
 --- a/recompiler/a64_backend.cpp
 +++ b/recompiler/a64_backend.cpp
 @@ -183,6 +183,10 @@ enum Import : unsigned {
@@ -1907,7 +1907,16 @@ index 90d1a0f..8d508ac 100644
      void cold(std::function<void()> fn);
      void logic_imm32(unsigned opc, unsigned rd, unsigned rn, std::uint32_t imm);
  
-@@ -634,8 +647,16 @@ private:
+@@ -568,6 +581,8 @@ private:
+     void emit_fstore(Insn i, Op op);
+     void emit_psq(Insn i, Op op);
+     void gather_append(unsigned size, const std::function<void(unsigned at)>& store, int other, int cont);
++    void gather_filled(unsigned gp, unsigned fill, int cont);
++    void gather_quantized(bool one, int other, int cont);
+     void gather_inline(unsigned size, const std::function<void(unsigned at, unsigned offset)>& store);
+     // Bytes stored to the pipe but not yet in its fill. close_gather adds them before anything else uses the pipe or
+     // kScrI[0..2].
+@@ -634,8 +649,16 @@ private:
      bool ended_ = false, has_calls_ = false;
      // Undefined, binary32 in sN, or binary64 in dN.
      enum Rep : std::uint8_t { REP_U = 0, REP_S = 1, REP_D = 2 };
@@ -1926,7 +1935,7 @@ index 90d1a0f..8d508ac 100644
      std::size_t packed_store_ = 0;
  
      int ireg_[NI], islot_[NI], freg_[NF], fslot_[NF];
-@@ -1415,24 +1436,38 @@ void Compiler::liveness() {
+@@ -1415,24 +1438,38 @@ void Compiler::liveness() {
      }
  }
  
@@ -1973,7 +1982,7 @@ index 90d1a0f..8d508ac 100644
                  changed = true;
              }
          }
-@@ -1443,10 +1478,14 @@ void Compiler::compute_fp_rep() {
+@@ -1443,10 +1480,14 @@ void Compiler::compute_fp_rep() {
              if (!reached[k]) continue;
              const Info& in = info_[k];
              const Insn i = insns_[k];
@@ -1990,7 +1999,7 @@ index 90d1a0f..8d508ac 100644
                  switch (op) {
                  case Op::lfs:
                  case Op::lfsu:
-@@ -1462,7 +1501,8 @@ void Compiler::compute_fp_rep() {
+@@ -1462,7 +1503,8 @@ void Compiler::compute_fp_rep() {
                  case Op::fmsubs:
                  case Op::fnmadds:
                  case Op::fnmsubs:
@@ -2000,7 +2009,7 @@ index 90d1a0f..8d508ac 100644
                      break;
                  case Op::psq_l:
                  case Op::psq_lu:
-@@ -1470,22 +1510,54 @@ void Compiler::compute_fp_rep() {
+@@ -1470,22 +1512,54 @@ void Compiler::compute_fp_rep() {
                  case Op::psq_lux: {
                      bool idx = op == Op::psq_lx || op == Op::psq_lux;
                      unsigned w = idx ? i.psqx_w() : i.psq_w();
@@ -2035,7 +2044,10 @@ index 90d1a0f..8d508ac 100644
 +                case Op::ps_sel:
 +                    define(V_F + d, true);
 +                    define(V_P + d, true);
-+                    break;
+                     break;
+-                case Op::fsel:
+-                    if (in.defs.has_f(V_F + d))
+-                        out[d] = (rep_in_[k][i.rb()] == REP_S && rep_in_[k][i.rc()] == REP_S) ? REP_S : REP_D;
 +                case Op::ps_neg:
 +                case Op::ps_abs:
 +                case Op::ps_nabs:
@@ -2043,9 +2055,6 @@ index 90d1a0f..8d508ac 100644
 +                    define(V_F + d, single(V_F + i.rb()));
 +                    define(V_P + d, single(V_P + i.rb()));
                      break;
--                case Op::fsel:
--                    if (in.defs.has_f(V_F + d))
--                        out[d] = (rep_in_[k][i.rb()] == REP_S && rep_in_[k][i.rc()] == REP_S) ? REP_S : REP_D;
 +                case Op::ps_merge00:
 +                case Op::ps_merge01:
 +                case Op::ps_merge10:
@@ -2054,7 +2063,7 @@ index 90d1a0f..8d508ac 100644
 +                    const bool to_p = op == Op::ps_merge01 || op == Op::ps_merge11;
 +                    define(V_F + d, single((from_p ? V_P : V_F) + i.ra()));
 +                    define(V_P + d, single((to_p ? V_P : V_F) + i.rb()));
-                     break;
++                    break;
 +                }
                  default:
 -                    for (unsigned f = 0; f < 32; ++f)
@@ -2063,7 +2072,7 @@ index 90d1a0f..8d508ac 100644
                      break;
                  }
              }
-@@ -1494,14 +1566,14 @@ void Compiler::compute_fp_rep() {
+@@ -1494,14 +1568,14 @@ void Compiler::compute_fp_rep() {
              for (const Path& p : in.paths) {
                  if (p.target == kExit) continue;
                  std::size_t t = p.target == kFall ? k + 1 : static_cast<std::size_t>(p.target);
@@ -2081,7 +2090,7 @@ index 90d1a0f..8d508ac 100644
                  } else if (op == Op::bcctr && !i.lk()) {
                      po.fill(REP_D);
                  }
-@@ -1703,7 +1775,7 @@ unsigned Compiler::rf(unsigned v, int into) {
+@@ -1703,7 +1777,7 @@ unsigned Compiler::rf(unsigned v, int into) {
  
  unsigned Compiler::rf_d(unsigned v, int into) {
      unsigned r = rf(v, into);
@@ -2090,7 +2099,7 @@ index 90d1a0f..8d508ac 100644
          unsigned dst = freg_[v] < 0 ? r : (into >= 0 ? static_cast<unsigned>(into) : scratch_f());
          a_.fcvt_ds(dst, r);
          return dst;
-@@ -1711,20 +1783,20 @@ unsigned Compiler::rf_d(unsigned v, int into) {
+@@ -1711,20 +1785,20 @@ unsigned Compiler::rf_d(unsigned v, int into) {
      return r;
  }
  
@@ -2119,7 +2128,7 @@ index 90d1a0f..8d508ac 100644
  }
  
  void Compiler::widen_after_call() {
-@@ -1739,9 +1811,8 @@ void Compiler::widen_after_call() {
+@@ -1739,9 +1813,8 @@ void Compiler::widen_after_call() {
              if (p.callee >= 0) clob |= sums_[static_cast<std::size_t>(p.callee)].out;
          }
      }
@@ -2131,7 +2140,7 @@ index 90d1a0f..8d508ac 100644
  }
  
  unsigned Compiler::wf(unsigned v, int into) {
-@@ -1836,7 +1907,7 @@ void Compiler::flush(const VSet& s, bool lr_imm, std::uint32_t lr_value) {
+@@ -1836,7 +1909,7 @@ void Compiler::flush(const VSet& s, bool lr_imm, std::uint32_t lr_value) {
      context_end();
      for (unsigned v = 0; v < NF; ++v) {
          if (!s.has_f(v)) continue;
@@ -2140,7 +2149,7 @@ index 90d1a0f..8d508ac 100644
              const unsigned tmp = run_.reg == 31 ? 30u : 31u;
              if (freg_[v] >= 0) {
                  a_.fcvt_ds(tmp, static_cast<unsigned>(freg_[v]));
-@@ -1941,8 +2012,8 @@ void Compiler::arg_moves(const VSet& s, bool to_regs) {
+@@ -1941,8 +2014,8 @@ void Compiler::arg_moves(const VSet& s, bool to_regs) {
      if (to_regs) {
          for (auto& [r, off] : si) a_.ldrw(r, a64::SP, off);
          for (auto& [r, off] : sf) a_.ldrd(r, a64::SP, off);
@@ -2151,7 +2160,7 @@ index 90d1a0f..8d508ac 100644
                  unsigned a = static_cast<unsigned>(arg_reg_f(v));
                  a_.fcvt_ds(a, a);
              }
-@@ -2718,7 +2789,7 @@ void Compiler::emit_lmw(std::uint32_t pc, Insn i, bool load) {
+@@ -2718,7 +2791,7 @@ void Compiler::emit_lmw(std::uint32_t pc, Insn i, bool load) {
      unsigned ea = ea_d(a, i.simm(), true);
      int bad = new_label();
      bool check = needs_io_check(a, false, i.simm());
@@ -2160,7 +2169,7 @@ index 90d1a0f..8d508ac 100644
      if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, ea);
      const std::uint8_t rk =
          static_cast<std::uint8_t>(a64::kHostRef | (!check && a != 1 && a != 2 && a != 13 ? a64::kUnknownRef : 0));
-@@ -2919,7 +2990,8 @@ void Compiler::emit_fload(Insn i, Op op) {
+@@ -2919,7 +2992,8 @@ void Compiler::emit_fload(Insn i, Op op) {
          cf(V_F + d, fd);
          if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
              unsigned pd = wf(V_P + d, 30);
@@ -2170,7 +2179,7 @@ index 90d1a0f..8d508ac 100644
              cf(V_P + d, pd);
          }
          if (update) set_i(V_R + a, ea);
-@@ -2950,8 +3022,8 @@ void Compiler::emit_fload(Insn i, Op op) {
+@@ -2950,8 +3024,8 @@ void Compiler::emit_fload(Insn i, Op op) {
              a_.fmov_to_s(31, kT1);
              set_f(V_F + d, 31);
              if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
@@ -2181,7 +2190,57 @@ index 90d1a0f..8d508ac 100644
              }
          } else {
              a_.fmov_to_d(31, kT1);
-@@ -3145,13 +3217,14 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3070,6 +3144,10 @@ void Compiler::gather_append(unsigned size, const std::function<void(unsigned at
+     a_.add_uxtw(at, gp, fill);
+     store(at);
+     a_.add_imm(fill, fill, size);
++    gather_filled(gp, fill, cont);
++}
++
++void Compiler::gather_filled(unsigned gp, unsigned fill, int cont) {
+     a_.strw(fill, gp, offsetof(gc_gather, fill));
+     a_.cmp_imm(fill, GC_GATHER_BATCH);
+     jcc(a64::LO, cont);
+@@ -3080,6 +3158,38 @@ void Compiler::gather_append(unsigned size, const std::function<void(unsigned at
+     jmp(cont);
+ }
+ 
++// psq_st of the doubles in v30 and v31 to the pipe in an integer format, with the GQR in kScrI[3]. Rogue Leader's landscape
++// writes each vertex this way. gcbe_quantize1 and 2 leave kScrI[0] and [1] alone. Goes to `other`, with kT0 and the
++// doubles unchanged, for other addresses and the reserved formats.
++void Compiler::gather_quantized(bool one, int other, int cont) {
++    const unsigned gp = opt_.zero_mem ? kXM : kScrI[0], fill = kScrI[1], t = kScrI[2], link = kScrI[3];
++    a_.movz(fill, 0x8000);
++    a_.movk(fill, 0xCC00, 1);
++    a_.cmp(kT0, fill);
++    jcc(a64::NE, other);
++    a_.tst_imm(kScrI[3], 4);
++    jcc(a64::EQ, other);
++    a_.mov(kT1, kScrI[3]);
++    if (!opt_.zero_mem) load_import(gp, "gc_gp");
++    a_.ldrw(fill, gp, offsetof(gc_gather, fill));
++    a_.add_uxtw(kT0, gp, fill);
++    a_.fcvt_sd(30, 30);
++    if (!one) {
++        a_.fcvt_sd(31, 31);
++        a_.zip1_2s(30, 30, 31);
++    }
++    if (leaf_) a_.movx(link, a64::LR);
++    load_import(t, one ? I_QUANTIZE1 : I_QUANTIZE2);
++    a_.blr(t);
++    if (leaf_) a_.movx(a64::LR, link);
++    // One or two bytes for each value.
++    a_.ubfx(kT1, kT1, 0, 1);
++    a_.movz(t, one ? 1 : 2);
++    a_.lslv(t, t, kT1);
++    a_.add(fill, fill, t);
++    gather_filled(gp, fill, cont);
++}
++
+ // store may find the value in kScrI[3], kT0 or kT1.
+ void Compiler::gather_inline(unsigned size, const std::function<void(unsigned at, unsigned offset)>& store) {
+     const unsigned gp = opt_.zero_mem ? kXM : kScrI[0], fill = kScrI[1], at = kScrI[2];
+@@ -3145,13 +3255,14 @@ void Compiler::emit_psq(Insn i, Op op) {
      unsigned d = i.rd(), a = i.ra();
      bool check = needs_io_check(a, indexed, indexed ? 0 : i.psq_d(), i.rb());
      const bool packed = !analyzing_ && k_ && k_ == packed_store_;
@@ -2199,7 +2258,7 @@ index 90d1a0f..8d508ac 100644
      // The SDK keeps its integer casts in GQR2-5 (OSFastCast: u8, u16, s8, s16, unscaled). GQR0 is always float (mtspr
      // checks).
      const bool cast = w && q >= 2 && q <= 5;
-@@ -3165,7 +3238,7 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3165,7 +3276,7 @@ void Compiler::emit_psq(Insn i, Op op) {
          a_.tst_imm(kT1, load ? 0x70000u : 0x7u);
          jcc(a64::NE, generic);
      }
@@ -2208,7 +2267,7 @@ index 90d1a0f..8d508ac 100644
      if (update) set_i(V_R + a, at.reg);
      if (cast) {
          const bool wide = q & 1, is_signed = q >= 4;
-@@ -3179,7 +3252,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3179,7 +3290,8 @@ void Compiler::emit_psq(Insn i, Op op) {
              cf(V_F + d, fd);
              if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
                  unsigned pd = wf(V_P + d, 31);
@@ -2218,7 +2277,7 @@ index 90d1a0f..8d508ac 100644
                  cf(V_P + d, pd);
              }
          } else {
-@@ -3198,7 +3272,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3198,7 +3310,8 @@ void Compiler::emit_psq(Insn i, Op op) {
              cf(V_F + d, fd);
              if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
                  unsigned pd = wf(V_P + d, 31);
@@ -2228,7 +2287,7 @@ index 90d1a0f..8d508ac 100644
                  cf(V_P + d, pd);
              }
          } else {
-@@ -3206,7 +3281,7 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3206,7 +3319,7 @@ void Compiler::emit_psq(Insn i, Op op) {
                  unsigned fd = wf(V_F + d, 30);
                  access(at, 3, true, true, fd);
                  a_.rev32_8b(fd, fd);
@@ -2237,7 +2296,7 @@ index 90d1a0f..8d508ac 100644
                  bool split = true;
                  if (!analyzing_ && !site_ && op == Op::psq_l && !q && !check && freg_[V_F + d] >= 0 && k_ + 1 < n_ &&
                      ops_[k_ + 1] == Op::psq_st && !site(pcs_[k_ + 1]) &&
-@@ -3220,7 +3295,8 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3220,7 +3333,8 @@ void Compiler::emit_psq(Insn i, Op op) {
                  }
                  if (split) {
                      unsigned pd = wf(V_P + d, 31);
@@ -2247,7 +2306,7 @@ index 90d1a0f..8d508ac 100644
                      cf(V_P + d, pd);
                  }
                  cf(V_F + d, fd);
-@@ -3240,31 +3316,79 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3240,31 +3354,79 @@ void Compiler::emit_psq(Insn i, Op op) {
          }
          access(at, 2, false, true, 29);
      } else {
@@ -2335,7 +2394,17 @@ index 90d1a0f..8d508ac 100644
                  a_.fmov(31, x1);
              }
              int io = new_label();
-@@ -3296,9 +3420,10 @@ void Compiler::emit_psq(Insn i, Op op) {
+@@ -3288,6 +3450,9 @@ void Compiler::emit_psq(Insn i, Op op) {
+                 },
+                 io, cont);
+             bind(io);
++            int other = new_label();
++            gather_quantized(w, other, cont);
++            bind(other);
+         }
+         save(keep);
+         a_.mov(1, kT0);
+@@ -3296,9 +3461,10 @@ void Compiler::emit_psq(Insn i, Op op) {
          a_.movz(3, q);
          if (load) {
              call_import(I_PSQ_L);
@@ -2348,7 +2417,7 @@ index 90d1a0f..8d508ac 100644
              restore(keep);
              set_f(V_F + d, 30);
              if (analyzing_ || info_[k_].after.has_f(V_P + d)) set_f(V_P + d, 31);
-@@ -3582,7 +3707,8 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
+@@ -3582,7 +3748,8 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
          cf(V_F + d, r);
          if (analyzing_ || info_[k_].after.has_f(V_P + d)) {
              unsigned p = wf(V_P + d, 30);
@@ -2358,7 +2427,7 @@ index 90d1a0f..8d508ac 100644
              cf(V_P + d, p);
          }
      };
-@@ -3666,6 +3792,15 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
+@@ -3666,6 +3833,15 @@ void Compiler::emit_fp(std::uint32_t pc, Insn i, Op op) {
      case Op::fmsubs:
      case Op::fnmadds:
      case Op::fnmsubs: {
@@ -2374,7 +2443,7 @@ index 90d1a0f..8d508ac 100644
          unsigned x = A_d(), y = B_d(), z = C_d(), r = dst();
          switch (op) {
          case Op::fmadds: a_.fmadd(31, x, z, y); break;
-@@ -3868,6 +4003,41 @@ void Compiler::emit_ps(Insn i, Op op) {
+@@ -3868,6 +4044,41 @@ void Compiler::emit_ps(Insn i, Op op) {
      unsigned d = i.rd(), a = i.ra(), b = i.rb(), c = i.rc();
      enum Kind { ADD, SUB, MUL, DIV, MADD, MSUB, NMADD, NMSUB, RES, RSQRTE, SEL, COPY_RS, NEG, ABS, NABS, COPY };
      auto exact = [](Kind k) { return k == NEG || k == ABS || k == NABS || k == COPY; };
@@ -2416,7 +2485,7 @@ index 90d1a0f..8d508ac 100644
      auto lane = [&](unsigned out, Kind kind, unsigned xa, unsigned xb, unsigned xc) {
          switch (kind) {
          case ADD: a_.fadd(out, xa, xb); break;
-@@ -3897,7 +4067,7 @@ void Compiler::emit_ps(Insn i, Op op) {
+@@ -3897,7 +4108,7 @@ void Compiler::emit_ps(Insn i, Op op) {
              a_.fcmp_zero(xa);
              a_.fcsel(out, xc, xb, a64::GE);
              break;
@@ -2425,7 +2494,7 @@ index 90d1a0f..8d508ac 100644
          case COPY: a_.fmov(out, xb); break;
          case NEG: a_.fneg(out, xb); break;
          case ABS: a_.fabs(out, xb); break;
-@@ -3906,7 +4076,7 @@ void Compiler::emit_ps(Insn i, Op op) {
+@@ -3906,7 +4117,7 @@ void Compiler::emit_ps(Insn i, Op op) {
              a_.fneg(out, out);
              break;
          }
@@ -2434,7 +2503,7 @@ index 90d1a0f..8d508ac 100644
      };
      auto uses_a = [](Kind k) {
          return k != RES && k != RSQRTE && k != COPY_RS && k != COPY && k != NEG && k != ABS && k != NABS;
-@@ -3916,25 +4086,39 @@ void Compiler::emit_ps(Insn i, Op op) {
+@@ -3916,25 +4127,39 @@ void Compiler::emit_ps(Insn i, Op op) {
      struct Lane {
          Kind kind;
          unsigned va, vb, vc;
@@ -2488,7 +2557,7 @@ index 90d1a0f..8d508ac 100644
      };
      unsigned fa = V_F + a, pa = V_P + a, fb = V_F + b, pb = V_P + b, fc = V_F + c, pc = V_P + c;
      switch (op) {
-@@ -3968,8 +4152,14 @@ void Compiler::emit_ps(Insn i, Op op) {
+@@ -3968,8 +4193,14 @@ void Compiler::emit_ps(Insn i, Op op) {
      case Op::ps_cmpu1:
      case Op::ps_cmpo1: {
          bool one = op == Op::ps_cmpu1 || op == Op::ps_cmpo1;
@@ -2505,7 +2574,7 @@ index 90d1a0f..8d508ac 100644
          set_field_from_flags(i.crfd(), a64::MI, a64::GT, a64::EQ, true);
          return;
      }
-@@ -4531,8 +4721,23 @@ void Compiler::indirect_call(std::uint32_t pc, unsigned target_value) {
+@@ -4531,8 +4762,23 @@ void Compiler::indirect_call(std::uint32_t pc, unsigned target_value) {
      lr.add_i(V_LR);
      flush(flush_here() | lr, true, pc + 4);
      a_.mov(1, target_value);
@@ -2531,7 +2600,7 @@ index 90d1a0f..8d508ac 100644
      reload_external();
      widen_after_call();
  }
-@@ -4549,17 +4754,10 @@ void Compiler::emit_switch(std::uint32_t pc) {
+@@ -4549,17 +4795,10 @@ void Compiler::emit_switch(std::uint32_t pc) {
      unsigned tv = ri(V_CTR);
      if (analyzing_) return;
      if (!cases.empty()) {
@@ -2553,7 +2622,7 @@ index 90d1a0f..8d508ac 100644
          std::uint32_t lo = cases.front(), hi = cases.back();
          std::uint32_t count = (hi - lo) / 4 + 1;
          if (cases.size() <= 4 || count > 16 * cases.size() + 64) {
-@@ -4613,11 +4811,8 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+@@ -4613,11 +4852,8 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
      auto index = [&](std::uint32_t t) { return static_cast<int>((t - f_.start) / 4); };
      auto widen_before_cond_call = [&] {
          if (analyzing_ || !info_[k_].falls) return;
@@ -2567,7 +2636,7 @@ index 90d1a0f..8d508ac 100644
      };
      VSet r1;
      r1.add_i(V_R + 1);
-@@ -4670,23 +4865,20 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+@@ -4670,23 +4906,20 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
                  const VSet& tlive = info_[ti].live_in;
                  for (unsigned n = 0; n < 32; ++n)
                      if (pend_[n] && tlive.has_i(V_R + n)) resolve(n);
@@ -2598,7 +2667,7 @@ index 90d1a0f..8d508ac 100644
                      branch_if(true, bo, bi, true, guest_label(target));
                  } else {
                      int skip = new_label();
-@@ -4737,7 +4929,7 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
+@@ -4737,7 +4970,7 @@ void Compiler::emit_branch(std::uint32_t pc, Insn i, Op op) {
              unsigned t = ri(V_CTR);
              indirect_call(pc, t);
          } else {
@@ -2607,7 +2676,7 @@ index 90d1a0f..8d508ac 100644
              branch_if(false, bo, bi, false, skip);
              emit_switch(pc);
              widened_ = saved_w;
-@@ -5128,7 +5320,7 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -5128,7 +5361,7 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          unsigned ea = ea_x(a, b, false);
          int skip = new_label();
          a_.logic_imm(false, 0, kT0, ea, ~31u);
@@ -2616,7 +2685,7 @@ index 90d1a0f..8d508ac 100644
          if (!opt_.zero_mem) a_.add_uxtw(kT0, xm_, kT0);
          if (opt_.zero_mem && !analyzing_) refs_.push_back({a_.pos(), a64::kHostRef});
          a_.ldstp(3, false, false, 2, a64::ZR, a64::ZR, kT0, 0);
-@@ -5154,9 +5346,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
+@@ -5154,9 +5387,11 @@ void Compiler::emit_insn(std::uint32_t pc, Insn i, Op op) {
          flush(flush_here());
          a_.movx(0, xc_);
          a_.mov32(1, pc);
@@ -2630,7 +2699,7 @@ index 90d1a0f..8d508ac 100644
          return;
      case Op::tw:
      case Op::twi: emit_trap(pc, i, op); return;
-@@ -5520,8 +5714,8 @@ void Compiler::generate() {
+@@ -5520,8 +5755,8 @@ void Compiler::generate() {
          if (!dead && !keeps_pending(ops_[k], insns_[k])) resolve_all();
          if (!dead) emit_insn(pcs_[k], insns_[k], ops_[k]);
          if (in.falls) {
@@ -2641,7 +2710,7 @@ index 90d1a0f..8d508ac 100644
          }
          track(k);
      }
-@@ -5677,6 +5871,10 @@ bool Compiler::finish() {
+@@ -5677,6 +5912,10 @@ bool Compiler::finish() {
              a_.emit(0);
          }
      }
@@ -2652,7 +2721,7 @@ index 90d1a0f..8d508ac 100644
      for (auto& fx : fixes_) {
          int target = label_pos_[static_cast<std::size_t>(fx.label)];
          if (target < 0) throw std::runtime_error("unbound label");
-@@ -6237,6 +6435,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6237,6 +6476,7 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
          import_index[kImportNames[i]] = i;
          imports.push_back(kImportNames[i]);
      }
@@ -2660,7 +2729,7 @@ index 90d1a0f..8d508ac 100644
      std::vector<gcbe_reloc> relocs;
      for (auto off : adapters.hot_slots) relocs.push_back({off, I_HOT});
      stats = Stats{};
-@@ -6268,6 +6467,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6268,6 +6508,10 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              function_error(functions[n], e, error);
              return false;
          }
@@ -2671,7 +2740,7 @@ index 90d1a0f..8d508ac 100644
          for (auto word : fc.entries) {
              if (!branch(word + 1, stubs[n].first) || !branch(word + 3, stubs[n].second)) return false;
          }
-@@ -6314,6 +6517,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
+@@ -6314,6 +6558,19 @@ bool translate(const gcr::Program& program, const Options& options, std::vector<
              return false;
          }
      }
@@ -2705,7 +2774,7 @@ index 7919ebb..b157333 100644
  
  struct Stats {
 diff --git a/recompiler/a64_sched.cpp b/recompiler/a64_sched.cpp
-index cf62feb..2373ad4 100644
+index cf62feb..37bc5a4 100644
 --- a/recompiler/a64_sched.cpp
 +++ b/recompiler/a64_sched.cpp
 @@ -380,7 +380,7 @@ Info decode(std::uint32_t w, bool zero_mem) {
@@ -2717,6 +2786,40 @@ index cf62feb..2373ad4 100644
          fsimd(0);
          fsimd(5);
          fsimd(16);
+@@ -671,7 +671,14 @@ constexpr Mask kFree = range(0, 17) | range(32, 39) | range(48, 63);
+ Mask reads(const Info& c) { return (c.rx & 0x7FFFFFFFull) | (Mask(c.rv) << 32); }
+ Mask writes(const Info& c) { return (c.wx & 0x7FFFFFFFull) | (Mask(c.wv) << 32); }
+ 
++// BLR X14 is only used for the routines gcbe_quantize1... (backend/loader.cpp). They take values in x16, x17 and v30 and
++// leave all but these registers alone.
++constexpr Mask kRoutineUses = range(14, 14) | range(16, 17) | range(62, 63);
++constexpr Mask kRoutineClobbers = kRoutineUses | range(30, 30);
++bool is_routine(std::uint32_t w) { return w == 0xD63F01C0u; }
++
+ Mask live_before(std::uint32_t w, const Info& c, Mask after, bool has_target) {
++    if (is_routine(w)) return (after & ~kRoutineClobbers) | kRoutineUses;
+     if (c.barrier) return kAll;
+     if (is_call(w)) return (after & ~kCallClobbers & ~writes(c)) | kCallUses | reads(c);
+     if ((w & 0xFE000000u) == 0xD6000000u) {
+@@ -718,6 +725,10 @@ void rename_block(std::uint32_t* code, Info* info, const int* target, std::size_
+             std::size_t last = j, k = j + 1;
+             for (; k < n; ++k) {
+                 const Mask rd = reads(info[k]), wr = writes(info[k]);
++                if (is_routine(code[k]) && (kRoutineUses & bit)) {
++                    last = j; // the routine takes it in this register
++                    break;
++                }
+                 if (rd & bit) last = k;
+                 else if (wr & bit) break;
+             }
+@@ -893,6 +904,7 @@ std::vector<std::uint32_t> compact_a53(std::vector<std::uint32_t>& code, const s
+             auto last_use = [&](std::size_t k) {
+                 std::size_t last = k + len - 1;
+                 for (std::size_t q = k + len; q < e; ++q) {
++                    if (is_routine(code[q]) && (kRoutineUses & tbit)) return end;
+                     if (reads(info[q]) & tbit) {
+                         if (writes(info[q]) & tbit) return end;
+                         last = q;
 diff --git a/recompiler/discover.cpp b/recompiler/discover.cpp
 index e81ce19..34bdd84 100644
 --- a/recompiler/discover.cpp
@@ -3804,16 +3907,16 @@ index 9e45a84..2cff4bc 100644
      std::uint32_t sp = read32(thread + kContextR1);
      for (int d = 0; d < depth; ++d) {
 diff --git a/runtime/include/gcrt/recomp.h b/runtime/include/gcrt/recomp.h
-index f35a31e..5df0e45 100644
+index f35a31e..c4a9dc3 100644
 --- a/runtime/include/gcrt/recomp.h
 +++ b/runtime/include/gcrt/recomp.h
 @@ -50,11 +50,21 @@ typedef struct gc_gather {
      uint8_t bytes[GC_GATHER_BATCH + GC_GATHER_RUN];
      uint32_t fill; /* below GC_GATHER_BATCH between stores */
  } gc_gather;
-+/* Where indirect calls went, by bits 2-12 of the address: gc_call's function table has the entries for a few hundred hot
++/* Where indirect calls went, by bits 2-14 of the address: gc_call's function table has the entries for a few hundred hot
 +   targets spread over megabytes, where they miss the cache and the TLB. */
-+#define GC_TARGET_BITS 11u
++#define GC_TARGET_BITS 13u
 +typedef struct gc_target {
 +    uint64_t address;
 +    gc_func func;
@@ -4499,7 +4602,7 @@ index 9ebca1e..a16f3c2 100644
      void write(const std::uint8_t* b, std::size_t n) override {
          for (std::size_t i = 0; i < n; ++i) {
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 5988e2a..0645257 100644
+index 5988e2a..d1abbb5 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
 @@ -4,6 +4,7 @@
@@ -4991,7 +5094,7 @@ index 5988e2a..0645257 100644
          if (!tracing && wptr >= 0x3100 && phys_ok(wptr, size) && (!end || wptr + size <= end)) {
              std::memcpy(phys(wptr), bytes, size);
              wptr += size;
-@@ -343,23 +671,96 @@ struct Pipe final : GatherPipe {
+@@ -343,23 +671,99 @@ struct Pipe final : GatherPipe {
          set_cpu_fifo_write(wptr | wrap);
          if (linked) {
              cp.set_pair(CP_FIFO_WRITE, wptr);
@@ -5034,9 +5137,12 @@ index 5988e2a..0645257 100644
 +        return;
 +    }
 +    const std::uint32_t base = pair(CP_FIFO_BASE), room = fifo_size(), at = pair(CP_BREAKPOINT) & ~31u;
-+    const Mark* const meant = ahead(at);
++    // Those read already mean nothing any more. This runs for every burst.
++    while (!marks.empty() && marks.front().place <= taken) marks.pop_front();
++    const bool armed = !passed && (regs[CP_CONTROL / 2] & kBreakEnable);
++    const Mark* const meant = armed ? ahead(at) : nullptr;
 +    const std::uint64_t distance = meant ? meant->place - taken : at >= from ? at - from : at + room - from;
-+    const bool reaches = !passed && (regs[CP_CONTROL / 2] & kBreakEnable) && at >= base && at - base < room && distance <= size;
++    const bool reaches = armed && at >= base && at - base < room && distance <= size;
 +    const std::uint32_t end = reaches ? at : to;
 +    const std::size_t before = reaches ? static_cast<std::size_t>(distance) : size;
 +    taken += before;
@@ -5098,7 +5204,7 @@ index 5988e2a..0645257 100644
      std::uint32_t read32(std::uint32_t a) override {
          static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
          static unsigned reads = 0;
-@@ -374,16 +775,23 @@ struct Efb final : EfbAccess {
+@@ -374,16 +778,23 @@ struct Efb final : EfbAccess {
                  ++sync_stats.snapshot_peeks;
                  if (backend->peek_snapshot(s, depth, x, y, value)) return value;
                  ++sync_stats.waited_peeks;
@@ -5125,7 +5231,7 @@ index 5988e2a..0645257 100644
      }
      void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
  };
-@@ -417,6 +825,12 @@ void gx_trace_dump() {
+@@ -417,6 +828,12 @@ void gx_trace_dump() {
      }
  }
  
@@ -5138,7 +5244,7 @@ index 5988e2a..0645257 100644
  void gx_flush() {
      if (gc_gp.fill >= 32) gc_gather_burst();
      if (pending.empty()) return;
-@@ -436,7 +850,7 @@ void gx_flush() {
+@@ -436,7 +853,7 @@ void gx_flush() {
          item.fifo_end = pending_end;
          item.epoch = gp_epoch.load(std::memory_order_relaxed);
          item.draw_dones = draw_dones;
@@ -5147,7 +5253,7 @@ index 5988e2a..0645257 100644
          worker->post(std::move(item), cp.queue_limit());
      } else if (backend) {
          std::vector<std::uint8_t> bytes;
-@@ -489,6 +903,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
+@@ -489,6 +906,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
      gx_call([physical, size, write] { backend->before_dma(physical, size, write); });
  }
  
@@ -5164,7 +5270,7 @@ index 5988e2a..0645257 100644
  namespace {
  // From the GX thread, at the guest's next safepoint.
  void on_guest(std::function<void()> change) {
-@@ -511,6 +935,9 @@ struct Ordered {
+@@ -511,6 +938,9 @@ struct Ordered {
  };
  std::deque<Ordered> ordered;
  bool pump_scheduled = false;
@@ -5174,7 +5280,7 @@ index 5988e2a..0645257 100644
  
  void pump() {
      while (!ordered.empty()) {
-@@ -548,6 +975,7 @@ void deliver(int snapshot, std::function<void()> event) {
+@@ -548,6 +978,7 @@ void deliver(int snapshot, std::function<void()> event) {
          return;
      }
      ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
@@ -5182,7 +5288,7 @@ index 5988e2a..0645257 100644
      pump();
  }
  
-@@ -569,6 +997,35 @@ void gx_draw_done() {
+@@ -569,6 +1000,35 @@ void gx_draw_done() {
      else finish_read(1, draw_dones);
  }
  
@@ -5218,7 +5324,7 @@ index 5988e2a..0645257 100644
  // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on
  // the console. The guest would otherwise wait at its first read for everything queued since.
  // GCRT_SYNC_LIVE=1 keeps the live reads, for A/B checks.
-@@ -576,7 +1033,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -576,7 +1036,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
      static const bool live = std::getenv("GCRT_SYNC_LIVE") != nullptr;
      int snapshot = -1;
      if (interrupt && !live && worker && worker->on_worker() && !virtual_time && reads_efb(token))
@@ -5227,7 +5333,7 @@ index 5988e2a..0645257 100644
      on_guest([token, interrupt, snapshot] {
          deliver(snapshot, [token, interrupt, snapshot] {
              if (pe.snapshot >= 0) pe.drop_snapshot();
-@@ -593,6 +1050,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -593,6 +1053,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
      });
  }
  
@@ -7151,6 +7257,23 @@ index 0000000..6176da6
 +    std::printf("gather redirect: %u failures\n", failures);
 +    return failures ? 1 : 0;
 +}
+diff --git a/tests/gcbe_fuzz.hpp b/tests/gcbe_fuzz.hpp
+index 62f63b2..f610e8a 100644
+--- a/tests/gcbe_fuzz.hpp
++++ b/tests/gcbe_fuzz.hpp
+@@ -504,6 +504,12 @@ private:
+     void pipe_stores(std::vector<W>& c, unsigned length) {
+         for (unsigned n = 0; n < length; ++n) {
+             static const W stores[] = {36, 44, 38, 52, 54}; // stw sth stb stfs stfd
++            if (chance(25)) { // psq_st in any format
++                c.push_back(d(14, 11, pipe_, -0x8000));
++                c.push_back((60u << 26) | (freg() << 21) | (11u << 16) | (pick(2) << 15) | (pick(8) << 12));
++                c.push_back(d(14, 11, 0, static_cast<std::int32_t>(pick(0x40) * 4))); // an index again
++                continue;
++            }
+             const W op = stores[pick(5)];
+             if (chance(70)) c.push_back(d(op, op >= 52 ? freg() : sreg(), pipe_, -0x8000));
+             else c.push_back(one(true));
 diff --git a/tests/gcbe_fuzz_run.cpp b/tests/gcbe_fuzz_run.cpp
 index 05fea90..d76684a 100644
 --- a/tests/gcbe_fuzz_run.cpp

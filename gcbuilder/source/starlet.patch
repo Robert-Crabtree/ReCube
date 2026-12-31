@@ -546,7 +546,7 @@ index 0000000..1305e7b
 +RequestState request_state(); // Of the last request.
 +}
 diff --git a/include/starlet/gx/transform.hpp b/include/starlet/gx/transform.hpp
-index e04118b..d5a6fa2 100644
+index e04118b..fe77936 100644
 --- a/include/starlet/gx/transform.hpp
 +++ b/include/starlet/gx/transform.hpp
 @@ -42,6 +42,9 @@ struct TransformPipeline {
@@ -559,6 +559,33 @@ index e04118b..d5a6fa2 100644
  };
  struct TransformLight {
      TransformVector color{}; // 0..255.
+@@ -103,6 +106,15 @@ TransformStatus capture_transform_pipeline(const State&, const VertexLayout&, st
+                                            TransformPipeline&, std::uint8_t latched_components = 0);
+ // For lighting, emboss, or a texgen from position or NBT.
+ bool transform_reads_object_space(const TransformPipeline&);
++// Batched vertices have no object-space position. The coordinates of texgens that read it are computed on the CPU, up to
++// the post-transform, and travel in unused texture coordinate attributes: S and T in st, Q in q for projected ones.
++struct TransformComputedInputs {
++    std::uint8_t texgens = 0;    // As bits.
++    std::uint8_t attributes = 0; // As bits.
++    std::array<std::uint8_t, 8> st{}, q{};
++};
++// False when the pipeline reads other object-space inputs or has too few unused attributes.
++bool transform_computed_inputs(const TransformPipeline&, TransformComputedInputs&);
+ // The vertex color (0 or 1) the channel reads, or 2 for white.
+ unsigned transform_vertex_color_source(const TransformPipeline&, unsigned channel);
+ // For batched pipelines: moves the register material of every unlit channel into the vertex color. Returns the
+@@ -162,8 +174,8 @@ struct TransformShader {
+ // Uniform blocks: GXTransform at binding 0, GXInstances at 1, GXMatrices at 2, GXPost at 3.
+ // Attributes: position 0, N/B/T 1-3, RGBA 4-5, ST 6-13, and at 14 a uvec3 of GXMatrices rows, one per byte:
+ // PN,TEX0,TEX1,NRM / TEX2-4 / TEX5-7.
+-// batched: eye-space positions, and the TEV registers per vertex at 1-3 and 15. The pipeline must not read object
+-// space (transform_reads_object_space).
++// batched: eye-space positions, and the TEV registers per vertex at 1-3 and 15. Object space
++// is read only as transform_computed_inputs describes.
+ // affine: texgens whose q is always 1. compact: 16-bit color outputs.
+ // instanced: three position and three normal matrix rows per instance; no emboss.
+ // fog: batched only; type | orthographic << 3.
 diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
 index ff982f0..c596f30 100644
 --- a/include/starlet/pad/pad.hpp
@@ -2018,7 +2045,7 @@ index 7ca5ba7..894d828 100644
              if (offset > last) break;
              std::uint32_t words[Components];
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index 25c4e8f..7dcbe6c 100644
+index 25c4e8f..4a7670d 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -32,6 +32,31 @@
@@ -2084,7 +2111,7 @@ index 25c4e8f..7dcbe6c 100644
          Cached<std::array<std::uint32_t, 1>> z_bias;
          std::uint64_t used = 0, segment = 0;
 -        bool batchable = false;
-+        bool batchable = false, rejectable = false;
++        bool batchable = false, line_batchable = false, rejectable = false;
          Program* batched = nullptr;
          std::array<Program*, batched_options_mask + 1> variants{};
          bool instanceable = false;
@@ -2302,15 +2329,37 @@ index 25c4e8f..7dcbe6c 100644
      struct {
          bool valid = false;
          std::uint64_t bp = 0, xf = 0, segment = 0;
-@@ -1290,6 +1405,7 @@ struct GlesDirect::Impl {
+@@ -990,8 +1105,9 @@ struct GlesDirect::Impl {
+         return static_cast<std::uint32_t>(offset);
+     }
+     // Position (unless the CPU transforms the batch), normal when read, then each texgen's rows. latches name the rows.
++    // computed: texgens (as bits) that read no matrix.
+     void pack_matrix_rows(const State& state, const TransformPipeline& t, bool batched,
+-                          std::array<std::uint32_t, 3>& latches) {
++                          std::array<std::uint32_t, 3>& latches, std::uint8_t computed = 0) {
+         const auto* xf = state.xf_data();
+         unsigned n = 0;
+         latches = {};
+@@ -1009,7 +1125,7 @@ struct GlesDirect::Impl {
+         }
+         std::array<std::uint8_t, 8> base{}, rows{};
+         for (unsigned i = 0; i < t.texgen_count; ++i) {
+-            if (t.texgens[i].type != 0) continue;
++            if (t.texgens[i].type != 0 || ((computed >> i) & 1)) continue;
+             const unsigned row = state.matrix_index(static_cast<std::uint8_t>(1 + i)),
+                            count = t.texgens[i].projected ? 3 : 2;
+             rows[i] = static_cast<std::uint8_t>(count);
+@@ -1289,7 +1405,9 @@ struct GlesDirect::Impl {
+             if (!planned) throw std::runtime_error(planned.status.message);
              found = &create_program(hash, std::move(planned.program));
              found->batchable = batchable(*found->plan);
++            found->line_batchable = line_batchable(*found->plan);
              found->instanceable = instanceable(*found->plan);
 +            found->rejectable = rejectable(*found->plan);
          } else ++stats.program_hits;
          use(*found);
          last_program = {true,
-@@ -1302,9 +1418,15 @@ struct GlesDirect::Impl {
+@@ -1302,9 +1420,20 @@ struct GlesDirect::Impl {
                          latch_components};
          return *found;
      }
@@ -2324,10 +2373,24 @@ index 25c4e8f..7dcbe6c 100644
      static bool batchable(const DirectProgram& p) {
 -        return p.fast && !p.transform.latched_normal && !transform_reads_object_space(p.transform);
 +        return p.fast && !p.transform.latched() && !transform_reads_object_space(p.transform);
++    }
++    // Lines and points are only drawn batched, so their object-space texture coordinates are computed here.
++    static bool line_batchable(const DirectProgram& p) {
++        TransformComputedInputs computed;
++        return p.fast && !p.transform.latched() && transform_computed_inputs(p.transform, computed);
      }
      template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
          const auto range = program_index.equal_range(hash);
-@@ -1616,6 +1738,7 @@ struct GlesDirect::Impl {
+@@ -1331,7 +1460,7 @@ struct GlesDirect::Impl {
+                 return plan_direct_program(state, draw.layout, fetch, limits.shading, true);
+             });
+         if (!base.batched) {
+-            base.batchable = false;
++            base.batchable = base.line_batchable = false;
+             return nullptr;
+         }
+         use(*base.batched);
+@@ -1616,6 +1745,7 @@ struct GlesDirect::Impl {
              });
              programs.erase(oldest);
              last_program.valid = false;
@@ -2335,7 +2398,7 @@ index 25c4e8f..7dcbe6c 100644
          }
      }
      GLuint sampler(const TextureSampler& s) {
-@@ -1644,14 +1767,21 @@ struct GlesDirect::Impl {
+@@ -1644,14 +1774,21 @@ struct GlesDirect::Impl {
          retire_texture(entry.name);
          stats.texture_bytes -= entry.bytes;
          entry.bytes = 0;
@@ -2360,7 +2423,7 @@ index 25c4e8f..7dcbe6c 100644
                             levels[0].height);
              glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-@@ -1660,11 +1790,18 @@ struct GlesDirect::Impl {
+@@ -1660,11 +1797,18 @@ struct GlesDirect::Impl {
              glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
              for (unsigned lod = 0; lod < levels.size(); ++lod) {
                  const auto& level = levels[lod];
@@ -2381,7 +2444,7 @@ index 25c4e8f..7dcbe6c 100644
          });
          stats.texture_bytes += entry.bytes;
          ++stats.texture_uploads;
-@@ -1692,15 +1829,27 @@ struct GlesDirect::Impl {
+@@ -1692,15 +1836,27 @@ struct GlesDirect::Impl {
          if (const auto bytes = palette_bytes(d.format)) {
              key.palette = d.bp_words[6];
              // Unloaded 32-byte chunks hash as a marker; decoding rejects references to them.
@@ -2415,7 +2478,7 @@ index 25c4e8f..7dcbe6c 100644
              if (const auto name = resident(state, d, key.levels, memory, key.palette_hash)) return name;
          const std::uint64_t fields[] = {key.address, key.image,        key.levels,
                                          key.palette, key.palette_hash, static_cast<std::uint64_t>(key.model)};
-@@ -1721,6 +1870,7 @@ struct GlesDirect::Impl {
+@@ -1721,6 +1877,7 @@ struct GlesDirect::Impl {
                  view = {scratch.data(), scratch.size()};
                  t.pointer = nullptr;
              } else t.pointer = view.data;
@@ -2423,7 +2486,7 @@ index 25c4e8f..7dcbe6c 100644
              stats.texture_hash_bytes += view.size;
              return hash_bytes(view.data, view.size);
          };
-@@ -1760,8 +1910,10 @@ struct GlesDirect::Impl {
+@@ -1760,8 +1917,10 @@ struct GlesDirect::Impl {
                      return false;
                  }
                  const auto rows = static_cast<GLsizei>(rgba.size() / 4 / d.width);
@@ -2435,7 +2498,7 @@ index 25c4e8f..7dcbe6c 100644
                      glActiveTexture(GL_TEXTURE0);
                      glBindTexture(GL_TEXTURE_2D, name);
                      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-@@ -1769,8 +1921,8 @@ struct GlesDirect::Impl {
+@@ -1769,8 +1928,8 @@ struct GlesDirect::Impl {
                      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                      glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
                      glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -2446,7 +2509,7 @@ index 25c4e8f..7dcbe6c 100644
                  });
                  ++stats.texture_row_updates;
                  stats.texture_row_texels += std::size_t{d.width} * static_cast<std::size_t>(rows);
-@@ -1785,10 +1937,13 @@ struct GlesDirect::Impl {
+@@ -1785,10 +1944,13 @@ struct GlesDirect::Impl {
              t.content = content(t);
          };
          if (entry) {
@@ -2462,7 +2525,7 @@ index 25c4e8f..7dcbe6c 100644
                  if (full) {
                      ++stats.texture_validations;
                      const auto hash = content(*entry);
-@@ -1812,13 +1967,17 @@ struct GlesDirect::Impl {
+@@ -1812,13 +1974,17 @@ struct GlesDirect::Impl {
              created->generation = generation_of(*created);
              created->validated = frame;
              entry = created.get();
@@ -2480,7 +2543,7 @@ index 25c4e8f..7dcbe6c 100644
          return name;
      }
      std::vector<std::map<std::uint32_t, GlesResidentCopy>::iterator> overlapping(std::uint32_t begin,
-@@ -1886,7 +2045,7 @@ struct GlesDirect::Impl {
+@@ -1886,7 +2052,7 @@ struct GlesDirect::Impl {
      }
      // intact() without the once-a-frame limit.
      bool holds(const GlesResidentCopy& c) {
@@ -2489,7 +2552,7 @@ index 25c4e8f..7dcbe6c 100644
          if (!c.overwritten) note_overwritten(c);
          c.overwritten = true;
          return false;
-@@ -1959,6 +2118,39 @@ struct GlesDirect::Impl {
+@@ -1959,6 +2125,39 @@ struct GlesDirect::Impl {
          publish();
          return 0;
      }
@@ -2529,7 +2592,7 @@ index 25c4e8f..7dcbe6c 100644
      // Fills composing, oldest first, with each overlapping copy's place in the lookup, or returns why it cannot.
      const char* composable(const TextureDescriptor& d, unsigned levels, std::size_t bytes) {
          composing.clear();
-@@ -2154,14 +2346,23 @@ struct GlesDirect::Impl {
+@@ -2154,14 +2353,23 @@ struct GlesDirect::Impl {
              publish();
          }
      }
@@ -2557,7 +2620,7 @@ index 25c4e8f..7dcbe6c 100644
      // GL thread. Leaves target bound to texture unit 0.
      static void copy_swizzle(GLuint from, GLuint target) {
          static constexpr GLenum channels[] = {GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
-@@ -2455,6 +2656,83 @@ struct GlesDirect::Impl {
+@@ -2455,6 +2663,83 @@ struct GlesDirect::Impl {
      void retire_shadowed(const GlesResidentCopy& c) {
          retire_target(int(c.plan.destination_width()), int(c.plan.destination_height()), c.texture, c.framebuffer);
      }
@@ -2641,7 +2704,7 @@ index 25c4e8f..7dcbe6c 100644
      GlesDirect::ResidentTarget resident_copy(const TextureCopy& p, std::uint32_t token, std::uint8_t* destination,
                                               std::size_t capacity, std::uint64_t write_back, bool landed) {
          const auto bytes = texture_copy_bytes(p);
-@@ -2507,8 +2785,7 @@ struct GlesDirect::Impl {
+@@ -2507,8 +2792,7 @@ struct GlesDirect::Impl {
              entry.verified = frame;
              entry.landed = landed;
          } else if (limits.stamp_resident_copies) {
@@ -2651,7 +2714,7 @@ index 25c4e8f..7dcbe6c 100644
          }
          invalidate_pointer(destination, bytes);
          textures_changed();
-@@ -2592,7 +2869,53 @@ struct GlesDirect::Impl {
+@@ -2592,7 +2876,53 @@ struct GlesDirect::Impl {
          textures_changed();
          publish();
      }
@@ -2705,7 +2768,7 @@ index 25c4e8f..7dcbe6c 100644
          while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
              const bool in_use_fits =
                  textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
-@@ -2602,22 +2925,42 @@ struct GlesDirect::Impl {
+@@ -2602,22 +2932,42 @@ struct GlesDirect::Impl {
                  if ((*it)->segment != segment && (oldest == textures.end() || (*it)->used < (*oldest)->used))
                      oldest = it;
              if (oldest == textures.end()) return; // Everything is pending.
@@ -2761,7 +2824,7 @@ index 25c4e8f..7dcbe6c 100644
      bool cacheable(const Draw& draw) const {
          if (draw.total_vertices() < std::max(3u, limits.geometry_min_vertices)) return false;
          const auto& l = draw.layout;
-@@ -3423,6 +3766,15 @@ struct GlesDirect::Impl {
+@@ -3423,6 +3773,15 @@ struct GlesDirect::Impl {
          if (fast_alpha_test(records[0].program->plan->tev)) return {};
          return tile;
      }
@@ -2777,7 +2840,97 @@ index 25c4e8f..7dcbe6c 100644
      static bool line_point(const Draw& draw) {
          return draw.primitive == 0xa8 || draw.primitive == 0xb0 || draw.primitive == 0xb8;
      }
-@@ -3665,24 +4017,36 @@ struct GlesDirect::Impl {
+@@ -3441,15 +3800,20 @@ struct GlesDirect::Impl {
+         if (!amount) return setup;
+         const auto& transform = plan.transform;
+         std::array<bool, 8> used{};
++        TransformComputedInputs computed;
++        transform_computed_inputs(transform, computed);
+         for (unsigned i = 0; i < transform.texgen_count; ++i) {
+             if (!((state.bp(static_cast<std::uint8_t>(0x30 + 2 * i)) >> (points ? 19 : 18)) & 1)) continue;
+             const auto& g = transform.texgens[i];
+-            if (g.type != 0 || g.source_row < 5 || g.source_row > 12 || g.projected || g.normalize || g.input_abc1)
++            const bool ready = (computed.texgens >> i) & 1;
++            if (g.type != 0 || (!ready && (g.source_row < 5 || g.source_row > 12 || g.input_abc1)) || g.projected ||
++                g.normalize)
+                 throw std::runtime_error(
+                     "GX line and point texture offsets need an affine texgen from a texture coordinate");
+             float m[8], q[12];
+             std::memcpy(m, state.xf_data() + state.matrix_index(static_cast<std::uint8_t>(1 + i)) * 4, sizeof m);
+             float a = m[0], b = m[1], c = m[4], d = m[5];
++            if (ready) a = d = 1, b = c = 0;
+             if (transform.dual_texture) {
+                 std::memcpy(q, state.xf_data() + 0x500 + g.post_row * 4, sizeof q);
+                 if (q[8] || q[9])
+@@ -3466,7 +3830,7 @@ struct GlesDirect::Impl {
+                 throw std::runtime_error("GX line and point texture offsets need an invertible texgen");
+             const std::array<float, 4> offset{
+                 {d * amount / det, -c * amount / det, -b * amount / det, a * amount / det}};
+-            const unsigned input = g.source_row - 5u;
++            const unsigned input = ready ? computed.st[i] : g.source_row - 5u;
+             if (used[input] && setup.offsets[input] != offset)
+                 throw std::runtime_error("GX line and point texture offsets disagree on a shared input coordinate");
+             used[input] = true;
+@@ -3488,8 +3852,10 @@ struct GlesDirect::Impl {
+         const unsigned pn = state.matrix_index(0);
+         if (pn > 61) return false;
+         const auto& transform = base.plan->transform;
++        TransformComputedInputs computed;
++        if (expanded && !transform_computed_inputs(transform, computed)) return false;
+         for (unsigned i = 0; i < transform.texgen_count; ++i) {
+-            if (transform.texgens[i].type >= 2) continue;
++            if (transform.texgens[i].type >= 2 || ((computed.texgens >> i) & 1)) continue;
+             const unsigned row = state.matrix_index(static_cast<std::uint8_t>(1 + i));
+             if (row + 3 > pn && row < pn + 3) return false;
+         }
+@@ -3529,7 +3895,7 @@ struct GlesDirect::Impl {
+         // Batched programs ignore position and normal matrices and most material lanes, so blocks that differ there are
+         // shared.
+         std::array<std::uint32_t, 3> latches;
+-        pack_matrix_rows(state, p->plan->transform, true, latches);
++        pack_matrix_rows(state, p->plan->transform, true, latches, computed.texgens);
+         const Blocks blocks{matrix_block(), shared_offset(state, *p, 0), post_offset(state, *p)};
+         // The batched vertex has no normals. With vertex materials, colour c holds what channel c reads, including its
+         // register material parts.
+@@ -3537,6 +3903,7 @@ struct GlesDirect::Impl {
+         auto batched = format;
+         batched.normal_vectors = 0;
+         batched.matrices = false;
++        batched.texcoords |= computed.attributes;
+         if (materials) batched.colors = 3;
+         batched.registers = true;
+         batched.stride = static_cast<std::uint16_t>(batched.texcoord_offset(8) + 32);
+@@ -3607,7 +3974,28 @@ struct GlesDirect::Impl {
+                     if (materials & (1u << c)) std::memcpy(color, material[c].data(), 3);
+                     if (materials & (4u << c)) color[3] = material[c][3];
+                 }
+-            std::memcpy(out + batched.texcoord_offset(0), in + format.texcoord_offset(0), texcoord_bytes);
++            if (!computed.attributes)
++                std::memcpy(out + batched.texcoord_offset(0), in + format.texcoord_offset(0), texcoord_bytes);
++            else {
++                for (unsigned k = 0; k < 8; ++k)
++                    if (format.texcoords & (1u << k))
++                        std::memcpy(out + batched.texcoord_offset(k), in + format.texcoord_offset(k), 8);
++                for (unsigned i = 0; i < transform.texgen_count; ++i) {
++                    if (!((computed.texgens >> i) & 1)) continue;
++                    float rows[12];
++                    std::memcpy(rows, state.xf_data() + state.matrix_index(static_cast<std::uint8_t>(1 + i)) * 4,
++                                transform.texgens[i].projected ? 48 : 32);
++                    const auto dot = [&](unsigned r) {
++                        return rows[r] * position[0] + rows[r + 1] * position[1] + rows[r + 2] * position[2] +
++                               rows[r + 3];
++                    };
++                    const float st[2] = {dot(0), dot(4)};
++                    std::memcpy(out + batched.texcoord_offset(computed.st[i]), st, sizeof st);
++                    if (!transform.texgens[i].projected) continue;
++                    const float q[2] = {dot(8), 0};
++                    std::memcpy(out + batched.texcoord_offset(computed.q[i]), q, sizeof q);
++                }
++            }
+             std::memcpy(out + batched.register_offset(), registers.data(), sizeof registers);
+         }
+         auto added = result.vertices;
+@@ -3665,24 +4053,36 @@ struct GlesDirect::Impl {
              ++stats.zero_area;
              return;
          }
@@ -2794,9 +2947,10 @@ index 25c4e8f..7dcbe6c 100644
 +            return;
 +        }
          if (line_point(draw)) {
-             if (!p.batchable || !draw_batched(p, state, draw, memory, cmpr))
+-            if (!p.batchable || !draw_batched(p, state, draw, memory, cmpr))
 -                throw std::runtime_error(
 -                    "GX lines and points need a fast unlit program without per-vertex texture matrices");
++            if (!p.line_batchable || !draw_batched(p, state, draw, memory, cmpr))
 +                throw std::runtime_error(std::string("GX lines and points need a fast unlit program without per-vertex "
 +                                                     "texture matrices: ") +
 +                                         (p.plan->fast ? "" : "not fast, ") +
@@ -2818,7 +2972,7 @@ index 25c4e8f..7dcbe6c 100644
              build_geometry_key(state, draw, format);
              cached = find_geometry_by_pointer(draw, memory);
              cache = cached || (!unreused_source() && !unstable(hash = geometry_hash(draw)));
-@@ -3711,8 +4075,8 @@ struct GlesDirect::Impl {
+@@ -3711,8 +4111,8 @@ struct GlesDirect::Impl {
              }
              last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
          }
@@ -2829,7 +2983,7 @@ index 25c4e8f..7dcbe6c 100644
          const bool full = format.matrices;
          const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
                                       last_uniform.registers == state.xf_register_revision() &&
-@@ -3919,6 +4283,96 @@ struct GlesDirect::Impl {
+@@ -3919,6 +4319,96 @@ struct GlesDirect::Impl {
          records.push_back(
              {&p, false, {}, state, blocks, run_index, first, count, low, high, bound, samplers_used, latches});
      }
@@ -2926,7 +3080,7 @@ index 25c4e8f..7dcbe6c 100644
      void check_segment() {
          if (vertices.size() + dynamic_vertices.size() + indices.size() * 4 + uniforms.size() > limits.segment_bytes)
              flush();
-@@ -3951,7 +4405,8 @@ struct GlesDirect::Impl {
+@@ -3951,7 +4441,8 @@ struct GlesDirect::Impl {
      }
      GLuint efb_framebuffer = 0;
      bool first_covers = false; // Of the segment's first draw (covers_scissor).
@@ -2936,7 +3090,7 @@ index 25c4e8f..7dcbe6c 100644
      // Mali revalidates draw state on every call, so only changed fields are sent.
      struct GlRaster {
          bool valid = false, strip = false;
-@@ -3982,12 +4437,12 @@ struct GlesDirect::Impl {
+@@ -3982,12 +4473,12 @@ struct GlesDirect::Impl {
          const auto& scissor = lower ? r.strip_scissor : r.scissor;
          if (fresh || !same(gl.viewport, viewport)) {
              const auto v = divide_rect(viewport, target.divisor);
@@ -2951,7 +3105,7 @@ index 25c4e8f..7dcbe6c 100644
              gl.scissor = scissor;
          }
          if (fresh || gl.depth_range != r.depth_range) {
-@@ -4201,7 +4656,34 @@ struct GlesDirect::Impl {
+@@ -4201,7 +4692,34 @@ struct GlesDirect::Impl {
                  glUniform4f(p.sampler_lod[map].location, s.sampler_lod[map][0], s.sampler_lod[map][1],
                              s.sampler_lod[map][2], s.sampler_lod[map][3]);
      }
@@ -2987,7 +3141,7 @@ index 25c4e8f..7dcbe6c 100644
          if (records.empty() && pending.empty() && retiring.empty() && warming.empty()) {
              reset_segment();
              return;
-@@ -4222,6 +4704,13 @@ struct GlesDirect::Impl {
+@@ -4222,6 +4740,13 @@ struct GlesDirect::Impl {
          auto& seg = *segment_data;
          seg.drop = drop;
          seg.tile = drop ? std::optional<StripTile>{} : strip_tile();
@@ -3001,7 +3155,7 @@ index 25c4e8f..7dcbe6c 100644
          seg.before.swap(pending);
          seg.warm.swap(warming);
          seg.records.swap(records);
-@@ -4308,14 +4797,21 @@ struct GlesDirect::Impl {
+@@ -4308,14 +4833,21 @@ struct GlesDirect::Impl {
          const auto& states = seg.states;
          const auto& runs = seg.runs;
          TilePlace tile;
@@ -3025,7 +3179,7 @@ index 25c4e8f..7dcbe6c 100644
          } else if (target.before_draws)
              target.before_draws(std::any_of(records.begin(), records.end(), [&](const Record& r) {
                  const auto& raster = seg.raster_states[states[r.state].raster].raster;
-@@ -4344,6 +4840,7 @@ struct GlesDirect::Impl {
+@@ -4344,6 +4876,7 @@ struct GlesDirect::Impl {
              return raster.depth_test && (raster.depth_compare != 7 || raster.depth_write);
          });
          fixed_state(depth, tile.framebuffer);
@@ -3033,7 +3187,7 @@ index 25c4e8f..7dcbe6c 100644
          const Program* program = nullptr;
          GLuint bound_vao = vao, bound_fog = 0;
          std::uint32_t run = ~0u, state = ~0u, active_unit = ~0u;
-@@ -4351,7 +4848,7 @@ struct GlesDirect::Impl {
+@@ -4351,7 +4884,7 @@ struct GlesDirect::Impl {
          std::array<GLuint, 8> bound{}, bound_samplers{};
          std::array<std::uint32_t, 3> latches{{~0u, ~0u, ~0u}};
          bool fresh = true;
@@ -3042,7 +3196,7 @@ index 25c4e8f..7dcbe6c 100644
          std::uint8_t texture_current = 0;
          const Record* last_issued = nullptr;
          const auto issue = [&](const Record& r, bool lower) {
-@@ -4391,12 +4888,19 @@ struct GlesDirect::Impl {
+@@ -4391,12 +4924,19 @@ struct GlesDirect::Impl {
                  glUseProgram(r.program->name);
                  program = r.program;
              }
@@ -3062,7 +3216,7 @@ index 25c4e8f..7dcbe6c 100644
              if (r.resident && r.geometry.split) {
                  glBindVertexBuffer(0, dynamic_vbo, r.geometry.dynamic_offset, r.geometry.format.moving_stride());
                  glBindVertexBuffer(1, r.geometry.buffer, r.geometry.static_offset, r.geometry.format.stride);
-@@ -4516,7 +5020,7 @@ struct GlesDirect::Impl {
+@@ -4516,7 +5056,7 @@ struct GlesDirect::Impl {
              pass.bind(GL_FRAMEBUFFER, efb_framebuffer);
              gl.strip = false;
          }
@@ -3071,7 +3225,7 @@ index 25c4e8f..7dcbe6c 100644
          gl_check("direct GX segment");
          ++stats.segments;
      }
-@@ -4553,6 +5057,9 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -4553,6 +5093,9 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -3081,7 +3235,7 @@ index 25c4e8f..7dcbe6c 100644
  void GlesDirect::discard_draws() { impl_->flush(true); }
  std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
  std::uint64_t GlesDirect::strip_states() const { return impl_->strip_states; }
-@@ -4585,6 +5092,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
+@@ -4585,6 +5128,9 @@ void GlesDirect::before_read(const void* data, std::size_t size) {
  void GlesDirect::before_write(const void* data, std::size_t size) {
      impl_->before_write(reinterpret_cast<std::uintptr_t>(data), size);
  }
@@ -4459,7 +4613,7 @@ index df5daea..7ad46a8 100644
  };
  
 diff --git a/src/gx/transform.cpp b/src/gx/transform.cpp
-index 2da2ba5..b3fed62 100644
+index 2da2ba5..c5cd0d2 100644
 --- a/src/gx/transform.cpp
 +++ b/src/gx/transform.cpp
 @@ -60,6 +60,13 @@ bool uses_emboss(const TransformPipeline& p) {
@@ -4502,7 +4656,34 @@ index 2da2ba5..b3fed62 100644
      return validate(p);
  }
  
-@@ -687,7 +698,7 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
+@@ -397,6 +408,26 @@ bool transform_reads_object_space(const TransformPipeline& p) {
+         if (p.texgens[i].type == 1 || (p.texgens[i].type == 0 && p.texgens[i].source_row < 5)) return true;
+     return false;
+ }
++bool transform_computed_inputs(const TransformPipeline& p, TransformComputedInputs& out) {
++    out = {};
++    if (uses_lighting_normal(p)) return false;
++    unsigned free = ~unsigned{p.vertex_texcoords} & 255u;
++    const auto take = [&](std::uint8_t& slot) {
++        if (!free) return false;
++        slot = static_cast<std::uint8_t>(31 - __builtin_clz(free));
++        free &= ~(1u << slot);
++        out.attributes |= 1u << slot;
++        return true;
++    };
++    for (unsigned i = 0; i < p.texgen_count; ++i) {
++        const auto& t = p.texgens[i];
++        if (t.type == 1 || (t.type == 0 && t.source_row > 0 && t.source_row < 5)) return false;
++        if (t.type != 0 || t.source_row) continue;
++        out.texgens |= 1u << i;
++        if (!take(out.st[i]) || (t.projected && !take(out.q[i]))) return false;
++    }
++    return true;
++}
+ bool transform_reads_normal_matrix(const TransformPipeline& p) { return uses_lighting_normal(p) || uses_emboss(p); }
+ std::uint64_t transform_post_rows(const TransformPipeline& p) {
+     std::uint64_t rows = 0;
+@@ -687,7 +718,7 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
               static_cast<std::uint8_t>(batched),
               affine,
               static_cast<std::uint8_t>(compact),
@@ -4511,7 +4692,25 @@ index 2da2ba5..b3fed62 100644
               static_cast<std::uint8_t>(instanced)};
      if (batched && instanced) {
          r.status = fail(TransformError::unsupported_state, "a transform is batched or instanced");
-@@ -820,7 +831,10 @@ void main() {
+@@ -704,7 +735,8 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
+                 r.status = fail(TransformError::unsupported_state, "instanced transform with an emboss texgen");
+                 return r;
+             }
+-    if (batched && transform_reads_object_space(p)) {
++    TransformComputedInputs computed;
++    if (batched && !transform_computed_inputs(p, computed)) {
+         r.status = fail(TransformError::unsupported_state, "batched transform consumes object-space inputs");
+         return r;
+     }
+@@ -730,6 +762,7 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
+         if (t.type >= 2) continue;
+         r.key.insert(r.key.end(), {t.source_row, std::uint8_t(t.projected)});
+         if (t.source_row >= 5 && !(p.vertex_texcoords & (1u << (t.source_row - 5)))) r.key.push_back(0xff);
++        if ((computed.texgens >> i) & 1) r.key.insert(r.key.end(), {computed.st[i], computed.q[i]});
+         if (p.dual_texture) r.key.insert(r.key.end(), {std::uint8_t(t.normalize), t.post_row});
+     }
+     if (fog) r.key.push_back(fog);
+@@ -820,7 +853,10 @@ void main() {
          g << "    gx_eye = vec3(dot(u_matrix[pn],position),dot(u_matrix[pn+1],position),dot(u_matrix[pn+2],position));\n";
      }
      if (!batched) {
@@ -4523,6 +4722,50 @@ index 2da2ba5..b3fed62 100644
              g << "    vec3 normalIn = u_latched_normal[0].xyz;\n    vec3 binormalIn = u_latched_normal[1].xyz;\n"
                   "    vec3 tangentIn = u_latched_normal[2].xyz;\n";
          else g << "    vec3 normalIn = a_normal;\n    vec3 binormalIn = a_binormal;\n    vec3 tangentIn = a_tangent;\n";
+@@ -891,6 +927,28 @@ void main() {
+             else g << "        gx_tex" << i << " = gx_tex" << source << " + vec3(offset,0.0);\n    }\n";
+             continue;
+         }
++        const auto post = [&] {
++            if (p.dual_texture) {
++                if (t.normalize) g << "        stq = unitVector(stq);\n";
++                g << "        vec4 postSource = vec4(stq,1.0);\n        stq = vec3(dot(u_post[" << unsigned(t.post_row)
++                  << "],postSource),dot(u_post[" << unsigned(t.post_row + 1) << "],postSource),dot(u_post["
++                  << unsigned(t.post_row + 2) << "],postSource));\n";
++            }
++            g << "        gx_tex" << i << " = stq;\n    }\n";
++        };
++        if ((computed.texgens >> i) & 1) {
++            const unsigned st = computed.st[i];
++            if (flat) {
++                g << "    gx_tex" << i << " = a_tex" << st << ";\n";
++                continue;
++            }
++            g << "    {\n        vec3 stq = vec3(a_tex" << st << ',';
++            if (t.projected) g << "a_tex" << unsigned(computed.q[i]) << ".x";
++            else g << "1.0";
++            g << ");\n";
++            post();
++            continue;
++        }
+         g << "    {\n        vec4 source = ";
+         switch (t.source_row) {
+         case 0: g << "position"; break;
+@@ -910,13 +968,7 @@ void main() {
+         }
+         g << "        vec3 stq = vec3(dot(u_matrix[tr],source),dot(u_matrix[tr+1],source),";
+         g << (t.projected ? "dot(u_matrix[tr+2],source)" : "1.0") << ");\n";
+-        if (p.dual_texture) {
+-            if (t.normalize) g << "        stq = unitVector(stq);\n";
+-            g << "        vec4 postSource = vec4(stq,1.0);\n        stq = vec3(dot(u_post[" << unsigned(t.post_row)
+-              << "],postSource),dot(u_post[" << unsigned(t.post_row + 1) << "],postSource),dot(u_post["
+-              << unsigned(t.post_row + 2) << "],postSource));\n";
+-        }
+-        g << "        gx_tex" << i << " = stq;\n    }\n";
++        post();
+     }
+     g << "}\n";
+     r.source = g.str();
 diff --git a/src/gx/vertex_stream.cpp b/src/gx/vertex_stream.cpp
 index b9d3252..225c7db 100644
 --- a/src/gx/vertex_stream.cpp
@@ -5198,7 +5441,7 @@ index 977e4f1..1fcbfaa 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..6cdbafe 100644
+index 465317c..fcd1c99 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -5824,7 +6067,44 @@ index 465317c..6cdbafe 100644
  void strip_tiles() {
      alignas(32) static std::array<std::uint8_t, 16 * 1024> bytes{};
      const auto copy = [](GlesRenderer& r, int slot, bool cleared, unsigned format = 5, int width = 32,
-@@ -3591,6 +4138,51 @@ void direct_batched_vertex_fog() {
+@@ -3428,6 +3975,36 @@ void direct_lines_with_vertex_matrices() {
+     rejects([&] { renderer.draw_direct(f.decoder.state(), strip, f.memory); },
+             "lines with a texture matrix per vertex are refused");
+ }
++// Rogue Leader draws thousands of lines a frame with a texture coordinate from the position.
++void direct_lines_with_position_coordinates() {
++    GlesRenderer renderer(batching_limits());
++    Fixture f;
++    f.bp(0x22, 12);
++    f.xf(0x1041, 4); // Coordinate 1 from the position, through row 30's matrix.
++    f.xf(0x1018, (60u << 6) | (30u << 12));
++    auto line = f.command();
++    line.primitive = 0xa8;
++    line.vertex_count = 2;
++    line.vertices.size = 2 * 32;
++    for (unsigned n = 0; n < 2; ++n) {
++        const float rows[2][4] = {{0.5f, 0, 2, float(n)}, {0, 0.25f, 0, 7}};
++        for (unsigned r = 0; r < 2; ++r)
++            for (unsigned c = 0; c < 4; ++c) f.f((30 + r) * 4 + c, rows[r][c]);
++        renderer.draw_direct(f.decoder.state(), line, f.memory);
++    }
++    renderer.wait_until_idle();
++    const std::size_t stride = 72;
++    check(renderer.stats().direct.batched_draws == 2 && renderer.stats().direct.uniform_blocks <= 1 &&
++              fake::submitted_vertices.size() >= 8 * stride && fake::element_bytes == 12 * 4,
++          "lines with coordinates from the position share a batch whatever their texture matrices");
++    // The fixture's first two vertices: (100, 100, -.5) and (300, 100, -.5). Both corners of an end have its coordinate.
++    for (unsigned v = 0; v < 8; ++v) {
++        float st[2];
++        std::memcpy(st, fake::submitted_vertices.data() + v * stride + 32, sizeof st);
++        check(st[0] == (v % 4 < 2 ? 49.0f : 149.0f) + float(v / 4) && st[1] == 32.0f,
++              "the coordinate is the position through the texture matrix");
++    }
++}
+ // Of the programs compiled since sources; vertex picks the vertex source.
+ std::string last_batched_fragment(std::size_t sources, bool vertex = false) {
+     std::string found;
+@@ -3591,6 +4168,51 @@ void direct_batched_vertex_fog() {
                                 0, false, batched_vertex_fog),
            "the variant needs fog");
  }
@@ -5876,7 +6156,7 @@ index 465317c..6cdbafe 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5202,8 +5794,11 @@ int main() {
+@@ -5202,8 +5824,11 @@ int main() {
          efb_layout_boundary();
          display_copy_boundary();
          repeated_presentation();
@@ -5888,7 +6168,7 @@ index 465317c..6cdbafe 100644
          direct_draw_path();
          live_depth_peeks_share_a_readback();
          strip_row_peeks();
-@@ -5226,8 +5821,13 @@ int main() {
+@@ -5226,8 +5851,13 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -5902,7 +6182,7 @@ index 465317c..6cdbafe 100644
          stamped_resident_copies();
          written_back_copies();
          known_copies();
-@@ -5243,6 +5843,8 @@ int main() {
+@@ -5243,6 +5873,8 @@ int main() {
          merged_copies();
          strip_copy_runs();
          strip_tiles();
@@ -5911,7 +6191,11 @@ index 465317c..6cdbafe 100644
          direct_batched_draws();
          direct_batched_normals();
          direct_batch_merging();
-@@ -5263,6 +5865,8 @@ int main() {
+@@ -5260,9 +5892,12 @@ int main() {
+         state_equality_ignores_padding();
+         direct_full_matrix_block();
+         direct_lines_with_vertex_matrices();
++        direct_lines_with_position_coordinates();
          direct_alpha_minimum_uniform();
          direct_batched_zero_alpha();
          direct_batched_vertex_fog();
