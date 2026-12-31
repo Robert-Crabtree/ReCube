@@ -135,6 +135,16 @@ int offset_of(int fd, MmapBo* arg) {
     return r;
 }
 
+void tell_all() {
+    for (auto& [k, b] : buffers) {
+        if (!b.aside) continue;
+        Madvise arg{std::uint32_t(k), kDontNeed, 0};
+        kernel().ioctl(int(k >> 32), kMadvise, &arg);
+        b.aside = false; // The kernel answers from here on whether it is still there.
+        aside_bytes -= b.size;
+    }
+}
+
 // Whether the kernel need not hear of it.
 bool put_aside(int fd, Madvise* arg) {
     std::lock_guard<std::mutex> l(lock);
@@ -161,7 +171,15 @@ int call(int fd, unsigned long request, void* arg) {
     case kMmapBo: return offset_of(fd, static_cast<MmapBo*>(arg));
     case kMadvise: return put_aside(fd, static_cast<Madvise*>(arg)) ? 0 : kernel().ioctl(fd, request, arg);
     case kCreateBo: {
-        const int r = kernel().ioctl(fd, request, arg);
+        int r = kernel().ioctl(fd, request, arg);
+        if (r != 0 && errno == ENOMEM) {
+            {
+                std::lock_guard<std::mutex> l(lock);
+                ++count.refused;
+                tell_all();
+            }
+            r = kernel().ioctl(fd, request, arg);
+        }
         if (r != 0) return r;
         const auto* made = static_cast<const CreateBo*>(arg);
         std::lock_guard<std::mutex> l(lock);
@@ -240,6 +258,10 @@ int unmap(void* at, std::size_t size) {
 } // namespace
 
 void keep(bool on) { enabled = on; }
+void relief() {
+    std::lock_guard<std::mutex> l(lock);
+    tell_all();
+}
 void set_kernel(const Kernel& k) { kernel() = k; }
 Stats stats() {
     std::lock_guard<std::mutex> l(lock);
@@ -257,6 +279,9 @@ void log(std::uint64_t frames) {
                     double(now.reused - before.reused) / n, double(now.saved - before.saved) / n,
                     double(now.mapped) / (1 << 20), now.total >> 20, now.aside >> 20);
     }
+    if (now.refused != before.refused)
+        std::printf("driver: %llu new buffers found no memory at first\n",
+                    static_cast<unsigned long long>(now.refused - before.refused));
     before = now;
     frames_before = frames;
 }

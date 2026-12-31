@@ -7,6 +7,8 @@
 
 namespace driver_memory {
 
+// Any thread: tells the kernel of all buffers put aside, so that it can take their memory back.
+void relief();
 // Before the first call of the driver. Off, every call goes through as it is.
 void keep(bool on);
 
@@ -16,6 +18,7 @@ struct Stats {
     std::size_t mapped = 0;   // bytes of mappings the driver does not use at the moment
     std::size_t total = 0;    // bytes of all buffers made since the start and still there
     std::size_t aside = 0;    // of these, put aside without the kernel's knowledge
+    std::uint64_t refused = 0; // new buffers the kernel had no memory for at first
 };
 Stats stats();
 // A line for the log about the time since the last call, or nothing while the driver has not used it. frames: of the

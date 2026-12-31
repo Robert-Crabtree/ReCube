@@ -445,7 +445,7 @@ index 0000000..34e55ae
 +
 +} // namespace gcbe
 diff --git a/backend/include/gcbe/blob.h b/backend/include/gcbe/blob.h
-index ad423d9..6599d03 100644
+index ad423d9..66d829e 100644
 --- a/backend/include/gcbe/blob.h
 +++ b/backend/include/gcbe/blob.h
 @@ -7,7 +7,7 @@
@@ -453,7 +453,7 @@ index ad423d9..6599d03 100644
  #define GCBE_VERSION 1u
  /* Bump whenever generated code changes: images from another translator are translated again. */
 -#define GCBE_TRANSLATOR 48u
-+#define GCBE_TRANSLATOR 56u
++#define GCBE_TRANSLATOR 57u
  
  /* ZERO_MEM: guest addresses are host addresses (gcrt::memory_zero_based). */
  enum { GCBE_FLAG_VIRTUAL_TIME = 1u, GCBE_FLAG_DISCOVERED = 2u, GCBE_FLAG_ZERO_MEM = 4u };
@@ -918,7 +918,7 @@ index 9af98e2..d684136 100644
      gcbe_add_layout_tests(gcbe_differential_exact "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact.gcbe;${GCBE_FUZZ_SEED}"
          "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact-base.gcbe;${GCBE_FUZZ_SEED}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..eaa0270 100644
+index a491a07..de34c21 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -930,7 +930,7 @@ index a491a07..eaa0270 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,46 @@ struct GameInfo {
+@@ -26,18 +28,48 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
@@ -958,6 +958,8 @@ index a491a07..eaa0270 100644
 +    bool learn_layout = false;
 +    unsigned draw_skip = 0; // StarletOptions::draw_skip
 +    bool late_reads = false; // gx_late_reads
++    // GL thread: hardly any memory is left; gives back what can be spared.
++    void (*memory_tight)() = nullptr;
 +    // Once each: no new picture came for 15 seconds (guest thread), or the program is about to end by a crash, which waits
 +    // up to 20 seconds for this to return. The text holds the registers and where the code went round, or the reason.
 +    void (*stuck)(const std::string& state, bool crashed) = nullptr;
@@ -978,7 +980,7 @@ index a491a07..eaa0270 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..af9e1c7 100644
+index c582959..1aa7b3f 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1006,7 +1008,7 @@ index c582959..af9e1c7 100644
  #include "gcbe/loader.h"
  #include "gcbe/modules.hpp"
  #include "module_entries.hpp"
-@@ -41,6 +45,7 @@
+@@ -41,13 +45,16 @@
  #include <map>
  #include <cstring>
  #include <dlfcn.h>
@@ -1014,7 +1016,8 @@ index c582959..af9e1c7 100644
  #include <fcntl.h>
  #include <functional>
  #include <ctime>
-@@ -48,6 +53,7 @@
++#include <malloc.h>
+ #include <memory>
  #include <mutex>
  #include <optional>
  #include <pthread.h>
@@ -1022,7 +1025,7 @@ index c582959..af9e1c7 100644
  #include <string>
  #include <sys/resource.h>
  #include <sys/stat.h>
-@@ -66,23 +72,40 @@ std::uint64_t thread_cpu_ns() {
+@@ -66,23 +73,40 @@ std::uint64_t thread_cpu_ns() {
      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
      return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
  }
@@ -1074,7 +1077,7 @@ index c582959..af9e1c7 100644
  
  #ifdef GCRT_PROFILE_GENERATE
  extern "C" int __llvm_profile_write_file(void);
-@@ -256,6 +279,7 @@ public:
+@@ -256,6 +280,7 @@ public:
      // GCRT_EFB_DUMP=DIR writes the EFB before every 120th display copy.
      std::string efb_dump;
      unsigned copies = 0;
@@ -1082,7 +1085,7 @@ index c582959..af9e1c7 100644
      void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          try {
              r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
-@@ -264,6 +288,7 @@ public:
+@@ -264,6 +289,7 @@ public:
              // the run.
              static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
              const bool fatal_error = r_.failed();
@@ -1090,7 +1093,7 @@ index c582959..af9e1c7 100644
              if (rejected_[e.what()]++ && !strict && !fatal_error) return;
              log("draw failed: %s\n", e.what());
              log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
-@@ -293,12 +318,18 @@ public:
+@@ -293,12 +319,18 @@ public:
              write_ppm(efb_dump + name, r_.readback(), 640, efb_height_);
              log("efb dump: copy %d,%d %dx%d stride %zu\n", plan.x, plan.y, plan.width, plan.height, plan.stride);
          }
@@ -1112,7 +1115,7 @@ index c582959..af9e1c7 100644
      }
      std::uint32_t peek(bool depth, int x, int y) override { return depth ? r_.peek_depth(x, y) : r_.peek_color(x, y); }
      int snapshot_efb() override { return r_.snapshot_efb(); }
-@@ -306,6 +337,7 @@ public:
+@@ -306,6 +338,7 @@ public:
          return r_.snapshot_efb(starlet::gx::EfbRegion{x, y, width, height});
      }
      void release_snapshot(int index) override { r_.release_snapshot(index); }
@@ -1120,7 +1123,7 @@ index c582959..af9e1c7 100644
      bool snapshot_ready(int index) const override { return r_.snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return depth ? r_.peek_depth_snapshot(index, x, y, value) : r_.peek_color_snapshot(index, x, y, value);
-@@ -322,6 +354,9 @@ public:
+@@ -322,6 +355,9 @@ public:
          }
      }
      void wait_snapshot(int index) override { r_.wait_snapshot(index); }
@@ -1130,7 +1133,7 @@ index c582959..af9e1c7 100644
      bool resident_in(std::uint32_t physical, std::uint32_t size) const override {
          return r_.resident_in(phys(physical), size);
      }
-@@ -331,6 +366,15 @@ public:
+@@ -331,6 +367,15 @@ public:
      }
  
  private:
@@ -1146,7 +1149,7 @@ index c582959..af9e1c7 100644
      sg::GlesRenderer& r_;
      int efb_height_;
      std::map<std::string, unsigned> rejected_;
-@@ -345,15 +389,16 @@ public:
+@@ -345,15 +390,16 @@ public:
          if (on_attach) on_attach();
      }
      void feed(const std::uint8_t* bytes, std::size_t size) override {
@@ -1166,7 +1169,7 @@ index c582959..af9e1c7 100644
      bool snapshot_ready(int index) const override { return inner_->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return inner_->peek_snapshot(index, depth, x, y, value);
-@@ -373,6 +418,14 @@ private:
+@@ -373,6 +419,14 @@ private:
      GxBackend* inner_;
  };
  
@@ -1181,7 +1184,7 @@ index c582959..af9e1c7 100644
  // The libEGL that SDL loaded, and the display of the context current at construction. Empty without EGL.
  struct Egl {
      void* display = nullptr;
-@@ -697,9 +750,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -697,9 +751,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -1195,7 +1198,7 @@ index c582959..af9e1c7 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +773,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +774,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -1215,7 +1218,7 @@ index c582959..af9e1c7 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +825,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +826,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -1225,7 +1228,7 @@ index c582959..af9e1c7 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +839,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +840,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -1245,7 +1248,7 @@ index c582959..af9e1c7 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +859,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +860,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -1254,7 +1257,7 @@ index c582959..af9e1c7 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -798,8 +872,90 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -798,8 +873,90 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  // threads inherit the priority, so call it once the others exist.
  void raise_guest_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -5); }
  
@@ -1345,7 +1348,7 @@ index c582959..af9e1c7 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -880,6 +1036,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +1037,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -1353,7 +1356,7 @@ index c582959..af9e1c7 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1056,35 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1057,39 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -1378,6 +1381,10 @@ index c582959..af9e1c7 100644
 +        limits.direct.texture_bytes = std::max(limits.direct.texture_bytes, limits.direct.texture_bytes_in_use / 2);
 +        limits.direct.textures = 2048;
 +        limits.direct.memory_free = available_memory;
++        limits.direct.memory_tight = [&game] {
++            if (game.memory_tight) game.memory_tight();
++            malloc_trim(0);
++        };
 +        log("textures: up to %zu MB, %zu MB of memory free\n", limits.direct.texture_bytes_in_use >> 20, available >> 20);
 +    }
      limits.direct.program_cache = cache;
@@ -1393,7 +1400,7 @@ index c582959..af9e1c7 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1107,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1112,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1403,7 +1410,7 @@ index c582959..af9e1c7 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,32 +1118,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,32 +1123,36 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1447,7 +1454,7 @@ index c582959..af9e1c7 100644
                                        }
                                    },
                                    [&display] { SDL_GL_MakeCurrent(display.window, nullptr); });
-@@ -978,6 +1155,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -978,6 +1160,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (gx_thread) {
          SDL_GL_MakeCurrent(display.window, nullptr);
          backend.on_attach = [submission, &display] {
@@ -1455,7 +1462,7 @@ index c582959..af9e1c7 100644
              if (std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, display.gl);
              renderer.adopt_thread();
              submission();
-@@ -995,6 +1173,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -995,6 +1178,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -1463,7 +1470,7 @@ index c582959..af9e1c7 100644
      options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) {
          return audio.push(s, frames, rate);
      };
-@@ -1007,7 +1186,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1191,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1472,7 +1479,7 @@ index c582959..af9e1c7 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1194,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1199,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -1617,7 +1624,7 @@ index c582959..af9e1c7 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1334,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1339,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1626,7 +1633,7 @@ index c582959..af9e1c7 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1342,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1347,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1635,17 +1642,21 @@ index c582959..af9e1c7 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1118,6 +1370,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1118,6 +1375,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
-+            log("textures: %zu with %zu MB; per frame %.1f changed, %.1f given up for lack of room; %zu MB of memory free\n",
++            log("textures: %zu with %zu MB; per frame %.1f changed, %.1f given up for lack of room; %zu MB of memory free, "
++                "%llu waits for room\n",
 +                d.textures, d.texture_bytes >> 20, (d.texture_mutations - o.texture_mutations) / f,
-+                (d.textures_crowded_out - o.textures_crowded_out) / f, available_memory() >> 20);
++                (d.textures_crowded_out - o.textures_crowded_out) / f, available_memory() >> 20,
++                static_cast<unsigned long long>(d.upload_waits - o.upload_waits));
++            if (d.frame_tiles != o.frame_tiles)
++                log("small pictures: %.1f per frame drawn beside each other\n", (d.frame_tiles - o.frame_tiles) / f);
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1382,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1391,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1659,7 +1670,7 @@ index c582959..af9e1c7 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1396,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1405,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1689,8 +1700,8 @@ index c582959..af9e1c7 100644
 +                    std::sscanf(line.c_str(), "RssShmem: %llu", &shared);
 +                    std::sscanf(line.c_str(), "VmSwap: %llu", &swapped);
 +                }
-+                log("memory: %llu MB of its own, %llu MB shared, %llu MB swapped out; geometry %zu MB\n", own >> 10,
-+                    shared >> 10, swapped >> 10, d.geometry_bytes >> 20);
++                log("memory: %llu MB of its own, %llu MB shared, %llu MB swapped out; geometry %zu MB, %zu programs\n",
++                    own >> 10, shared >> 10, swapped >> 10, d.geometry_bytes >> 20, std::size_t(d.programs));
 +            }
 +            // Not in the guest thread's time above, which counts only its own work.
 +            log("waits: per frame %.2f ms standing still for %.1f picture reads or writes, longest %.1f ms\n",
@@ -1701,7 +1712,7 @@ index c582959..af9e1c7 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1446,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1455,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -2801,10 +2812,10 @@ index 43fcc4c..c52d830 100644
      std::uint32_t entry_ = 0, bss_address_ = 0, bss_size_ = 0;
 diff --git a/recompiler/kept_registers.cpp b/recompiler/kept_registers.cpp
 new file mode 100644
-index 0000000..d726d94
+index 0000000..72f6031
 --- /dev/null
 +++ b/recompiler/kept_registers.cpp
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,245 @@
 +#include "program.hpp"
 +
 +#include "ppc.hpp"
@@ -2817,7 +2828,8 @@ index 0000000..d726d94
 +// and none reads what a caller left there. Compilers follow it, and the translation relies on it: those registers stay
 +// on the host across a call and a function's own values never reach the context. Hand-written code can use them to pass
 +// values between functions (Rogue Leader's landscape hands the view's planes over in f14-f25). Such functions and their
-+// callers are translated in exact mode instead.
++// callers are translated in exact mode instead. So are the helpers that save and restore registers for others: exact code
++// needs what they load, in this program or in a module that calls them.
 +namespace gcr {
 +namespace {
 +
@@ -2974,8 +2986,15 @@ index 0000000..d726d94
 +        const Function& fn = functions[n];
 +        if (facts[n].skip || helper[n]) continue;
 +        auto& steps = facts[n].steps;
++        bool frame_end = false; // r11 holds the end of the frame, as those helpers want it
 +        const auto call = [&](std::uint32_t target) {
 +            const auto at = program.by_start.find(target);
++            // A module calls the main program's helpers, which can't be seen from here.
++            if (at == program.by_start.end() && frame_end) {
++                Step s;
++                s.t.saves = kKept;
++                steps.push_back(s);
++            }
 +            if (at == program.by_start.end() || at->second == n || facts[at->second].skip) return;
 +            Step s;
 +            if (helper[at->second]) {
@@ -2997,8 +3016,11 @@ index 0000000..d726d94
 +                const std::uint32_t base = i.aa() ? 0 : pc;
 +                const std::uint32_t target = base + static_cast<std::uint32_t>(op == Op::b ? i.li() : i.bd());
 +                if (i.lk() || target < fn.start || target >= fn.end) call(target);
++                if (i.lk()) frame_end = false;
 +                continue;
 +            }
++            if (op == Op::addi && i.rd() == 11) frame_end = i.ra() == 1;
++            else if (op == Op::or_ && i.ra() == 11) frame_end = i.rs() == 1 && i.rb() == 1;
 +            Step s;
 +            s.t = touch(op, i);
 +            s.t.uses &= kKept;
@@ -3030,8 +3052,8 @@ index 0000000..d726d94
 +    }
 +    const auto breaking = [&](std::size_t n) { return facts[n].breaks != 0; };
 +    for (std::size_t n = 0; n < functions.size(); ++n) {
-+        if (facts[n].skip || helper[n]) continue;
-+        if (breaking(n) || std::any_of(facts[n].steps.begin(), facts[n].steps.end(), [&](const Step& s) {
++        if (facts[n].skip) continue;
++        if (helper[n] || breaking(n) || std::any_of(facts[n].steps.begin(), facts[n].steps.end(), [&](const Step& s) {
 +                return s.callee >= 0 && breaking(static_cast<std::size_t>(s.callee));
 +            }))
 +            functions[n].exact = true;
@@ -7522,10 +7544,10 @@ index 0000000..df76097
 +}
 diff --git a/tests/kept_registers_run.cpp b/tests/kept_registers_run.cpp
 new file mode 100644
-index 0000000..e53ed9b
+index 0000000..b1bb18a
 --- /dev/null
 +++ b/tests/kept_registers_run.cpp
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,119 @@
 +// Hand-written code can hand its results back in registers that a function has to preserve, as Rogue Leader's landscape does
 +// in f14-f25. Such a function and its callers keep all registers.
 +// Usage: gc-kept-registers WORK_PREFIX
@@ -7549,6 +7571,10 @@ index 0000000..e53ed9b
 +}
 +constexpr std::uint32_t call(std::uint32_t from, std::uint32_t to) { return 0x48000001u | ((to - from) & 0x03FFFFFCu); }
 +constexpr std::uint32_t kCaller = kMain, kMiddle = kMain + 0x50, kHelper = kMain + 0x68, kUsual = kMain + 0x78;
++// One that keeps r31 over a call to one that saves r30 and r31 through the compiler's helpers and calls the hand-written one.
++constexpr std::uint32_t kOuter = kMain + 0x94, kInner = kOuter + 0x30, kSave = kInner + 0x44, kRestore = kSave + 0xC;
++// In a module, with the helpers in the main program.
++constexpr std::uint32_t kModule = 0x80200000u;
 +
 +dolw::Bytes game() {
 +    const dolw::Words main = {
@@ -7567,8 +7593,23 @@ index 0000000..e53ed9b
 +        // The helper leaves its results in f25 and r14.
 +        0xEF21082Au, 0x39C30007u, kBlr, 0x60000000u, // fadds f25,f1,f1; addi r14,r3,7
 +        // One as a compiler makes it: keeps r31 in its frame.
-+        0x9421FFF0u, 0x93E1000Cu, 0x3BE30001u, 0x7FE3FB78u, 0x83E1000Cu, 0x38210010u, kBlr};
++        0x9421FFF0u, 0x93E1000Cu, 0x3BE30001u, 0x7FE3FB78u, 0x83E1000Cu, 0x38210010u, kBlr,
++        // kOuter: r31 = 77, call, return r31.
++        0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x93E1000Cu, 0x3BE0004Du, call(kOuter + 0x14, kInner), 0x7FE3FB78u,
++        0x83E1000Cu, 0x80010014u, 0x7C0803A6u, 0x38210010u, kBlr,
++        // kInner
++        0x9421FFE0u, 0x7C0802A6u, 0x90010024u, 0x39610020u, call(kInner + 0x10, kSave), // addi r11,r1,32
++        0x3BE00005u, 0x3BC00006u, call(kInner + 0x1C, kHelper), 0x7C7FF214u,           // r31 = 5; r30 = 6; ..; add r3,r31,r30
++        0x39610020u, call(kInner + 0x28, kRestore), 0x80010024u, 0x7C0803A6u, 0x38210020u, kBlr, 0x60000000u, 0x60000000u,
++        0x93CBFFF8u, 0x93EBFFFCu, kBlr,  // kSave: stw r30,-8(r11); stw r31,-4(r11)
++        0x83CBFFF8u, 0x83EBFFFCu, kBlr}; // kRestore
 +    return dolw::image(kMain, main, kData, dolw::Bytes(0x40));
++}
++dolw::Bytes module() {
++    const dolw::Words code = {0x9421FFE0u, 0x7C0802A6u, 0x90010024u, 0x39610020u, call(kModule + 0x10, kSave),
++                              0x3BE00005u, 0x3BC00006u, 0x7C7FF214u, 0x39610020u, call(kModule + 0x24, kRestore),
++                              0x80010024u, 0x7C0803A6u, 0x38210020u, kBlr};
++    return dolw::image(kModule, code, kModule + 0x1000, dolw::Bytes(0x40));
 +}
 +} // namespace
 +
@@ -7588,6 +7629,14 @@ index 0000000..e53ed9b
 +    };
 +    check(exact(kHelper) == 1 && exact(kMiddle) == 1 && exact(kCaller) == 1, "the helper and its callers keep registers");
 +    check(exact(kUsual) == 0, "a compiler's function does not");
++    check(exact(kOuter) == 1 && exact(kInner) == 1 && exact(kSave) == 1 && exact(kRestore) == 1,
++          "the helpers that save and restore registers do");
++    gcr::Image other;
++    gcr::Program part;
++    check(other.load_dol_bytes(module(), error) &&
++              gcr::build_program(other, gcr::discovered_symbols(gcr::discover_functions(other)), {}, {}, part, error) &&
++              !part.functions.empty() && !part.functions[0].exact,
++          "nor does a module's that saves registers through the main program's helpers");
 +
 +    gcbe::Request request;
 +    request.dol_bytes = game();
@@ -7611,6 +7660,9 @@ index 0000000..e53ed9b
 +        check(c.r[3] == 28, "the integer result arrives");
 +        check(c.f[1] == 7.5, "the float result arrives");
 +        check(c.r[14] == 1400 && c.f[25] == 99, "and the caller puts the registers back");
++        c.r[1] = kStack;
++        gc_call(&c, kOuter);
++        check(c.r[3] == 77, "a register that a helper restores reaches a caller that keeps all registers");
 +    }
 +    std::printf("kept registers: %d failures\n", failures);
 +    return failures != 0;

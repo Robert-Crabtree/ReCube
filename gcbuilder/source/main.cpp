@@ -96,6 +96,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.layout = tuning(id, ".layout");
     game.program_list = tuning(id, ".programs");
     game.learn_layout = true;
+    game.memory_tight = driver_memory::relief;
     static std::string playing;
     playing = id;
     game.stuck = [](const std::string& state, bool crashed) { report::save_stuck(".", playing, state, crashed); };

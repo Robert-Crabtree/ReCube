@@ -3,6 +3,7 @@
 // mapping of the wrong one shows.
 #include "../driver_memory.hpp"
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +46,7 @@ std::map<void*, std::size_t> mappings;
 std::uint64_t calls = 0, maps = 0;
 std::uint64_t move_by = 0;
 bool parts = false;
+std::uint64_t memory = ~std::uint64_t{0}; // of the device, less what is put aside with its knowledge
 
 int fake_ioctl(int fd, unsigned long request, ...) {
     va_list list;
@@ -57,7 +59,12 @@ int fake_ioctl(int fd, unsigned long request, ...) {
     switch (request) {
     case 0xC0186442: { // create: size, flags, handle, pad, offset
         const std::uint64_t size = a[0];
-        std::uint64_t at;
+        std::uint64_t taken = size, at;
+        for (const auto& [h, b] : alive) taken += b.dont_need ? 0 : b.size;
+        if (taken > memory) {
+            errno = ENOMEM;
+            return -1;
+        }
         if (auto f = free_places.find(size); f != free_places.end()) {
             at = f->second;
             free_places.erase(f);
@@ -276,6 +283,22 @@ int main() {
     unmap(c);
     close_buffer(c);
     CHECK(mappings.empty());
+
+    // No memory for a new buffer until the kernel hears of those put aside.
+    Buffer e = create(1 << 16), f = create(1 << 16);
+    advise(e, 1);
+    CHECK(!alive[e.handle].dont_need && driver_memory::stats().aside == e.size);
+    memory = 2 << 16;
+    Buffer g = create(1 << 16);
+    CHECK(alive[e.handle].dont_need && !alive[f.handle].dont_need && driver_memory::stats().aside == 0);
+    CHECK(driver_memory::stats().refused == 1);
+    advise(e, 0);
+    CHECK(!alive[e.handle].dont_need);
+    memory = ~std::uint64_t{0};
+    advise(f, 1);
+    driver_memory::relief();
+    CHECK(alive[f.handle].dont_need);
+    for (const Buffer& x : {e, f, g}) close_buffer(x);
 
     // The kernel's answer changes: nothing is kept from there on.
     Buffer d = create(1 << 12);
