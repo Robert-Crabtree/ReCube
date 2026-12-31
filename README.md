@@ -56,6 +56,11 @@ finding that out each time took about half of the drawing thread's time. The lin
 work too, and every game spends a few percent less time on ReCube's own bookkeeping. Not measured on the handheld yet. Every recomp is
 recompiled once at its next start.
 
+Test 53 is for a crash of Rogue Leader: when the handheld was busy, the game's sound library got its turn too late, silenced everything, and then
+used a sound channel that doesn't exist. The library is told now that it is on time, and the sound gets its turn while the game waits for the
+graphics. The graphics thread also has a little less work per point and per texture, and the file ReCube saves after a crash needs about
+1 MB of memory instead of up to 100. Not tried on the handheld yet. Every recomp is recompiled once at its next start.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games
