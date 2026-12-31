@@ -16,6 +16,7 @@ recomps/
 
 # The app's own data and builds
 gcbuilder/gcbuilder
+gcbuilder/driver/
 gcbuilder/conf/
 gcbuilder/saves/
 gcbuilder/log.*
@@ -33,6 +34,7 @@ pictures/
 
 # The engine, the build folders and the release
 .engine/
+.driver/
 .build/
 .build-tests/
 release/

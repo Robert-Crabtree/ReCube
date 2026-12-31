@@ -14,7 +14,7 @@ bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
 struct Video {
     bool half_size, present_thread;
     unsigned skip_one_in; // of the pictures; 0 draws them all, gcrt::kAutoSkip lets the engine decide
-    bool safe_drawing;
+    bool safe_drawing, own_driver;
 };
 Video load(const std::string& game_id);
 // Once the game's window is on its panel. Without a second panel all of this does nothing.

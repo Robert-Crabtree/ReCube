@@ -37,6 +37,9 @@ done
 folder="$root/gcbuilder"
 [ -x "$folder/gcbuilder" ] || { echo "No program in the folder"; exit 1; }
 [ -d "$folder/games" ] || { echo "No games folder"; exit 1; }
+for file in version libEGL.so.1 libGLESv2.so.2 libgbm.so.1 gbm/dri_gbm.so "libgallium-$(cat "$folder/driver/version").so"; do
+    [ -s "$folder/driver/$file" ] || { echo "The driver's $file is missing"; exit 1; }
+done
 [ -d "$folder/source/engine" ] || { echo "The engine's source is missing"; exit 1; }
 [ -f "$folder/source/engine/LICENSE" ] || { echo "The engine's licence is missing"; exit 1; }
 

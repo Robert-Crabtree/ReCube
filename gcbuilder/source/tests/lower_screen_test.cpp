@@ -36,7 +36,7 @@ static std::string dir;
 static volatile sig_atomic_t quits;
 static constexpr int row(int n) { return 96 + n * 72 + 30; }
 enum { kFastY = row(0), kPadY = row(1), kWrongY = row(2), kHomeY = row(3), kQuitY = row(4), kCloseY = row(5) };
-enum { kSkipY = row(0), kFpsY = row(3), kTempY = row(4), kFastBackY = row(5) };                                   // Speed and picture
+enum { kSkipY = row(0), kFpsY = row(4), kTempY = row(5), kFastBackY = row(6) };                                   // Speed and picture
 enum { kButtonsY = row(0), kSwapY = row(1), kTouchZY = row(2), kSideY = row(3), kSizeY = row(4), kPadBackY = row(6) }; // Controls
 static bool marker() { char p[512]{}; (void)!readlink("/proc/self/exe", p, 500); std::string s(p); s = s.substr(0, s.rfind('/')) + "/conf/quit"; const bool is = !access(s.c_str(), F_OK); unlink(s.c_str()); return is; }
 static void ev(int fd, int type, int code, int value) { input_event e{}; e.type = type; e.code = code; e.value = value; (void)!write(fd, &e, sizeof e); }
@@ -71,7 +71,7 @@ int main() {
     press(PAD_A); shot("4-fast"); check(!skip, "nothing changed yet"); press(PAD_A); check(!skip, "off"); press(PAD_A); check(skip == 2, "frame skip works at once"); shot("4-skip2");
     for (unsigned n : {3u, 4u, 5u, 6u}) { press(PAD_RIGHT); check(skip == n, "one in more"); } shot("4-skip6");
     press(PAD_RIGHT); check(skip == kAutoSkip, "round to automatic"); press(PAD_LEFT); check(skip == 6, "and back"); press(PAD_LEFT); press(PAD_LEFT); press(PAD_LEFT); check(skip == 3, "1 in 3");
-    press(PAD_DOWN); press(PAD_A); press(PAD_DOWN); press(PAD_A); shot("4-video");
+    press(PAD_DOWN); press(PAD_A); press(PAD_DOWN); press(PAD_DOWN); press(PAD_A); shot("4-video");
     tap(500, kFpsY); shot("4-fps-row"); press(PAD_B); check(!read_pad(PAD_X).buttons, "B goes back a page, not to the game"); read_pad(); shot("4-back");
     press(PAD_DOWN); press(PAD_A); shot("5-controls"); press(PAD_UP); press(PAD_UP); press(PAD_UP); press(PAD_RIGHT); shot("5-large"); press(PAD_DOWN); press(PAD_DOWN); shot("5-back-row"); press(PAD_A); shot("5-menu");
     press(PAD_B); check(read_pad(PAD_X).buttons == PAD_X, "B closes; buttons work again");

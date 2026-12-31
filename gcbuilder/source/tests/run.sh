@@ -12,15 +12,17 @@ SDL="-l:libSDL2-2.0.so.0 -lpthread"
     clang -O2 -DZSTD_DISABLE_ASM=1 -c "$f" -o "$S/z-$(basename "$f" .c).o" || exit 1; done; ld -r -o "$S/zstd.o" "$S"/z-*.o; }
 DISC="$Z/src/disc/image.cpp $Z/src/disc/compact.cpp $Z/src/disc/fst.cpp $Z/src/disc/sha1.cpp $S/zstd.o -l:libz.so.1"
 clang -shared -fPIC -o "$S/shim.so" tests/shim.c $I -ldl || exit 1
-$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp -o "$S/lstest" $SDL -l:libz.so.1 &
+$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/lower_screen_test.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver.cpp -o "$S/lstest" $SDL -l:libz.so.1 &
 A=$!; $CXX $I tests/library_test.cpp library.cpp $DISC -lpthread -o "$S/libtest" & B=$!
-$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp \
+$CXX "-DFONT_BIN=\"$PWD/font.bin\"" $I tests/home_test.cpp home.cpp library.cpp gl_canvas.cpp lower_screen.cpp panel.cpp canvas.cpp report.cpp driver.cpp \
     $DISC -o "$S/hometest" $SDL -l:libGLESv2.so.2 & C=$!
 $CXX $I tests/driver_memory_test.cpp driver_memory.cpp -o "$S/drivertest" -lpthread -ldl & D=$!
 $CXX $I tests/cores_test.cpp cores.cpp -o "$S/corestest" & F=$!
-wait $A && wait $B && wait $C && wait $D && wait $F || exit 1
+mkdir -p "$S/driver-test"; $CXX $I tests/driver_test.cpp driver.cpp -o "$S/driver-test/test" & G=$!
+wait $A && wait $B && wait $C && wait $D && wait $F && wait $G || exit 1
 "$S/drivertest" || exit 1
 "$S/corestest" "$S/cores" || exit 1
+tests/driver.sh "$S/driver-test" || exit 1
 rm -rf "$S/touch" "$S/keys" "$S/pad" "$S/conf" "$S/gc"
 python3 -I tests/make-discs.py "$S/gc" && "$S/libtest" "$S/gc" || exit 1
 SHIM="$S" LD_PRELOAD="$S/shim.so" "$S/lstest" || exit 1

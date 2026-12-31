@@ -370,7 +370,7 @@ void log(std::uint64_t frames) {
     static Stats before;
     static std::uint64_t frames_before = 0;
     const Stats now = stats();
-    if (now.reused != before.reused && frames > frames_before) {
+    if (now.saved != before.saved && frames > frames_before) {
         const double n = double(frames - frames_before);
         std::printf("driver: per frame %.1f buffers taken out of its store with their old mapping, %.1f kernel calls "
                     "saved; %.1f MB mapped and not in use; %zu MB of buffers, %zu MB of them put aside\n",

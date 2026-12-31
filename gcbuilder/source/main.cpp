@@ -1,6 +1,7 @@
 // ReCube: the home screen, and the player for one recomp. Games run through gekko-recomp.
 #include "canvas.hpp"
 #include "cores.hpp"
+#include "driver.hpp"
 #include "driver_memory.hpp"
 #include "gcrt/frontend.hpp"
 #include "gcrt/gx_starlet.hpp"
@@ -100,15 +101,20 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.memory_tight = driver_memory::relief;
     static std::string playing;
     playing = id;
-    game.stuck = [](const std::string& state, bool crashed) { report::save_stuck(".", playing, state, crashed); };
+    game.stuck = [](const std::string& state, bool crashed) {
+        if (crashed) driver::trouble();
+        report::save_stuck(".", playing, state, crashed);
+    };
     game.display_ready = [] {
         show_credits();
+        driver::works();
         lower_screen::open(SDL_GL_GetCurrentWindow());
     };
     game.pad = lower_screen::pad;
     game.retrace = [](std::uint64_t field) {
         quit_buttons();
         lower_screen::field(field);
+        if (field == 1800) driver::proven(); // half a minute
         if (field % 1200 == 600) {
             driver_memory::log(gcrt::gx_stats().display_copies);
             cores::log();
@@ -169,6 +175,7 @@ int run_play(int argc, char** argv) {
                 std::vector<char*> args{argv[0], disc.data(), argv[3], cache.data()};
                 args.insert(args.end(), argv + 4, argv + argc);
                 const lower_screen::Video video = lower_screen::load(r.id);
+                driver::use(video.own_driver, argv);
                 driver_memory::keep(video.present_thread);
                 cores::keep_awake(video.present_thread);
                 return gcrt::run_frontend(game_info(r.id, video), int(args.size()), args.data());

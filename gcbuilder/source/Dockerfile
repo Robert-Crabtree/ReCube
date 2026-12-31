@@ -31,7 +31,7 @@ RUN printf '%s\n' \
 # libstdc++-14-dev also bring the start-up files the linker needs.
 #
 # The arm64 libraries are the ones the program links against; the host's own are for the tests. qemu-user-static is
-# for the check that the program starts.
+# for the check that the program starts. meson, bison, flex and the Python modules are for the graphics driver.
 RUN dpkg --add-architecture arm64 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -48,12 +48,22 @@ RUN dpkg --add-architecture arm64 \
       lld \
       binutils \
       qemu-user-static \
+      llvm \
+      meson \
+      pkg-config \
+      python3-mako \
+      python3-packaging \
+      python3-yaml \
+      bison \
+      flex \
+      binutils-aarch64-linux-gnu \
       libgcc-14-dev:arm64 \
       libstdc++-14-dev:arm64 \
       libc6-dev:arm64 \
       libsdl2-dev:arm64 \
       libgles2-mesa-dev:arm64 \
       zlib1g-dev:arm64 \
+      libdrm-dev:arm64 \
       libsdl2-dev \
       libgles-dev \
       libgles2-mesa-dev \

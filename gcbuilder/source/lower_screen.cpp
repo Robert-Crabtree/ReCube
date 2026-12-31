@@ -1,5 +1,6 @@
 #include "lower_screen.hpp"
 
+#include "driver.hpp"
 #include "gcrt/gx_starlet.hpp"
 #include "gcrt/input.hpp"
 #include "panel.hpp"
@@ -45,8 +46,8 @@ struct Setting {
     const char* help;
     bool per_game = false;
 };
-enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kSettings };
-bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe; }
+enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kDriver, kSettings };
+bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe || n == kDriver; }
 Setting settings[kSettings] = {
     {"picture", "Picture", {"Sharp", "Faster"}, 0, "Faster draws at half the size: blurrier, less work for the graphics chip.", true},
     {"speed_boost", "Speed boost", {"Off", "On"}, 1, "The game waits less for the graphics chip. Turn it off if the picture misbehaves.", true},
@@ -57,6 +58,7 @@ Setting settings[kSettings] = {
     {"cstick_size", "C-stick size", {"Small", "Medium", "Large"}, 1, "How large the touch C-stick is."},
     {"cstick_sensitivity", "C-stick sensitivity", {"Low", "Normal", "High"}, 1, "High needs a shorter push of the finger."},
     {"safe_drawing", "Safe drawing", {"Off", "On"}, 0, "The slow, plain way to draw.", true},
+    {"graphics_driver", "Graphics driver", {"BananaOS's", "ReCube's"}, 1, "ReCube's is made for these games. Try the other one if the picture misbehaves.", true},
 };
 
 // ---- which key does what, per game. A key is a bit; a GameCube button holds the keys that press it.
@@ -436,7 +438,7 @@ private:
              {kHome, 0, "Return to ReCube", "Ends the game and shows your recomps."},
              {kQuit, 0, "Quit to BananaOS", "Ends the game and ReCube."},
              {kClose, 0, "Close", "Back to the game. The Anbernic button does the same."}},
-            {{kSetting, kSkip}, {kSetting, kBoost}, {kSetting, kPicture}, {kSetting, kFps}, {kSetting, kTemp}, {kBackToMenu, 0, "Back"}},
+            {{kSetting, kSkip}, {kSetting, kBoost}, {kSetting, kDriver}, {kSetting, kPicture}, {kSetting, kFps}, {kSetting, kTemp}, {kBackToMenu, 0, "Back"}},
             {{kOpen, kButtons, "Buttons", "Which key is which button of the GameCube."},
              {kSwap, 0, "Stick and D-pad", "Swapped: the D-pad moves you, and the stick is the D-pad."},
              {kTouchZ, 0, "Touch Z button", "The corner of this screen where the Z button is."},
@@ -522,6 +524,7 @@ private:
         const int count = int(settings[n].choices.size());
         settings[n].value = (settings[n].value + by + count) % count;
         if (n == kSkip) set_skip();
+        if (n == kDriver) driver::forget();
     }
     // Left and right change what has a value; A does that too, or what the row says.
     bool change(const Item& item, int by) {
@@ -748,8 +751,10 @@ private:
         }
     }
     static std::string choice(int n) {
+        if (n == kDriver && driver::gave_way()) return "BananaOS's (automatic)";
+        const int now = n == kDriver ? driver::running() : running[n];
         return settings[n].choices[std::size_t(settings[n].value)] +
-               std::string(at_next_start(n) && settings[n].value != running[n] ? " (from the next start)" : "");
+               std::string(at_next_start(n) && settings[n].value != now ? " (from the next start)" : "");
     }
     void draw_menu() {
         using Font = Canvas::Font;
@@ -797,7 +802,7 @@ Video load(const std::string& id) {
     std::printf("Settings: picture %s, speed boost %s, frame skip %s, safe drawing %s\n",
                 settings[kPicture].choices[std::size_t(running[kPicture])], running[kBoost] ? "on" : "off",
                 settings[kSkip].choices[std::size_t(running[kSkip])], running[kSafe] ? "on" : "off");
-    return {running[kPicture] == 1, running[kBoost] == 1, skip_one_in(), running[kSafe] == 1};
+    return {running[kPicture] == 1, running[kBoost] == 1, skip_one_in(), running[kSafe] == 1, running[kDriver] == 1};
 }
 
 void open(SDL_Window* window) {

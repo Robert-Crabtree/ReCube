@@ -1,0 +1,202 @@
+diff --git a/VERSION b/VERSION
+index 864798c..ab69e85 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-25.0.7
++25.0.7-recube1
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index 712987e..712e122 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -121,9 +121,13 @@ err_alloc:
+    return NULL;
+ }
+ 
++static void panfrost_bo_munmap(struct panfrost_bo *bo);
++
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
++   panfrost_bo_munmap(bo);
++
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -458,9 +462,9 @@ panfrost_bo_unreference(struct panfrost_bo *bo)
+     * lock, let's make sure it's still not referenced before freeing it.
+     */
+    if (p_atomic_read(&bo->refcnt) == 0) {
+-      /* When the reference count goes to zero, we need to cleanup */
+-      panfrost_bo_munmap(bo);
+-
++      /* The mapping stays while the BO is in the cache: mapping it again and
++       * faulting its pages back in costs more than all else here.
++       */
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,
+                                panfrost_bo_size(bo));
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index 2ef5af4..e4946b9 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -2907,14 +2907,21 @@ panfrost_update_state_3d(struct panfrost_batch *batch)
+       vstate->attr_depends_on_base_instance_mask &
+       BITFIELD_MASK(vs->info.attributes_read_count);
+ 
++   /* The attribute buffers of an instanced draw hold its padded vertex count.
++    * Without this a second model from the same buffers is read with the first
++    * one's count (Mesa 26.2.4 always re-emits them). */
++   unsigned padded_count = ctx->instance_count > 1 ? ctx->padded_count : 0;
++
+    /* Vertex data, vertex shader and images accessed by the vertex shader have
+     * an impact on the attributes array, we need to re-emit anytime one of these
+     * parameters changes. */
+    if ((dirty & PAN_DIRTY_VERTEX) ||
++       padded_count != ctx->emitted_padded_count ||
+        (vt_shader_dirty & (PAN_DIRTY_STAGE_IMAGE | PAN_DIRTY_STAGE_SHADER)) ||
+        attr_offsetted_by_instance_base) {
+       batch->attribs[PIPE_SHADER_VERTEX] = panfrost_emit_vertex_data(
+          batch, &batch->attrib_bufs[PIPE_SHADER_VERTEX]);
++      ctx->emitted_padded_count = padded_count;
+    }
+ #endif
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index 2b2fb01..3be4446 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -180,6 +180,10 @@ struct panfrost_context {
+     * it is disabled, just equal to plain vertex count */
+    unsigned padded_count;
+ 
++   /* The padded count the emitted attribute buffers hold, 0 when they are
++    * those of a draw without instances */
++   unsigned emitted_padded_count;
++
+    struct panfrost_constant_buffer constant_buffer[PIPE_SHADER_TYPES];
+    struct panfrost_rasterizer *rasterizer;
+    struct panfrost_vertex_state *vertex;
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+index 9437f56..6920acf 100644
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -158,6 +158,37 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
+ static void panfrost_batch_submit(struct panfrost_context *ctx,
+                                   struct panfrost_batch *batch);
+ 
++static bool
++panfrost_same_surface(const struct pipe_surface *a, const struct pipe_surface *b)
++{
++   return a == b ||
++          (a && b && a->texture == b->texture && a->format == b->format &&
++           a->nr_samples == b->nr_samples &&
++           a->u.tex.level == b->u.tex.level &&
++           a->u.tex.first_layer == b->u.tex.first_layer &&
++           a->u.tex.last_layer == b->u.tex.last_layer);
++}
++
++/* Every blit makes surfaces of its own, the batch of the last one into the
++ * same images is still the one to use. */
++static bool
++panfrost_same_framebuffer(const struct pipe_framebuffer_state *a,
++                          const struct pipe_framebuffer_state *b)
++{
++   if (a->width != b->width || a->height != b->height ||
++       a->samples != b->samples || a->layers != b->layers ||
++       a->nr_cbufs != b->nr_cbufs || a->resolve != b->resolve ||
++       a->viewmask != b->viewmask)
++      return false;
++
++   for (unsigned i = 0; i < a->nr_cbufs; i++) {
++      if (!panfrost_same_surface(a->cbufs[i], b->cbufs[i]))
++         return false;
++   }
++
++   return panfrost_same_surface(a->zsbuf, b->zsbuf);
++}
++
+ static struct panfrost_batch *
+ panfrost_get_batch(struct panfrost_context *ctx,
+                    const struct pipe_framebuffer_state *key)
+@@ -166,7 +197,7 @@ panfrost_get_batch(struct panfrost_context *ctx,
+ 
+    for (unsigned i = 0; i < PAN_MAX_BATCHES; i++) {
+       if (ctx->batches.slots[i].seqnum &&
+-          util_framebuffer_state_equal(&ctx->batches.slots[i].key, key)) {
++          panfrost_same_framebuffer(&ctx->batches.slots[i].key, key)) {
+          /* We found a match, increase the seqnum for the LRU
+           * eviction logic.
+           */
+@@ -208,8 +239,8 @@ panfrost_get_batch_for_fbo(struct panfrost_context *ctx)
+    /* If we already began rendering, use that */
+ 
+    if (ctx->batch) {
+-      assert(util_framebuffer_state_equal(&ctx->batch->key,
+-                                          &ctx->pipe_framebuffer));
++      assert(panfrost_same_framebuffer(&ctx->batch->key,
++                                       &ctx->pipe_framebuffer));
+       return ctx->batch;
+    }
+ 
+diff --git a/src/panfrost/compiler/bi_ra.c b/src/panfrost/compiler/bi_ra.c
+index 486180e..49ce881 100644
+--- a/src/panfrost/compiler/bi_ra.c
++++ b/src/panfrost/compiler/bi_ra.c
+@@ -370,6 +370,14 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+          l->affinity[node] &= affinity;
+ 
+          for (unsigned i = 0; i < node_count; ++i) {
++            /* Most nodes are dead at any one time, skip them by the word */
++            uint64_t word;
++            if (i + sizeof(word) <= node_count &&
++                (memcpy(&word, live + i, sizeof(word)), !word)) {
++               i += sizeof(word) - 1;
++               continue;
++            }
++
+             uint8_t r = live[i];
+ 
+             /* Nodes only interfere if they occupy
+diff --git a/src/panfrost/lib/genxml/pan_pack_helpers.h b/src/panfrost/lib/genxml/pan_pack_helpers.h
+index 6355420..bc71317 100644
+--- a/src/panfrost/lib/genxml/pan_pack_helpers.h
++++ b/src/panfrost/lib/genxml/pan_pack_helpers.h
+@@ -98,10 +98,10 @@ __gen_padded(uint32_t v, uint32_t start, uint32_t end)
+         }))
+ 
+ #define pan_cast_and_pack(dst, T, name)                                        \
+-   pan_pack((PREFIX2(T, PACKED_T) *)dst, T, name)
++   pan_pack((PREFIX2(T, PACKED_T) *)(dst), T, name)
+ 
+ #define pan_cast_and_pack_nodefaults(dst, T, name)                             \
+-   pan_pack_nodefaults((PREFIX2(T, PACKED_T) *)dst, T, name)
++   pan_pack_nodefaults((PREFIX2(T, PACKED_T) *)(dst), T, name)
+ 
+ #define pan_unpack(src, T, name)                                               \
+    UNUSED struct PREFIX1(T) name;                                              \
+diff --git a/src/panfrost/lib/pan_util.h b/src/panfrost/lib/pan_util.h
+index a4b8deb..311892f 100644
+--- a/src/panfrost/lib/pan_util.h
++++ b/src/panfrost/lib/pan_util.h
+@@ -85,7 +85,19 @@ pan_select_tiler_hierarchy_mask(unsigned width, unsigned height,
+ {
+    uint32_t max_fb_wh = MAX2(width, height);
+    uint32_t last_hierarchy_bit = util_last_bit(DIV_ROUND_UP(max_fb_wh, 16));
+-   uint32_t hierarchy_mask = BITFIELD_MASK(max_levels);
++   uint32_t hierarchy_mask;
++
++   if (max_levels < 8) {
++      /* spread the bits out somewhat */
++      static uint32_t default_mask[] = {
++         0, 0x80, 0x82, 0xa2,
++         0xaa, 0xea, 0xee, 0xfe
++      };
++      hierarchy_mask = default_mask[max_levels];
++      max_levels = 8; /* the high bit of the mask is always set */
++   } else {
++      hierarchy_mask = BITFIELD_MASK(max_levels);
++   }
+ 
+    /* Always enable the level covering the whole FB, and disable the finest
+     * levels if we don't have enough to cover everything.

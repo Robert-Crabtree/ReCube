@@ -44,6 +44,11 @@ Test 48 is speed work for every game, with the same pictures: far fewer buffers 
 Test 49 goes on with that. ReCube no longer copies about 340 KB of the game's memory for every picture in games such as Double Dash, the processor's cores stay out of their deep sleep while a game plays, the drawing threads come before less urgent work, and the program is optimised as a whole. Not measured on the handheld yet either.
 
 Test 50 is for The Sims: Bustin' Out, which closed right after its start (not yet confirmed).
+Test 51 brings a graphics driver of its own: the one BananaOS uses (Mesa 25.0.7), arranged for the games ReCube plays, so that the processor
+spends less time in it. BananaOS itself is not changed. If no picture comes up with it, or a game crashes in its first half minute, ReCube goes back to
+BananaOS's by itself; Speed and picture > Graphics driver chooses by hand. In a model on a PC the driver has about 30 to 43% fewer cache misses for code
+and about 25% fewer instructions; how much faster games run on the handheld is not measured yet.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## You need your own games
@@ -63,10 +68,11 @@ finished `gcbuilder` program in the `gcbuilder` folder, then copy that folder an
 
 The build runs in a Docker image: [gcbuilder/source/Dockerfile](gcbuilder/source/Dockerfile) is the environment (the
 tools and the libraries of the handheld), and `make.sh` runs the steps in it — `build.sh` builds the program, `test.sh`
-runs the tests, `package.sh` makes the release zip. The release holds the `gcbuilder` folder and `ReCube.sh`, for the
+runs the tests, `driver.sh` builds the graphics driver, `package.sh` makes the release zip. The release holds the `gcbuilder` folder and `ReCube.sh`, for the
 card's `roms/ports`. The CI does the same and publishes a release with every build of the branch and with every tag.
 
 ## License
 
 [GPLv3](LICENSE). The font is DejaVu ([license](gcbuilder/source/FONT-LICENSE.txt)), and zlib is linked in
-([license](gcbuilder/source/ZLIB-LICENSE.txt)).
+([license](gcbuilder/source/ZLIB-LICENSE.txt)). The graphics driver is [Mesa](https://www.mesa3d.org)'s, mostly MIT, with changes and measurements from
+[Pocket Native](https://github.com/whovian64/pocket-native) (MIT); see [gcbuilder/source/driver/README.txt](gcbuilder/source/driver/README.txt).

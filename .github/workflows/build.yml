@@ -52,6 +52,20 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
             ${{ env.IMAGE }} /work/gcbuilder/source/build.sh
 
+      # Mesa takes a few minutes to build and seldom changes, so the finished driver is kept.
+      - name: the driver, if it was built before
+        uses: actions/cache@v4
+        with:
+          path: |
+            .driver/driver
+            .driver/done
+          key: driver-${{ hashFiles('gcbuilder/source/driver.sh', 'gcbuilder/source/driver/*', 'gcbuilder/source/Dockerfile') }}
+
+      - name: build the driver
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
+            ${{ env.IMAGE }} /work/gcbuilder/source/driver.sh
+
       - name: pack the release
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \

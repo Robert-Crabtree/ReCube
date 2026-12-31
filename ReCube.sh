@@ -7,7 +7,7 @@ mkdir -p conf
 [ -s log.txt ] && tail -c 1000000 log.txt > log.tmp && mv log.tmp log.txt
 rm -f log.tmp
 exec >> log.txt 2>&1
-echo; echo "ReCube test 50, $(date)"; grep MemAvailable /proc/meminfo
+echo; echo "ReCube test 51, $(date)"; grep MemAvailable /proc/meminfo
 
 # roms/gc on this card, and on the second card when there is one.
 GC=("$(cd "$APP/../.." && pwd)/gc")
@@ -64,6 +64,15 @@ while :; do
   ./gcbuilder play conf/choice "$SAVES"
   last=$?
   echo "The game ended with code $last"
+  # It ended before its first picture with ReCube's graphics driver: once more, which takes BananaOS's (driver.cpp).
+  case "$last $(cat conf/driver 2>/dev/null)" in
+    "0 "*) ;;
+    *" starting "* | *" again "*)
+      echo "Again, with BananaOS's graphics driver"
+      ./gcbuilder play conf/choice "$SAVES"
+      last=$?
+      echo "The game ended with code $last" ;;
+  esac
   [ -e conf/quit ] && break # "Quit to BananaOS" in the game's menu
 done
 rm -f conf/quit
