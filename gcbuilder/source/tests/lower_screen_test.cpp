@@ -179,19 +179,22 @@ int main() {
     {
         const auto pixel = [](int x, int y) { unsigned v = 0; FILE* f = fopen((dir + "/panel").c_str(), "rb"); fseek(f, long(y) * (1024 * 4 + 256) + x * 4, SEEK_SET); (void)!fread(&v, 4, 1, f); fclose(f); return v & 0xffffff; };
         const auto icon = [] { tap(82, 768 - 62); };
+        // The homemade programs take up to a tenth of a second to fill the screen, and see the keys only before they begin.
+        const auto settle_gba = [] { usleep(400000); };
         check(!lower_screen::load("GTST01").game_boy && lower_screen::load("GAFE01").game_boy, "a GBA for Animal Crossing, not for others at first"); lower_screen::load("GTST01");
         icon(); finger(3, 1020, 384); check(read_pad().cstick_x == 228, "no icon without one"); lift(3);
         Cable cable{gba_port::socket(lower_screen::wake_up)}; check(!cable.gba->connected(), "the socket is empty at first"); gba_port::insert(""); gba_port::plug_in(true); check(cable.gba->connected(), "plugged in"); key(BTN_Z); read_pad(); shot("g0-menu"); tap(500, kAdvanceY); shot("g0-page"); key(BTN_Z); read_pad(); read_pad(); shot("g1-icon");
         icon(); shot("g2-waiting"); finger(3, 1020, 384); check(read_pad().cstick_x == 128, "the icon shows the GBA, without a C-stick"); lift(3); check(read_pad(PAD_A).buttons == PAD_A, "the game keeps the buttons"); read_pad();
         icon(); finger(3, 1020, 384); check(read_pad().cstick_x == 228, "the icon again: the C-stick is back"); lift(3); tap(793, 92); check(read_pad().buttons == PAD_Z, "and Z"); read_pad();
-        check(cable.boot(), "a program over the cable"); settle(); settle(); check(gba_port::playing(), "it runs"); shot("g3-icon-running");
-        icon(); settle(); shot("g4-picture"); const unsigned none = pixel(500, 300); check(none != 0x14151c && none == pixel(40, 5) && none == pixel(985, 635), "its picture fills its place");
-        p = read_pad(PAD_A); settle(); const unsigned a = pixel(500, 300); check(!p.buttons && p.connected && a != none, "the icon gives it the buttons, and only it"); shot("g5-keys");
-        read_pad(PAD_B); settle(); const unsigned b = pixel(500, 300); check(b != none && b != a, "B"); read_pad(PAD_UP); settle(); const unsigned up = pixel(500, 300); PadState st{}; st.connected = true; st.stick_x = 128; st.stick_y = 255; lower_screen::pad(st); settle(); check(up != none && pixel(500, 300) == up && st.stick_y == 128, "the stick is its D-pad too"); read_pad(); settle(); check(pixel(500, 300) == none, "let go");
-        key(BTN_Z); read_pad(); shot("g6-menu"); key(BTN_Z); read_pad(); read_pad(); settle(); check(pixel(500, 300) == none, "after the menu it is back"); shot("g7-after");
+        check(cable.boot(), "a program over the cable"); settle_gba(); settle_gba(); check(gba_port::playing(), "it runs"); shot("g3-icon-running");
+        icon(); settle_gba(); shot("g4-picture"); const unsigned none = pixel(500, 300); check(none != 0x14151c && none == pixel(0, 0) && none == pixel(1023, 767) && none == pixel(0, 767) && none == pixel(1023, 0), "its picture fills the screen");
+        const unsigned plate = pixel(30, 740); check(plate != none && plate != 0x3a3d4d && plate != 0, "the icon is see-through"); const unsigned plate_before = plate;
+        p = read_pad(PAD_A); settle_gba(); const unsigned a = pixel(500, 300); check(!p.buttons && p.connected && a != none, "the icon gives it the buttons, and only it"); check(pixel(30, 740) != plate_before && a == pixel(1023, 767), "and the picture changes behind it"); shot("g5-keys");
+        read_pad(PAD_B); settle_gba(); const unsigned b = pixel(500, 300); check(b != none && b != a, "B"); read_pad(PAD_UP); settle_gba(); const unsigned up = pixel(500, 300); PadState st{}; st.connected = true; st.stick_x = 128; st.stick_y = 255; lower_screen::pad(st); settle_gba(); check(up != none && pixel(500, 300) == up && st.stick_y == 128, "the stick is its D-pad too"); read_pad(); settle_gba(); check(pixel(500, 300) == none, "let go");
+        key(BTN_Z); read_pad(); shot("g6-menu"); key(BTN_Z); read_pad(); read_pad(); settle_gba(); check(pixel(500, 300) == none, "after the menu it is back"); shot("g7-after");
         icon(); check(read_pad(PAD_A).buttons == PAD_A, "the icon again gives them back"); read_pad(); check(gba_port::playing(), "and it runs on"); icon(); check(!read_pad(PAD_A).buttons, "and again"); read_pad();
-        key(BTN_Z); read_pad(); tap(500, kAdvanceY); shot("g8-page"); tap(500, row(2)); settle(); check(!gba_port::playing(), "off and on"); key(BTN_Z); read_pad(); read_pad(); shot("g9-waiting"); check(read_pad(PAD_A).buttons == PAD_A, "nothing runs: the game has the buttons"); read_pad(); icon();
-        check(cable.boot() && (settle(), gba_port::playing()), "and it takes a program again"); gba_port::restart(); settle();
+        key(BTN_Z); read_pad(); tap(500, kAdvanceY); shot("g8-page"); tap(500, row(2)); settle_gba(); check(!gba_port::playing(), "off and on"); key(BTN_Z); read_pad(); read_pad(); shot("g9-waiting"); check(read_pad(PAD_A).buttons == PAD_A, "nothing runs: the game has the buttons"); read_pad(); icon();
+        check(cable.boot() && (settle_gba(), gba_port::playing()), "and it takes a program again"); gba_port::restart(); settle_gba();
         // Cartridges: a plain one, one in a zip, and files that are none.
         const std::string gba = dir + "/gba", saves = dir + "/saves/gba", backups = dir + "/gba-backups";
         (void)!system(("rm -rf " + gba + " " + dir + "/saves " + backups + "; mkdir -p '" + gba + "/more games' " + saves).c_str());
@@ -205,7 +208,7 @@ int main() {
         // A save as BananaOS has it, with something past the 32 KB that the game uses.
         { std::vector<uint8_t> old(128 << 10, 0xff); old[0] = 6; old[1] = 0x55; old[0x10000] = 0x44; put(saves + "/Counter.srm", old.data(), old.size()); }
         const auto byte = [&](const char* name, long at) { FILE* f = fopen((saves + "/" + name).c_str(), "rb"); if (!f) return -1; fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, at, SEEK_SET); const int c = fgetc(f); fclose(f); return n == 128 << 10 ? c : -2; };
-        key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(1)); shot("h1-list"); tap(812, 630); shot("h2-page"); tap(212, 630); tap(500, row(2)); shot("h3-chosen"); key(BTN_Z); read_pad(); read_pad(); settle();
+        key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(1)); shot("h1-list"); tap(812, 630); shot("h2-page"); tap(212, 630); tap(500, row(2)); shot("h3-chosen"); key(BTN_Z); read_pad(); read_pad(); settle_gba();
         check(!gba_port::playing() && !cable.send(0), "a cartridge is off at first, and does not answer the cable"); check(byte("Counter.srm", 0) == 6, "its save is as it was");
         icon(); usleep(700000); check(gba_port::playing(), "the icon turns it on"); shot("h4-plays"); check(byte("Counter.srm", 0) == 7, "its save, one start more"); check(byte("Counter.srm", 1) == 0x55 && byte("Counter.srm", 0x10000) == 0x44, "and the rest of the file as before");
         check(cable.send(0) == 3 && cable.reply[1] == 4 && cable.send(0x14) == 5 && Cable::word(cable.reply) == 7, "the cartridge answers the cable");
@@ -214,11 +217,11 @@ int main() {
         gba_port::restart(); usleep(60000); gba_port::finish(); check(byte("Counter.srm", 0) == 9, "quitting right after a save keeps it");
         check(!system(("test $(ls " + backups + " | wc -l) = 3 && ls " + saves + " | grep -vq tmp && test $(ls " + saves + " | wc -l) = 1").c_str()), "the saves from before are kept, and nothing is left beside the save");
         lower_screen::load("GAFE01"); check(lower_screen::load("GTST01").cartridge == gba + "/Counter.gba" && lower_screen::load("GTST01").game_boy, "the cartridge is kept for this game"); check(lower_screen::load("GOLD02").cartridge.empty(), "and only for it"); lower_screen::load("GTST01");
-        const auto page = [&] { key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(1)); }; const auto down = [&] { key(BTN_Z); read_pad(); read_pad(); settle(); };
-        page(); press(PAD_UP); press(PAD_A); down(); usleep(200000); check(!gba_port::trouble().empty() && !gba_port::playing(), "a broken file says so"); shot("h6-broken"); check(read_pad(PAD_A).buttons == PAD_A, "and the game has the buttons"); read_pad();
+        const auto page = [&] { key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(1)); }; const auto down = [&] { key(BTN_Z); read_pad(); read_pad(); settle_gba(); };
+        page(); press(PAD_UP); press(PAD_A); down(); check(!gba_port::trouble().empty() && !gba_port::playing(), "a broken file says so"); shot("h6-broken"); check(read_pad(PAD_A).buttons == PAD_A, "and the game has the buttons"); read_pad();
         icon(); page(); press(PAD_RIGHT); shot("h7-second"); tap(500, row(6)); down(); icon(); usleep(700000); check(gba_port::playing() && byte("Zipped.srm", 0) == 0, "one from a zip, with a new save"); shot("h8-zip");
-        page(); press(PAD_LEFT); press(PAD_A); down(); check(!gba_port::playing() && lower_screen::load("GTST01").cartridge.empty(), "taken out"); usleep(100000); check(cable.boot() && (settle(), gba_port::playing()), "without one it takes a program again");
-        key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(0)); key(BTN_Z); read_pad(); read_pad(); settle(); shot("h9-off"); check(!gba_port::plugged_in() && !cable.gba->connected() && !gba_port::playing(), "off: the socket is empty"); finger(3, 1020, 384); check(read_pad().cstick_x == 228, "and the C-stick is back"); lift(3);
+        page(); press(PAD_LEFT); press(PAD_A); down(); check(!gba_port::playing() && lower_screen::load("GTST01").cartridge.empty(), "taken out"); usleep(100000); check(cable.boot() && (settle_gba(), gba_port::playing()), "without one it takes a program again");
+        key(BTN_Z); read_pad(); tap(500, kAdvanceY); tap(500, row(0)); key(BTN_Z); read_pad(); read_pad(); settle_gba(); shot("h9-off"); check(!gba_port::plugged_in() && !cable.gba->connected() && !gba_port::playing(), "off: the socket is empty"); finger(3, 1020, 384); check(read_pad().cstick_x == 228, "and the C-stick is back"); lift(3);
     }
     key(BTN_Z); shot("9-rows"); tap(500, kHomeY); shot("8-home"); tap(690, 470); check(!quits, "Cancel does not return");
     marker(); tap(500, kHomeY); tap(1024 / 2 - 330 + 100, 768 / 2 + 90); check(quits == 1 && !marker(), "Return ends the game only");

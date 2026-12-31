@@ -7,7 +7,7 @@ mkdir -p conf
 [ -s log.txt ] && tail -c 1000000 log.txt > log.tmp && mv log.tmp log.txt
 rm -f log.tmp
 exec >> log.txt 2>&1
-echo; echo "ReCube test 54, $(date)"; grep MemAvailable /proc/meminfo
+echo; echo "ReCube test 55, $(date)"; grep MemAvailable /proc/meminfo
 
 # roms/gc on this card, and on the second card when there is one.
 GC=("$(cd "$APP/../.." && pwd)/gc")

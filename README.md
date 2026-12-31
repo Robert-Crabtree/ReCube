@@ -65,12 +65,14 @@ graphics. The graphics thread also has a little less work per point and per text
 
 Test 54 brings the Game Boy Advance (see below) and a rumble setting: Off, which is the normal one now, Low or Normal.
 
+Test 55 shows the Game Boy Advance on the whole lower screen, with its icon see-through on top.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen
 
 A small Game Boy Advance icon in the lower left corner of the lower screen switches between it and the touch C-stick with its Z button. The
-buttons go with it: they play the Game Boy Advance while its picture shows, and the GameCube otherwise. It sits in the second controller
+picture fills the whole screen, and the icon is see-through on top of it. The buttons go with it: they play the Game Boy Advance while its picture shows, and the GameCube otherwise. It sits in the second controller
 socket, and Settings > Game Boy Advance turns it on or off for each game (it is on for Animal Crossing).
 
 - **Without a cartridge** it waits for what the GameCube game sends over the cable. For Animal Crossing's island, talk to Kapp'n at the dock.
