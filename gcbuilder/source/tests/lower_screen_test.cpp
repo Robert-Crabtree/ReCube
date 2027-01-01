@@ -121,6 +121,8 @@ int main() {
         p = with({R1}); check(p.buttons == PAD_Z && !p.trigger_r && !p.trigger_l, "R1 is Z");
         p = with({R2}); check(p.buttons == PAD_R && p.trigger_r == 255 && !p.trigger_l, "R2 is R");
         check(with({A, X}).buttons == (PAD_A | PAD_X) && with({B, Y}).buttons == (PAD_B | PAD_Y), "A, B, X and Y are where they are printed");
+        tap(793, 92); check(!pad().buttons, "no touch button unless it is asked for"); shot("z0-none");
+        open_pad(); tap(500, kTouchZY); shot("z0-page"); cell(cZ); close();
         finger(1, 793, 92); shot("z1-down"); finger(3, 1020, 384); p = pad(); check(p.buttons == PAD_Z && p.cstick_x == 228, "Z on the touch screen, with the C-stick held");
         lift(1); p = pad(); check(!(p.buttons & PAD_Z) && p.cstick_x == 228, "lifting ends it"); lift(3); shot("z2-up");
         tap(793, 92); check(pad().buttons == PAD_Z && !pad().buttons, "a tap between two reads still counts, once");
@@ -140,7 +142,7 @@ int main() {
         place(0); cell(cHalf); shot("t1-half"); close(); shot("t2-half"); finger(1, 793, 92); p = pad(); check(!p.buttons && p.trigger_r == 140 && !p.trigger_l, "the touch button as R halfway"); set({R2}); p = pad(); set({}); check(p.buttons == PAD_R && p.trigger_r == 255, "R on top of it is the full press"); lift(1);
         place(0); cell(cL); close(); tap(793, 92); p = pad(); check(p.buttons == PAD_L && p.trigger_l == 255 && !p.trigger_r, "as L");
         place(0); cell(cDown); close(); shot("t3-down"); tap(793, 92); check(pad().buttons == PAD_DOWN, "as D-pad down");
-        lower_screen::load("GOLD02"); tap(793, 92); check(pad().buttons == PAD_Z, "another game's is Z"); lower_screen::load("GTST01"); tap(793, 92); check(pad().buttons == PAD_DOWN, "this one keeps it");
+        lower_screen::load("GOLD02"); tap(793, 92); check(!pad().buttons, "another game has none"); lower_screen::load("GTST01"); tap(793, 92); check(pad().buttons == PAD_DOWN, "this one keeps it");
         place(2); shot("t4-off"); cell(cZ); close(); tap(793, 92); check(pad().buttons == PAD_Z, "choosing something turns it on again");
         place(2); cell(cBack); tap(500, kButtonsY); shot("c1-normal"); cell(cHalf); shot("c2-wait"); push(L2); shot("c3-set"); close(); shot("z3-off");
         tap(793, 92); check(!pad().buttons, "the touch Z can be turned off");
@@ -170,12 +172,22 @@ int main() {
         check(with({L2}).trigger_l == 140 && with({R2}).trigger_r == 255 && with({R1}).buttons == PAD_Z && with({A}).buttons == PAD_A && with({Up}).buttons == PAD_UP && with({SDL_CONTROLLER_BUTTON_START}).buttons == PAD_START && !with({L3}).buttons, "Reset");
         { // The normal keys changed after test 60. Games whose keys were changed around them keep their whole layout.
           char e[512]{}; (void)!readlink("/proc/self/exe", e, 500); std::string conf(e); conf = conf.substr(0, conf.rfind('/')) + "/conf/settings.ini";
-          check(!system(("cp " + conf + " " + conf + ".keep").c_str()), "kept"); FILE* f = fopen(conf.c_str(), "w"); fputs("GOLD03.map_z=32\nGOLD03.map_r=0\nGOLD04.map_a=2\nGOLD04.map_b=1\nGOLD05.touch_z=2\nGOLD06.map_r_half=64\nGOLD06.map_l_half=128\n", f); fclose(f);
+          check(!system(("cp " + conf + " " + conf + ".keep").c_str()), "kept"); FILE* f = fopen(conf.c_str(), "w"); fputs("GOLD03.map_z=32\nGOLD03.map_r=0\nGOLD04.map_a=2\nGOLD04.map_b=1\nGOLD05.touch_z=2\nGOLD06.map_r_half=64\nGOLD06.map_l_half=128\nGOLD07.touch_does=8\nGOLD08.touch_z=0\nGOLD08.touch_does=8\n", f); fclose(f);
           const auto z_r = [&](const char* id, int r1, int r2, int half) { lower_screen::load(id); const PadState a = with({R1}), b = with({R2}); return a.buttons == r1 && b.buttons == r2 && b.trigger_r == half; };
           check(z_r("GOLD03", PAD_Z, 0, 140), "Z on R1, R halfway on R2, as it was"); check(z_r("GOLD04", PAD_Z, PAD_R, 255) && with({A}).buttons == PAD_B, "only A and B changed: the new keys"); check(z_r("GOLD05", PAD_Z, PAD_R, 255), "so has one with the touch button on the left");
           check(z_r("GOLD06", PAD_R, 0, 0) && with({L2}).trigger_r == 140 && with({R2}).trigger_l == 140, "the halfway keys traded: as it was");
-          open_controls(); cell(cReset); cell(cBack); close(); check(z_r("GOLD06", PAD_Z, PAD_R, 255), "Reset gives it the new keys, also after the next start"); check(z_r("GOLD03", PAD_Z, 0, 140), "the others stay");
+          const auto touch = [&](const char* id) { lower_screen::load(id); tap(793, 92); const PadState a = pad(); tap(231, 92); const PadState b = pad(); return a.buttons == PAD_Z ? 'Z' : a.trigger_r == 140 ? 'h' : b.buttons == PAD_Z ? 'l' : a.buttons || b.buttons ? '?' : '-'; };
+          check(touch("GOLD03") == '-' && touch("GOLD04") == '-' && touch("GOLD08") == '-', "no touch button where nothing asks for it");
+          check(touch("GOLD05") == 'l' && touch("GOLD07") == 'h', "the touch button stays where the player set it up"); check(touch("GOLD06") == 'Z', "and where no key is Z");
+          lower_screen::load("GOLD07"); place(2); close(); check(touch("GOLD07") == '-', "turned off, it stays off");
+          lower_screen::load("GOLD06"); open_controls(); cell(cReset); cell(cBack); close(); check(touch("GOLD06") == '-', "Reset takes it away"); check(z_r("GOLD06", PAD_Z, PAD_R, 255), "Reset gives it the new keys, also after the next start"); check(z_r("GOLD03", PAD_Z, 0, 140), "the others stay");
           check(!system(("mv " + conf + ".keep " + conf).c_str()), "back"); lower_screen::load("GTST01"); }
+        { // A file from test 61: its keys are left alone.
+          char e[512]{}; (void)!readlink("/proc/self/exe", e, 500); std::string conf(e); conf = conf.substr(0, conf.rfind('/')) + "/conf/settings.ini";
+          check(!system(("cp " + conf + " " + conf + ".keep").c_str()), "kept"); FILE* f = fopen(conf.c_str(), "w"); fputs("controls_layout=2\nGOLD03.map_r_half=64\nGOLD03.map_r=0\nGOLD09.map_z=0\n", f); fclose(f);
+          lower_screen::load("GOLD03"); check(with({R1}).buttons == PAD_Z, "test 61's keys stay"); tap(793, 92); check(!pad().buttons, "without the touch button"); lower_screen::load("GOLD09"); tap(793, 92); check(pad().buttons == PAD_Z, "but with it where Z has no key");
+          check(!system(("mv " + conf + ".keep " + conf).c_str()), "back"); lower_screen::load("GTST01"); }
+        place(0); cell(cZ); close(); // the tests below tap it
         SDL_GameControllerClose(c); SDL_JoystickDetachVirtual(n);
     }
     lower_screen::field(60); usleep(500000); lower_screen::field(120); usleep(1300000); shot("6-fps");

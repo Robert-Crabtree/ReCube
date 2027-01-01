@@ -102,17 +102,17 @@ constexpr int kControls = int(std::size(controls)), kHalfL = 6, kHalfR = 8, kZCo
 std::atomic<unsigned> keys_of[kControls]; // the lower screen's thread changes them, the game's reads them
 std::atomic<bool> swap_stick{false};      // the D-pad is the stick, and the stick the D-pad
 enum { kZOff, kZRight, kZLeft };
-std::atomic<int> touch_z{kZRight};         // a button in a top corner of the touch screen
+std::atomic<int> touch_z{kZOff};           // a button in a top corner of the touch screen, for those who want one
 std::atomic<int> touch_does{kZControl};    // and the control it presses
 bool controls_changed() {
-    bool differs = swap_stick || touch_z != kZRight || touch_does != kZControl;
+    bool differs = swap_stick || touch_z != kZOff || touch_does != kZControl;
     for (int n = 0; n < kControls; ++n) differs |= keys_of[n] != controls[n].normal;
     return differs;
 }
 void reset_controls() {
     for (int n = 0; n < kControls; ++n) keys_of[n] = controls[n].normal;
     swap_stick = false;
-    touch_z = kZRight;
+    touch_z = kZOff;
     touch_does = kZControl;
 }
 // The control gets this key alone. What had the key before gets the control's old keys, so that none is lost.
@@ -125,21 +125,28 @@ void assign(int control, unsigned key) {
 }
 // Up to test 60 R1 was R, R2 was R halfway and Z had no key. Only what differs from normal is written down, so a game whose keys
 // were changed around those gets the rest of its old layout written out. The others take the new one.
+// Up to test 61 the touch button was there unless it was turned off. It stays where the player chose what it does, and where
+// no key is Z.
 void keep_old_layouts(std::map<std::string, int>& all) {
     constexpr const char* kMark = "controls_layout";
-    if (all.contains(kMark)) return;
+    const int version = all.contains(kMark) ? all[kMark] : 1;
+    if (version >= 3) return;
     const std::pair<const char*, int> old[] = {{"map_r", kKeyR1}, {"map_r_half", kKeyR2}, {"map_z", 0}};
     std::map<std::string, int> kept;
     for (const auto& [key, value] : all) {
         const std::size_t dot = key.rfind(".map_");
-        if (dot == std::string::npos) continue;
+        if (dot == std::string::npos || version >= 2) continue;
         bool around = value & (kKeyR1 | kKeyR2);
         for (const auto& [name, keys] : old) around |= key.substr(dot + 1) == name;
         if (around)
             for (const auto& [name, keys] : old) kept.emplace(key.substr(0, dot + 1) + name, keys);
     }
     all.insert(kept.begin(), kept.end()); // what is there already stays
-    all[kMark] = 2;
+    std::map<std::string, int> shown;
+    for (const auto& [key, value] : all)
+        if (key.ends_with(".touch_does") || (key.ends_with(".map_z") && !value)) shown.emplace(key.substr(0, key.rfind('.')) + ".touch_z", kZRight);
+    all.insert(shown.begin(), shown.end());
+    all[kMark] = 3;
 }
 std::string names_of(unsigned keys) {
     std::string all;
@@ -236,7 +243,7 @@ void save_settings() {
     }
     if (swap_stick) saved[game_id + ".swap_stick"] = 1;
     else saved.erase(game_id + ".swap_stick");
-    if (touch_z != kZRight) saved[game_id + ".touch_z"] = touch_z;
+    if (touch_z != kZOff) saved[game_id + ".touch_z"] = touch_z;
     else saved.erase(game_id + ".touch_z");
     if (touch_does != kZControl) saved[game_id + ".touch_does"] = touch_does;
     else saved.erase(game_id + ".touch_does");

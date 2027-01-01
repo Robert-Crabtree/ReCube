@@ -14,7 +14,7 @@ ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com
 - Finds your games in `roms/gc`: ISO, GCM, CISO, GCZ, RVZ and WIA.
 - Recompiles a game once and keeps it in `roms/gc/recomps`. You start your games from the home screen.
 - Keeps your saves in `saves/gc`, beside BananaOS's other saves.
-- Uses the lower screen for a touch C-stick, a touch button (Z, or whatever you choose) and a settings menu (Anbernic button).
+- Uses the lower screen for a touch C-stick, a touch button if you want one (Z, or whatever you choose) and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
 - Has a Game Boy Advance on the lower screen for games that work together with one, such as Animal Crossing's island. It can also run your own
   games from `roms/gba`, with the saves BananaOS keeps for them.
@@ -83,6 +83,9 @@ Test 61 changes the normal keys for every game: R1 is Z and R2 is R. "R halfway"
 it one under Settings > Controls > Buttons, or put it on the touch button. A game whose keys you had changed around those keeps your own. The touch
 button can be any button of the GameCube now, and the touch C-stick can be turned off. Super Smash Bros. Melee (USA) prepares 480 shaders before its
 first start, so that stages and characters no longer appear piece by piece.
+
+Test 62 leaves the touch button off until you ask for it, now that R1 is Z: Settings > Controls > Touch button. It stays where you had chosen what it
+does or put it on the left, and in games where none of your keys is Z.
 
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
