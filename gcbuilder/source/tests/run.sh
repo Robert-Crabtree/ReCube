@@ -29,5 +29,9 @@ wait $A && wait $B && wait $C && wait $D && wait $F && wait $G || exit 1
 tests/driver.sh "$S/driver-test" || exit 1
 rm -rf "$S/touch" "$S/keys" "$S/pad" "$S/conf" "$S/gc"
 python3 -I tests/make-discs.py "$S/gc" && "$S/libtest" "$S/gc" || exit 1
-SHIM="$S" LD_PRELOAD="$S/shim.so" "$S/lstest" || exit 1
-# Then tests/home.py BUILD-FOLDER, which goes through the home screen in Xvfb.
+# The RG DS Plus, and beside it the regular RG DS, in a folder of its own: the test keeps its settings beside itself.
+R="$S/rgds"; rm -rf "$R"; mkdir -p "$R" && cp "$S/lstest" "$R" || exit 1
+SHIM_RGDS=1 SHIM="$R" LD_PRELOAD="$S/shim.so" "$R/lstest" > "$R/log" & A=$!
+SHIM="$S" LD_PRELOAD="$S/shim.so" "$S/lstest"; ok=$?
+wait $A || ok=1; echo "The same on a regular RG DS:"; cat "$R/log"; [ $ok = 0 ] || exit 1
+# Then tests/home.py BUILD-FOLDER, and once more with rgds behind it, which goes through the home screen in Xvfb.

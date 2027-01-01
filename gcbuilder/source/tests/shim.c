@@ -1,6 +1,7 @@
 // LD_PRELOAD: a KMSDRM window, two DSI panels and input devices that do not exist. The lower panel's pixels go to
 // $SHIM/panel, touch comes from the FIFO $SHIM/touch, keys from $SHIM/keys. With a FIFO $SHIM/pad there is a pad with the
-// RG DS Plus's buttons, which takes pairs of bytes: the button's number, 1 or 0.
+// RG DS Plus's buttons, which takes pairs of bytes: the button's number, 1 or 0; or 100 and an axis's number, and its place from
+// 0 to 255. With SHIM_RGDS set it is the regular RG DS: screens of 640x480, and a touchscreen on the upper one too, $SHIM/touch-top.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <drm/drm.h>
@@ -22,7 +23,8 @@
 #include <SDL_syswm.h>
 enum { DRM = 900 };
 static pthread_mutex_t drm_lock = PTHREAD_MUTEX_INITIALIZER;
-static int panel_fd = -1, touch_fd = -1, keys_fd = -1;
+static int panel_fd = -1, touch_fd = -1, top_fd = -1, keys_fd = -1;
+static int rgds(void) { return getenv("SHIM_RGDS") != 0; }
 static const char* at(const char* name) { static char p[2][512]; static int n; n ^= 1; snprintf(p[n], 512, "%s/%s", getenv("SHIM"), name); return p[n]; }
 SDL_bool SDL_GetWindowWMInfo(SDL_Window* w, SDL_SysWMinfo* i) { (void)w; i->subsystem = SDL_SYSWM_KMSDRM; i->info.kmsdrm.drm_fd = DRM; return SDL_TRUE; }
 static int open_any(const char* p, int flags, int mode) {
@@ -32,18 +34,28 @@ static int open_any(const char* p, int flags, int mode) {
 		int n = atoi(p + 16);
 		if (n == 0) return touch_fd = real(at("touch"), O_RDWR | O_NONBLOCK);
 		if (n == 1) return keys_fd = real(at("keys"), O_RDWR | O_NONBLOCK);
+		if (n == 2 && rgds()) return top_fd = real(at("touch-top"), O_RDWR | O_NONBLOCK);
 		errno = ENOENT; return -1;
 	}
 	return real(p, flags, mode);
 }
 int open(const char* p, int f, ...) { va_list a; va_start(a, f); int m = va_arg(a, int); va_end(a); return open_any(p, f, m); }
 int open64(const char* p, int f, ...) { va_list a; va_start(a, f); int m = va_arg(a, int); va_end(a); return open_any(p, f, m); }
+// Where the touchscreens are plugged in.
+char* realpath(const char* p, char* out) {
+	static char* (*real)(const char*, char*);
+	if (!real) real = dlsym(RTLD_NEXT, "realpath");
+	if (strncmp(p, "/sys/class/input/event", 22)) return real(p, out);
+	sprintf(out, "/sys/devices/platform/%s/input", atoi(p + 22) == 0 ? "fe5e0000.i2c" : "fe5c0000.i2c");
+	return out;
+}
 // The processor's temperature is $SHIM/temp.
 #undef fopen
 #undef fopen64
 FILE* fopen64(const char* p, const char* m) {
 	static FILE* (*real)(const char*, const char*);
 	if (!real) real = dlsym(RTLD_NEXT, "fopen64");
+	if (!strcmp(p, "/proc/device-tree/model")) { FILE* f = tmpfile(); fputs(rgds() ? "Anbernic RG DS" : "Anbernic RG DS Plus", f); fputc(0, f); rewind(f); return f; }
 	return real(strcmp(p, "/sys/class/thermal/thermal_zone0/temp") ? p : at("temp"), m);
 }
 FILE* fopen(const char* p, const char* m) { return fopen64(p, m); }
@@ -72,7 +84,7 @@ static int drm(unsigned long r, void* a) {
 		if (c->crtc_id_ptr) { PTR(c->crtc_id_ptr)[0] = 70; PTR(c->crtc_id_ptr)[1] = 71; }
 		c->count_connectors = c->count_crtcs = 2; return 0; }
 	case DRM_IOCTL_MODE_GETCONNECTOR: { struct drm_mode_get_connector* c = a;
-		if (c->count_modes && c->modes_ptr) { struct drm_mode_modeinfo* m = (void*)(uintptr_t)c->modes_ptr; memset(m, 0, sizeof *m); m->hdisplay = 1024; m->vdisplay = 768; m->type = DRM_MODE_TYPE_PREFERRED; }
+		if (c->count_modes && c->modes_ptr) { struct drm_mode_modeinfo* m = (void*)(uintptr_t)c->modes_ptr; memset(m, 0, sizeof *m); m->hdisplay = rgds() ? 640 : 1024; m->vdisplay = rgds() ? 480 : 768; m->type = DRM_MODE_TYPE_PREFERRED; }
 		if (c->count_encoders && c->encoders_ptr) PTR(c->encoders_ptr)[0] = c->connector_id + 10;
 		c->count_modes = c->count_encoders = 1; c->connection = 1; c->connector_type = DRM_MODE_CONNECTOR_DSI;
 		c->connector_type_id = c->connector_id - 49; c->encoder_id = c->connector_id == 51 ? 61 : 0; return 0; }
@@ -97,12 +109,12 @@ int ioctl(int fd, unsigned long r, ...) {
 	va_list v; va_start(v, r); void* a = va_arg(v, void*); va_end(v);
 	if (!real) real = dlsym(RTLD_NEXT, "ioctl");
 	if (fd == DRM) { pthread_mutex_lock(&drm_lock); int k = drm(r, a), e = errno; pthread_mutex_unlock(&drm_lock); errno = e; return k; }
-	if (fd < 0 || (fd != touch_fd && fd != keys_fd)) return real(fd, r, a);
+	if (fd < 0 || (fd != touch_fd && fd != keys_fd && fd != top_fd)) return real(fd, r, a);
 	unsigned char* b = a;
 	if (_IOC_NR(r) == 0x20 + EV_KEY && fd == keys_fd) b[BTN_Z / 8] |= 1 << BTN_Z % 8, b[BTN_MODE / 8] |= 1 << BTN_MODE % 8;
-	if (_IOC_NR(r) == 0x20 + EV_ABS && fd == touch_fd) b[ABS_MT_POSITION_X / 8] |= 3 << ABS_MT_POSITION_X % 8;
-	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_X) ((struct input_absinfo*)a)->maximum = 1023;
-	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_Y) ((struct input_absinfo*)a)->maximum = 767;
+	if (_IOC_NR(r) == 0x20 + EV_ABS && fd != keys_fd) b[ABS_MT_POSITION_X / 8] |= 3 << ABS_MT_POSITION_X % 8;
+	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_X) ((struct input_absinfo*)a)->maximum = rgds() ? 639 : 1023;
+	if (_IOC_NR(r) == 0x40 + ABS_MT_POSITION_Y) ((struct input_absinfo*)a)->maximum = rgds() ? 479 : 767;
 	return 0;
 }
 void* mmap64(void* p, size_t n, int prot, int flags, int fd, off64_t o) {
@@ -128,6 +140,9 @@ int SDL_PollEvent(SDL_Event* e) {
 		printf("shim: pad %s, mapping from the %s\n", pad ? "on" : SDL_GetError(), config ? "app" : "test");
 	}
 	unsigned char b[2];
-	if (pad && read(fd, b, 2) == 2) SDL_JoystickSetVirtualButton(pad, b[0], b[1]);
+	if (pad && read(fd, b, 2) == 2) {
+		if (b[0] < 100) SDL_JoystickSetVirtualButton(pad, b[0], b[1]);
+		else SDL_JoystickSetVirtualAxis(pad, b[0] - 100, (b[1] - 128) * 255);
+	}
 	return real(e);
 }

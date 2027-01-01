@@ -16,6 +16,7 @@
 
 #include <SDL.h>
 
+#include <cctype>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -26,13 +27,30 @@
 namespace {
 
 // The engine takes A, B, X and Y from SDL's south, west, east and north buttons (a, x, b and y in a mapping). On the
-// RG DS Plus the button marked A is b1, B b0, X b2 and Y b3. Its axes a2 and a3 have no stick behind them and swing
-// with the real one, so they stay out; the C-stick is on the lower screen.
+// RG DS and the RG DS Plus the button marked A is b1, B b0, X b2 and Y b3. The axes a2 and a3 are the RG DS's right stick,
+// which is the C-stick. The Plus has nothing behind them, and they swing with its one stick, so they stay out there. The two
+// have the same pad for Linux; only the handheld's name tells them apart, as in BananaOS's own libexec/banana/board.
+bool one_stick() {
+    std::string name;
+    if (const char* board = std::getenv("BANANA_BOARD")) {
+        name = board;
+    } else if (FILE* f = std::fopen("/proc/device-tree/model", "r")) {
+        char text[128];
+        name.assign(text, std::fread(text, 1, sizeof text, f));
+        std::fclose(f);
+    }
+    name = name.substr(0, name.find('\0'));
+    for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const bool one = name.find("plus") != std::string::npos;
+    std::printf("Handheld: %s, %s\n", name.empty() ? "unknown" : name.c_str(), one ? "one stick" : "two sticks");
+    return one;
+}
 void set_up_controller() {
+    const std::string sticks = one_stick() ? "" : "rightx:a2,righty:a3,";
     setenv("SDL_GAMECONTROLLERCONFIG",
-           "190000004b4800000111000000010000,RG DS Plus,a:b1,x:b0,b:b2,y:b3,back:b8,start:b9,guide:b10,"
+           ("190000004b4800000111000000010000,RG DS,a:b1,x:b0,b:b2,y:b3,back:b8,start:b9,guide:b10,"
            "leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftstick:b11,rightstick:b12,"
-           "dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,platform:Linux,",
+           "dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1," + sticks + "platform:Linux,").c_str(),
            1);
     unsetenv("SDL_GAMECONTROLLERCONFIG_FILE");
 }
@@ -53,6 +71,9 @@ void show_credits() {
     int w = 0, h = 0;
     SDL_GL_GetDrawableSize(window, &w, &h);
     if (w <= 0 || h <= 0) return;
+    // As tall as on the RG DS Plus, and shrunk to the screen: the words don't fit an RG DS's 640 pixels.
+    w = 768 * w / h;
+    h = 768;
     Canvas c(w, h);
     c.rect(0, 0, w, h, 0x0c0d12);
     c.text(w / 2, h / 2 - 60, "Engine by HammyGameDev", Canvas::Font::large, 0xf2f2f5, Canvas::Align::centre);

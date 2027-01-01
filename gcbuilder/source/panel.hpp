@@ -7,7 +7,7 @@ class Panel {
 public:
     // drm_fd: SDL's, which is the display's master. Leaves the game's panel alone.
     bool open(int drm_fd, std::string& error);
-    // Notes what of the canvas changed; present puts all of it on the panel at once, at the panel's next refresh.
+    // Canvases of any size fill the panel. Notes what of this one changed; present puts all of it on the panel at once, at the panel's next refresh.
     void show(const Canvas& canvas, int x, int y, int w, int h);
     void present(const Canvas& canvas);
     int width() const { return w_; }
@@ -17,7 +17,7 @@ private:
     struct Buffer {
         std::uint32_t id = 0, pitch = 0;
         std::uint8_t* map = nullptr;
-        int left = 0, top = 0, right = 0, bottom = 0; // what it lacks of the canvas
+        int left = 0, top = 0, right = 0, bottom = 0; // what it lacks of the canvas, in the panel's pixels
     };
     bool make(int fd, Buffer& buffer, std::string& error) const;
     void fill(Buffer& buffer, const Canvas& canvas) const;
@@ -47,8 +47,9 @@ public:
 
 private:
     struct Device {
-        int fd;
-        bool touch;
+        int fd = -1;
+        bool touch = false;
+        bool lower = false; // the lower screen's touchscreen, for certain
         int min_x = 0, max_x = 1, min_y = 0, max_y = 1;
     };
     std::vector<Device> devices_;

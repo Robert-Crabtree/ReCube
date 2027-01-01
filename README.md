@@ -7,7 +7,7 @@ ReCube turns your own GameCube discs into native ARM64 games, right on the handh
 **Engine by HammyGameDev. Recomp by Producdevity** ([gekko-recomp](https://github.com/Producdevity/gekko-recomp) and
 [Starlet](https://github.com/Producdevity/starlet)).
 
-ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com/Bananalinux/BananaLinux). Other devices are untested.
+ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com/Bananalinux/BananaLinux). The regular RG DS is supported since test 57, with its right stick as the C-stick (not confirmed on one yet). Other devices are untested.
 
 ## What it does
 
@@ -68,6 +68,8 @@ Test 54 brings the Game Boy Advance (see below) and a rumble setting: Off, which
 Test 55 shows the Game Boy Advance on the whole lower screen, with its icon see-through on top.
 
 Test 56 removes the tearing on the lower screen: each new picture now appears at once, at the screen's refresh.
+
+Test 57 is for the regular RG DS: everything fits its 640x480 screens, its right stick is the C-stick, and its upper touchscreen no longer presses what is on the lower one. Nothing changes on the RG DS Plus.
 
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 

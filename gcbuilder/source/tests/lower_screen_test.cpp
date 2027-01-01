@@ -1,5 +1,6 @@
 // Drives the lower screen as the engine does, with tests/shim.c in place of the hardware.
 #include "../lower_screen.hpp"
+#include "../canvas.hpp"
 #include "../cartridge.hpp"
 #include "../gba_port.hpp"
 #include "../report.hpp"
@@ -43,18 +44,22 @@ enum { kSkipY = row(0), kFpsY = row(4), kTempY = row(5), kFastBackY = row(6) }; 
 enum { kButtonsY = row(0), kSwapY = row(1), kTouchZY = row(2), kSideY = row(3), kSizeY = row(4), kRumbleY = row(6), kPadBackY = row(7) }; // Controls
 static bool marker() { char p[512]{}; (void)!readlink("/proc/self/exe", p, 500); std::string s(p); s = s.substr(0, s.rfind('/')) + "/conf/quit"; const bool is = !access(s.c_str(), F_OK); unlink(s.c_str()); return is; }
 static void ev(int fd, int type, int code, int value) { input_event e{}; e.type = type; e.code = code; e.value = value; (void)!write(fd, &e, sizeof e); }
+// Places are the RG DS Plus's. With SHIM_RGDS the panel and its touchscreen have 640x480, and the upper screen a touchscreen too.
+static const int across = getenv("SHIM_RGDS") ? 640 : 1024, down_to = getenv("SHIM_RGDS") ? 480 : 768;
 static void settle() { usleep(120000); }
-static void finger(int slot, int x, int y) { ev(touch, EV_ABS, ABS_MT_SLOT, slot); ev(touch, EV_ABS, ABS_MT_TRACKING_ID, 7); ev(touch, EV_ABS, ABS_MT_POSITION_X, x); ev(touch, EV_ABS, ABS_MT_POSITION_Y, y); ev(touch, EV_SYN, 0, 0); settle(); }
+static void finger(int slot, int x, int y) { ev(touch, EV_ABS, ABS_MT_SLOT, slot); ev(touch, EV_ABS, ABS_MT_TRACKING_ID, 7); ev(touch, EV_ABS, ABS_MT_POSITION_X, x * across / 1024); ev(touch, EV_ABS, ABS_MT_POSITION_Y, y * down_to / 768); ev(touch, EV_SYN, 0, 0); settle(); }
 static void lift(int slot) { ev(touch, EV_ABS, ABS_MT_SLOT, slot); ev(touch, EV_ABS, ABS_MT_TRACKING_ID, -1); ev(touch, EV_SYN, 0, 0); settle(); }
 static void tap(int x, int y) { finger(0, x, y); lift(0); }
 static void key(int code) { ev(keys, EV_KEY, code, 1); usleep(20000); ev(keys, EV_KEY, code, 0); settle(); }
 static PadState read_pad(unsigned buttons = 0, int x = 128) { PadState p{}; p.connected = true; p.buttons = buttons; p.stick_x = x; p.stick_y = p.cstick_x = p.cstick_y = 128; lower_screen::pad(p); return p; }
 static void press(unsigned b) { read_pad(b); settle(); read_pad(); settle(); }
 static void check(bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", what); failures += !ok; }
+static bool all(const Canvas& c, std::uint32_t colour) { for (auto p : c.px) if (p != colour) return false; return true; }
 static void shot(const char* n) { std::string c = "cp " + dir + "/panel " + dir + "/" + n + ".raw"; (void)!system(c.c_str()); }
 int main() {
     dir = getenv("SHIM");
     mkfifo((dir + "/touch").c_str(), 0600); mkfifo((dir + "/keys").c_str(), 0600);
+    mkfifo((dir + "/touch-top").c_str(), 0600); int top_screen = open((dir + "/touch-top").c_str(), O_RDWR);
     touch = open((dir + "/touch").c_str(), O_RDWR); keys = open((dir + "/keys").c_str(), O_RDWR);
     signal(SIGTERM, [](int) { quits = quits + 1; });
     { const auto v = lower_screen::load("GTST01"); check(!v.half_size && v.skip_one_in == kAutoSkip && v.present_thread, "full picture, automatic frame skip at first"); }
@@ -65,9 +70,15 @@ int main() {
     finger(3, 793, 384); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 128, "centre touch is neutral");
     finger(3, 1020, 384); p = read_pad(); check(p.cstick_x == 228 && p.cstick_y == 128, "right"); shot("2-right");
     finger(3, 793, 200); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 228, "up is positive");
-    finger(3, 793, 474); p = read_pad(); check(abs(p.cstick_x - 128) <= 1 && p.cstick_y == 61, "two thirds down");
+    finger(3, 793, 474); p = read_pad(); check(abs(p.cstick_x - 128) <= 1 && abs(p.cstick_y - 61) <= 1, "two thirds down");
     lift(3); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 128, "lifting centres it");
     tap(100, 100); check(read_pad().cstick_x == 128, "touch elsewhere does nothing");
+    std::swap(touch, top_screen); finger(3, 1020, 384); check(read_pad().cstick_x == 128, "nor does the upper screen"); lift(3); std::swap(touch, top_screen);
+    p = PadState{}; p.connected = true; p.stick_x = p.stick_y = 128; p.cstick_x = 200; p.cstick_y = 40; const PadState real_stick = p;
+    lower_screen::pad(p); check(p.cstick_x == 200 && p.cstick_y == 40, "a real right stick is the C-stick"); finger(3, 1020, 384); p = real_stick; lower_screen::pad(p); check(p.cstick_x == 228 && p.cstick_y == 128, "a finger on the touch one wins"); lift(3);
+    { Canvas c(1024, 768); for (std::size_t i = 0; i < c.px.size(); ++i) c.px[i] = (i / 1024 / 8 + i % 1024 / 8) & 1 ? 0xff8040 : 0;
+      const Canvas same = c.fitted(1024, 768), small = c.fitted(640, 480); check(same.px == c.px && small.px[0] == 0 && small.px[5] == 0xff8040 && small.px[5 * 640] == 0xff8040, "a picture that is fitted keeps its places");
+      c.rect(0, 0, 1024, 768, 0xfffefd); check(all(c.fitted(640, 480), 0xfffefd) && all(c.fitted(1920, 1080), 0xfffefd), "and its colours"); }
     key(BTN_Z); shot("3-menu");
     p = read_pad(PAD_A | PAD_START, 255); check(!p.buttons && p.stick_x == 128 && p.connected, "menu open: the game gets nothing"); 
     settle(); read_pad();
@@ -155,7 +166,7 @@ int main() {
     check(system(("cmp -s " + dir + "/6-fps-temp.raw " + dir + "/6-hotter.raw").c_str()), "the temperature keeps up by itself");
     key(BTN_Z); read_pad(); tap(500, kFastY); tap(500, kFpsY); key(BTN_Z); read_pad(); shot("6-temp"); unlink((dir + "/temp").c_str());
     key(BTN_Z); check(!read_pad(PAD_X).buttons, "open again"); read_pad();
-    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500}, {ABS_MT_POSITION_Y, kCloseY}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
+    { input_event e[6]{}; const int v[6][2] = {{ABS_MT_SLOT, 0}, {ABS_MT_TRACKING_ID, 9}, {ABS_MT_POSITION_X, 500 * across / 1024}, {ABS_MT_POSITION_Y, kCloseY * down_to / 768}, {ABS_MT_TRACKING_ID, -1}, {0, 0}};
       for (int i = 0; i < 5; ++i) e[i].type = EV_ABS, e[i].code = v[i][0], e[i].value = v[i][1]; (void)!write(touch, e, sizeof *e * 5); settle(); }
     read_pad(); check(read_pad(PAD_X).buttons == PAD_X, "a tap down and up at once still counts (Close)");
     key(BTN_MODE); check(!read_pad(PAD_X).buttons, "F opens it too"); read_pad();
@@ -177,7 +188,7 @@ int main() {
     check(!lower_screen::rumble(), "rumble is off at first"); key(BTN_Z); read_pad(); tap(500, kPadY); tap(500, kRumbleY); const auto low = lower_screen::rumble(); shot("r6-rumble");
     tap(500, kRumbleY); check(low && low < 0x8000 && lower_screen::rumble() == 0xFFFF, "Low, Normal"); tap(500, kRumbleY); check(!lower_screen::rumble(), "and off again"); key(BTN_Z); read_pad(); read_pad();
     {
-        const auto pixel = [](int x, int y) { unsigned v = 0; FILE* f = fopen((dir + "/panel").c_str(), "rb"); fseek(f, long(y) * (1024 * 4 + 256) + x * 4, SEEK_SET); (void)!fread(&v, 4, 1, f); fclose(f); return v & 0xffffff; };
+        const auto pixel = [](int x, int y) { unsigned v = 0; FILE* f = fopen((dir + "/panel").c_str(), "rb"); fseek(f, long(y * down_to / 768) * (across * 4 + 256) + x * across / 1024 * 4, SEEK_SET); (void)!fread(&v, 4, 1, f); fclose(f); return v & 0xffffff; };
         const auto icon = [] { tap(82, 768 - 62); };
         // The homemade programs take up to a tenth of a second to fill the screen, and see the keys only before they begin.
         const auto settle_gba = [] { usleep(400000); };

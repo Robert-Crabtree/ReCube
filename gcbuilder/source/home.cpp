@@ -74,8 +74,10 @@ public:
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
-        const bool windowed = std::getenv("GCB_WINDOWED");
-        window_ = SDL_CreateWindow("ReCube", 0, 0, windowed ? kW : 0, windowed ? kH : 0,
+        const char* windowed = std::getenv("GCB_WINDOWED"); // for the tests; 640x480 gives a window like the RG DS's screen
+        int w = kW, h = kH;
+        if (windowed) std::sscanf(windowed, "%dx%d", &w, &h);
+        window_ = SDL_CreateWindow("ReCube", 0, 0, windowed ? w : 0, windowed ? h : 0,
                                    SDL_WINDOW_OPENGL | (windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
         if (window_) context_ = SDL_GL_CreateContext(window_);
         if (!context_) return;

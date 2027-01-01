@@ -16,7 +16,7 @@ if [ ! -d "$engine/.git" ] && [ -d "$source/engine/.git" ]; then engine="$source
 mkdir -p "$build"
 
 run_tests() {
-    ENGINE="$engine" "$source/tests/run.sh" "$build" && python3 -I "$source/tests/home.py" "$build"
+    ENGINE="$engine" "$source/tests/run.sh" "$build" && python3 -I "$source/tests/home.py" "$build" && python3 -I "$source/tests/home.py" "$build" rgds
 }
 
 # The tests drive the menu with taps and waits, and a busy machine can make one miss. Try again before giving up.

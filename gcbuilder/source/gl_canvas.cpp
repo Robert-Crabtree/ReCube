@@ -8,7 +8,12 @@ GlCanvas::~GlCanvas() {
     glDeleteTextures(1, &texture_);
 }
 
-void GlCanvas::show(const Canvas& c) {
+void GlCanvas::show(const Canvas& canvas) {
+    int w = 0, h = 0;
+    SDL_GL_GetDrawableSize(window_, &w, &h);
+    const bool smaller = w > 0 && h > 0 && (w < canvas.w || h < canvas.h); // the RG DS's 640x480
+    const Canvas fitted = smaller ? canvas.fitted(w, h) : Canvas(0, 0);
+    const Canvas& c = smaller ? fitted : canvas;
     static std::vector<std::uint32_t> rgba;
     rgba.resize(c.px.size());
     for (std::size_t i = 0; i < rgba.size(); ++i) {
@@ -30,8 +35,6 @@ void GlCanvas::show(const Canvas& c) {
     glBindTexture(GL_TEXTURE_2D, texture_);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w_, h_, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     glBindTexture(GL_TEXTURE_2D, 0);
-    int w = 0, h = 0;
-    SDL_GL_GetDrawableSize(window_, &w, &h);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, frame_);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0, 0, w_, h_, 0, h, w, 0, GL_COLOR_BUFFER_BIT, w == w_ && h == h_ ? GL_NEAREST : GL_LINEAR);

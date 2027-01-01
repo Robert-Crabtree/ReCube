@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 // font.bin (make-font.py): per size a cell width, cell height and 95 advances, then 95 cells of 8-bit coverage.
 asm(".section .rodata\n.balign 4\nfont_bin:\n.incbin \"" FONT_BIN "\"\n.previous\n");
@@ -83,4 +84,70 @@ void Canvas::text(int x, int y, std::string_view s, Font font, std::uint32_t col
             for (int i = 0; i < f.cell_w; ++i) blend(x + i, y + j, colour, cell[j * f.cell_w + i]);
         x += f.advance[glyph(c)];
     }
+}
+
+namespace {
+// For each place in [first, last) of `to` places that share `from` ones: the first of those, and how much of each belongs to it.
+// The amounts of one place add up to `from`.
+struct Share {
+    int first;
+    std::vector<std::uint32_t> amounts;
+};
+std::vector<Share> shares(int from, int to, int first, int last) {
+    std::vector<Share> all;
+    for (int n = first; n < last; ++n) {
+        const long long begin = static_cast<long long>(n) * from, end = begin + from;
+        Share s{static_cast<int>(begin / to), {}};
+        for (long long i = s.first; i * to < end; ++i)
+            s.amounts.push_back(static_cast<std::uint32_t>(std::min((i + 1) * to, end) - std::max(i * to, begin)));
+        all.push_back(std::move(s));
+    }
+    return all;
+}
+}
+
+void Canvas::fit(std::uint8_t* to, std::size_t pitch, int tw, int th, int left, int top, int right, int bottom) const {
+    if (left >= right || top >= bottom) return;
+    if (tw == w && th == h) {
+        for (int y = top; y < bottom; ++y)
+            std::memcpy(to + static_cast<std::size_t>(y) * pitch + static_cast<std::size_t>(left) * 4,
+                        &px[static_cast<std::size_t>(y) * w + left], static_cast<std::size_t>(right - left) * 4);
+        return;
+    }
+    const std::vector<Share> columns = shares(w, tw, left, right), rows = shares(h, th, top, bottom);
+    const int first = columns.front().first, count = columns.back().first + static_cast<int>(columns.back().amounts.size()) - first;
+    const std::uint64_t total = static_cast<std::uint64_t>(w) * h, part = ((1ull << 40) + total - 1) / total;
+    std::vector<std::uint32_t> sums(static_cast<std::size_t>(count) * 3);
+    std::uint32_t *const r = sums.data(), *const g = r + count, *const b = g + count;
+    for (int y = top; y < bottom; ++y) {
+        const Share& row = rows[static_cast<std::size_t>(y - top)];
+        std::fill(sums.begin(), sums.end(), 0);
+        for (std::size_t n = 0; n < row.amounts.size(); ++n) {
+            const std::uint32_t* const from = &px[(static_cast<std::size_t>(row.first) + n) * w + first];
+            const std::uint32_t amount = row.amounts[n];
+            for (int i = 0; i < count; ++i) {
+                r[i] += (from[i] >> 16 & 255) * amount;
+                g[i] += (from[i] >> 8 & 255) * amount;
+                b[i] += (from[i] & 255) * amount;
+            }
+        }
+        std::uint32_t* const out = reinterpret_cast<std::uint32_t*>(to + static_cast<std::size_t>(y) * pitch);
+        for (int x = left; x < right; ++x) {
+            const Share& column = columns[static_cast<std::size_t>(x - left)];
+            std::uint64_t red = total / 2, green = red, blue = red;
+            for (std::size_t n = 0; n < column.amounts.size(); ++n) {
+                const std::size_t i = static_cast<std::size_t>(column.first - first) + n;
+                red += static_cast<std::uint64_t>(r[i]) * column.amounts[n];
+                green += static_cast<std::uint64_t>(g[i]) * column.amounts[n];
+                blue += static_cast<std::uint64_t>(b[i]) * column.amounts[n];
+            }
+            out[x] = static_cast<std::uint32_t>((red * part >> 40) << 16 | (green * part >> 40) << 8 | blue * part >> 40);
+        }
+    }
+}
+
+Canvas Canvas::fitted(int tw, int th) const {
+    Canvas out(tw, th);
+    fit(reinterpret_cast<std::uint8_t*>(out.px.data()), static_cast<std::size_t>(tw) * 4, tw, th, 0, 0, tw, th);
+    return out;
 }

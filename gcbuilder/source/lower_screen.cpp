@@ -289,15 +289,14 @@ struct Box {
 
 class Screen {
 public:
-    Screen(Panel& panel)
-        : panel_(panel), canvas_(panel.width(), panel.height()), base_(panel.width(), panel.height()) {}
+    explicit Screen(Panel& panel) : panel_(panel), game_(panel.width(), panel.height()) {}
 
     [[noreturn]] void run() {
         setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 5); // the game comes first
         inputs_.open();
         draw_all();
         for (;;) {
-            panel_.present(canvas_); // all that this round changed
+            panel_.present(game_boy_view_ && !menu_open ? game_ : canvas_); // all that this round changed
             const bool ticking = menu_open || settings[kFps].value || settings[kTemp].value;
             const bool touched = inputs_.wait(wake, ticking ? 1000 : -1);
             if (std::exchange(inputs_.menu_pressed, false)) set_menu(!menu_open);
@@ -324,7 +323,9 @@ public:
 
 private:
     Panel& panel_;
-    Canvas canvas_, base_;
+    // Everything is laid out for the RG DS Plus's screen, and the panel shrinks it where it is smaller. Only the Game Boy Advance's
+    // view has the panel's own pixels, so that its picture stays sharp.
+    Canvas canvas_{1024, 768}, base_{1024, 768}, game_;
     Inputs inputs_;
 
     // The C-stick
@@ -365,7 +366,7 @@ private:
     std::uint64_t picture_ = 0;
     // What lies over the picture, from the icon's top down: how much of the picture shows through, of 256, and what is added.
     struct Over {
-        int w = 0, h = 0;
+        int top = 0, w = 0, h = 0; // of game_
         std::vector<std::uint32_t> through, add;
     } over_;
     Box icon_box() const { return {20, canvas_.h - 104, 124, 84}; }
@@ -418,9 +419,10 @@ private:
             canvas_.text(canvas_.w / 2, canvas_.h / 2 + 30, shortened(what, canvas_.w - 80), Font::small, kDim, Align::centre);
             canvas_.text(canvas_.w / 2, canvas_.h / 2 + 70, "Until then your buttons play the game", Font::small, kDim, Align::centre);
         }
+        game_ = canvas_.fitted(game_.w, game_.h);
         make_over({});
-        blend_over(over_top(), over_.h);
-        panel_.show(canvas_, 0, 0, canvas_.w, canvas_.h);
+        blend_over(over_.top, over_.h);
+        panel_.show(game_, 0, 0, game_.w, game_.h);
         std::fill(on_panel_.begin(), on_panel_.end(), ~0u); // no pixel is this
         picture_ = 0;
         draw_game_boy();
@@ -434,7 +436,7 @@ private:
     // One row of the picture as wide as the screen. Every pixel keeps its sharp edges; a screen pixel that lies on such an edge gets
     // its share of both.
     void widen(const std::uint32_t* from, std::uint32_t* to) const {
-        const int w = canvas_.w;
+        const int w = game_.w;
         for (int n = 0, x = 0; n < 240; ++n) {
             const int end = (n + 1) * w, whole = end / 240;
             std::fill(to + x, to + whole, from[n]);
@@ -451,7 +453,7 @@ private:
             changed[std::size_t(row)] = !std::equal(from, from + 240, old);
             if (changed[std::size_t(row)]) std::copy_n(from, 240, old);
         }
-        std::vector<std::uint32_t> lines[2] = {std::vector<std::uint32_t>(std::size_t(canvas_.w)), std::vector<std::uint32_t>(std::size_t(canvas_.w))};
+        std::vector<std::uint32_t> lines[2] = {std::vector<std::uint32_t>(std::size_t(game_.w)), std::vector<std::uint32_t>(std::size_t(game_.w))};
         int holds[2] = {-1, -1};
         const auto wide = [&](int row) {
             auto& line = lines[row & 1];
@@ -462,51 +464,52 @@ private:
         const auto show = [&](int end) {
             if (first < 0) return;
             blend_over(first, end - first);
-            panel_.show(canvas_, 0, first, canvas_.w, end - first);
+            panel_.show(game_, 0, first, game_.w, end - first);
             first = -1;
         };
         for (int row = 0, y = 0; row < 160; ++row) {
-            const int end = (row + 1) * canvas_.h, whole = end / 160;
+            const int end = (row + 1) * game_.h, whole = end / 160;
             const bool now = changed[std::size_t(row)];
             if (!now) show(y);
             for (; y < whole; ++y) {
                 if (!now) continue;
                 if (first < 0) first = y;
-                std::copy_n(wide(row), canvas_.w, canvas_.px.begin() + std::ptrdiff_t(y) * canvas_.w);
+                std::copy_n(wide(row), game_.w, game_.px.begin() + std::ptrdiff_t(y) * game_.w);
             }
             const int part = end % 160;
             if (!part) continue;
             if (now || changed[std::size_t(row) + 1]) {
                 if (first < 0) first = y;
                 const std::uint32_t *a = wide(row + 1), *b = wide(row);
-                const auto to = canvas_.px.begin() + std::ptrdiff_t(y) * canvas_.w;
-                for (int x = 0; x < canvas_.w; ++x) to[x] = mix(a[x], b[x], std::uint32_t(part * 256 / 160));
+                const auto to = game_.px.begin() + std::ptrdiff_t(y) * game_.w;
+                for (int x = 0; x < game_.w; ++x) to[x] = mix(a[x], b[x], std::uint32_t(part * 256 / 160));
             }
             ++y;
         }
-        show(canvas_.h);
+        show(game_.h);
         return true;
     }
-    int over_top() const { return icon_box().y; }
     // Draws the icon and `more` (which returns how far right it goes) for blend_over: on black and on white, which tells how
     // much of each point is covered.
     void make_over(const std::function<int(Canvas&)>& more) {
         constexpr int kShows = 45; // percent
         const Box b = icon_box();
         Canvas on[2] = {Canvas(canvas_.w, canvas_.h), Canvas(canvas_.w, canvas_.h)};
-        on[1].rect(0, over_top(), canvas_.w, b.h, 0xffffff);
+        on[1].rect(0, b.y, canvas_.w, b.h, 0xffffff);
         int right = b.x + b.w;
         for (Canvas& c : on) {
             draw_icon(c);
             if (more) right = std::min(std::max(right, more(c)), canvas_.w);
+            c = c.fitted(game_.w, game_.h);
         }
-        over_.w = right;
-        over_.h = b.h;
-        over_.through.resize(std::size_t(right) * std::size_t(b.h));
+        over_.top = (b.y * game_.h + canvas_.h - 1) / canvas_.h; // a row that is only partly white is left out
+        over_.w = right = (right * game_.w + canvas_.w - 1) / canvas_.w;
+        over_.h = (b.y + b.h) * game_.h / canvas_.h - over_.top;
+        over_.through.resize(std::size_t(right) * std::size_t(over_.h));
         over_.add.resize(over_.through.size());
-        for (int y = 0; y < b.h; ++y)
+        for (int y = 0; y < over_.h; ++y)
             for (int x = 0; x < right; ++x) {
-                const std::size_t from = std::size_t(y + over_top()) * std::size_t(canvas_.w) + std::size_t(x);
+                const std::size_t from = std::size_t(y + over_.top) * std::size_t(game_.w) + std::size_t(x);
                 const std::size_t to = std::size_t(y) * std::size_t(right) + std::size_t(x);
                 const std::uint32_t dark = on[0].px[from], cover = 255 - ((on[1].px[from] >> 8 & 255) - (dark >> 8 & 255));
                 over_.through[to] = 256 - (cover * 256 * kShows + 25499) / 25500;
@@ -514,12 +517,12 @@ private:
                 for (int shift = 0; shift < 24; shift += 8) over_.add[to] |= (dark >> shift & 255) * kShows / 100 << shift;
             }
     }
-    // Over the rows of the canvas that have just been drawn anew.
+    // Over the rows of game_ that have just been drawn anew.
     void blend_over(int top, int rows) {
-        for (int y = std::max(top, over_top()); y < std::min(top + rows, over_top() + over_.h); ++y) {
-            const std::size_t from = std::size_t(y - over_top()) * std::size_t(over_.w);
+        for (int y = std::max(top, over_.top); y < std::min(top + rows, over_.top + over_.h); ++y) {
+            const std::size_t from = std::size_t(y - over_.top) * std::size_t(over_.w);
             const std::uint32_t *through = &over_.through[from], *add = &over_.add[from];
-            std::uint32_t* to = &canvas_.px[std::size_t(y) * std::size_t(canvas_.w)];
+            std::uint32_t* to = &game_.px[std::size_t(y) * std::size_t(game_.w)];
             for (int x = 0; x < over_.w; ++x)
                 to[x] = add[x] + (((to[x] & 0xff00ff) * through[x] >> 8 & 0xff00ff) | ((to[x] & 0xff00) * through[x] >> 8 & 0xff00));
         }
@@ -637,12 +640,12 @@ private:
             write(c, x + 16, b.y + 42, kText, kPicked, 16);
             return x + wide;
         });
-        std::fill(on_panel_.begin() + std::ptrdiff_t(over_top() * 160 / canvas_.h) * 240, on_panel_.end(), ~0u);
+        std::fill(on_panel_.begin() + std::ptrdiff_t(over_.top * 160 / game_.h) * 240, on_panel_.end(), ~0u);
         picture_ = 0;
         if (draw_game_boy()) return;
-        canvas_.rect(0, over_top(), canvas_.w, canvas_.h - over_top(), 0);
-        blend_over(over_top(), over_.h);
-        panel_.show(canvas_, 0, over_top(), canvas_.w, canvas_.h - over_top());
+        game_.rect(0, over_.top, game_.w, game_.h - over_.top, 0);
+        blend_over(over_.top, over_.h);
+        panel_.show(game_, 0, over_.top, game_.w, game_.h - over_.top);
     }
     void stick_touch() {
         const auto at = [&](int n) {
@@ -1317,6 +1320,7 @@ void pad(gcrt::PadState& pad) {
     if (SDL_NumJoysticks()) remap(pad, keys);
     if (touch_z && (z_tapped.exchange(false) || z_down)) pad.buttons |= PAD_Z;
     const std::uint16_t c = cstick;
+    if (c == 0x8080) return; // no finger on it: the RG DS has a real one, which the engine has read
     pad.cstick_x = static_cast<std::uint8_t>(c >> 8);
     pad.cstick_y = static_cast<std::uint8_t>(c);
 }

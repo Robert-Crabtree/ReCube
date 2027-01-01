@@ -161,9 +161,15 @@ bool Panel::make(int fd, Buffer& out, std::string& error) const {
 }
 
 void Panel::show(const Canvas& canvas, int x, int y, int w, int h) {
-    const int right = std::min({x + w, canvas.w, w_}), bottom = std::min({y + h, canvas.h, h_});
+    int right = std::min(x + w, canvas.w), bottom = std::min(y + h, canvas.h);
     x = std::max(x, 0);
     y = std::max(y, 0);
+    if (x >= right || y >= bottom) return;
+    // The panel's pixels that have any of it.
+    x = x * w_ / canvas.w;
+    y = y * h_ / canvas.h;
+    right = (right * w_ + canvas.w - 1) / canvas.w;
+    bottom = (bottom * h_ + canvas.h - 1) / canvas.h;
     if (x >= right || y >= bottom) return;
     for (Buffer& b : buffers_) {
         const bool none = b.left >= b.right;
@@ -175,9 +181,7 @@ void Panel::show(const Canvas& canvas, int x, int y, int w, int h) {
 }
 
 void Panel::fill(Buffer& b, const Canvas& canvas) const {
-    for (int y = b.top; y < b.bottom; ++y)
-        std::memcpy(b.map + static_cast<std::size_t>(y) * b.pitch + static_cast<std::size_t>(b.left) * 4,
-                    &canvas.px[static_cast<std::size_t>(y) * canvas.w + b.left], static_cast<std::size_t>(b.right - b.left) * 4);
+    canvas.fit(b.map, b.pitch, w_, h_, b.left, b.top, b.right, b.bottom);
     b.left = b.right = 0;
 }
 
@@ -226,7 +230,9 @@ void Inputs::open() {
         unsigned char keys[KEY_MAX / 8 + 1] = {}, axes[ABS_MAX / 8 + 1] = {};
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
         ioctl(fd, EVIOCGBIT(EV_ABS, sizeof axes), axes);
-        Device d{fd, has(axes, ABS_MT_POSITION_X) && has(axes, ABS_MT_POSITION_Y)};
+        Device d;
+        d.fd = fd;
+        d.touch = has(axes, ABS_MT_POSITION_X) && has(axes, ABS_MT_POSITION_Y);
         if (d.touch) {
             input_absinfo x{}, y{};
             ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &x);
@@ -235,7 +241,10 @@ void Inputs::open() {
             d.max_x = std::max(x.maximum, x.minimum + 1);
             d.min_y = y.minimum;
             d.max_y = std::max(y.maximum, y.minimum + 1);
-            std::printf("Touchscreen: %s, %dx%d\n", path, d.max_x, d.max_y);
+            char link[64], place[4096] = "";
+            std::snprintf(link, sizeof link, "/sys/class/input/event%d/device", n);
+            d.lower = realpath(link, place) && std::strstr(place, env_or("BANANA_TOUCH", "fe5e0000.i2c"));
+            std::printf("Touchscreen: %s, %dx%d%s\n", path, d.max_x, d.max_y, d.lower ? ", the lower screen's" : "");
         } else if (has(keys, BTN_Z) || has(keys, BTN_MODE)) {
             std::printf("Menu button: %s%s%s\n", path, has(keys, BTN_Z) ? ", Anbernic" : "",
                         has(keys, BTN_MODE) ? ", F" : "");
@@ -245,6 +254,13 @@ void Inputs::open() {
         }
         devices_.push_back(d);
     }
+    // The RG DS has a touchscreen on both screens, the RG DS Plus on the lower one only.
+    if (std::any_of(devices_.begin(), devices_.end(), [](const Device& d) { return d.lower; }))
+        std::erase_if(devices_, [](const Device& d) {
+            if (!d.touch || d.lower) return false;
+            ::close(d.fd);
+            return true;
+        });
 }
 
 bool Inputs::wait(int wake_fd, int timeout_ms) {
