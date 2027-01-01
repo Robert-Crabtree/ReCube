@@ -118,7 +118,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.efb_height = id.size() > 3 && gcrt::pal_disc(id[3]) ? 528 : 480;
     game.render_divisor = video.half_size ? 2 : 1;
     game.draw_skip = video.skip_one_in;
-    game.present_thread = game.late_reads = video.present_thread;
+    game.present_thread = game.late_reads = game.far_ahead = video.present_thread;
     game.plain_draws = video.safe_drawing;
     game.layout = tuning(id, ".layout");
     game.program_list = tuning(id, ".programs");

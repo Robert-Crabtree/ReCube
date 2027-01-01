@@ -73,6 +73,8 @@ Test 57 is for the regular RG DS: everything fits its 640x480 screens, its right
 
 Test 58 is for European discs and the Crash Bandicoot games. Games from Europe now find a European console (50 Hz, or 60 where the game offers it); before, many of them stopped on a black screen, Crash Tag Team Racing among them. Crash Bandicoot: The Wrath of Cortex no longer closes at its first loading screen. Both were only tried in part here, without the whole discs.
 
+Test 59 is for speed in heavy games, Star Wars Rogue Squadron II above all. That game and the part of ReCube that draws it often waited for each other; now the game can work further ahead. Handing finished work to the graphics chip also has a thread of its own, on a processor core that was mostly idle. All of it belongs to "Speed boost". The gain on a handheld has not been measured yet.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen

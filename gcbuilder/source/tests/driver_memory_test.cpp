@@ -3,7 +3,9 @@
 // mapping of the wrong one shows.
 #include "../driver_memory.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +54,7 @@ struct Job {
 };
 std::deque<Job> queue; // not done yet
 std::uint64_t listed = 0, waits = 0;
+std::atomic<bool> hold{false}; // the kernel takes its time over a job
 std::uint64_t memory = ~std::uint64_t{0}; // of the device, less what is put aside with its knowledge
 
 int fake_ioctl(int fd, unsigned long request, ...) {
@@ -60,6 +63,7 @@ int fake_ioctl(int fd, unsigned long request, ...) {
     auto* const a = static_cast<std::uint32_t*>(va_arg(list, void*));
     va_end(list);
     CHECK(fd == device);
+    while (request == 0x40286440 && hold) std::this_thread::sleep_for(std::chrono::microseconds(100));
     std::lock_guard<std::mutex> l(m);
     ++calls;
     switch (request) {
@@ -275,6 +279,11 @@ int submit(bool fragment, const std::vector<std::uint32_t>& handles, std::uint32
     std::memcpy(a + 6, &at, 8);
     return ioctl(device, 0x40286440, a);
 }
+// A question to the graphics device: it gets there only after the jobs before it.
+void arrive() {
+    std::uint32_t a[4] = {};
+    ioctl(device, 0xC0086446, a);
+}
 bool idle(std::uint32_t handle) {
     std::uint32_t a[4] = {handle, 0, 0, 0};
     const int r = ioctl(device, 0x40106441, a);
@@ -306,17 +315,20 @@ void passes() {
             said += list.size();
             if (compute) {
                 CHECK(submit(false, list, 7) == 0);
+                arrive();
                 CHECK(queue.back().uses == uses);
                 meant.push_back({false, uses});
                 continue;
             }
             if (draws) {
                 CHECK(submit(false, list, 0) == 0);
+                arrive();
                 CHECK(queue.back().uses == (std::set<std::uint32_t>{heap[2], positions.handle}));
                 meant.push_back({false, uses});
                 said += list.size();
             }
             CHECK(submit(true, list, 7) == 0);
+            arrive();
             CHECK(queue.back().uses == uses);
             meant.push_back({true, uses});
         } else if (what < 6) {
@@ -358,6 +370,63 @@ void passes() {
     std::uint32_t closed[2] = {heap[2], 0};
     CHECK(ioctl(device, 0x40086409, closed) == 0);
 }
+
+// The kernel is slow to take a job. The program goes on, and what depends on the job waits for it.
+void slow_kernel() {
+    Buffer a = create(4096), b = create(4096), c = create(4096);
+    CHECK(submit(false, {a.handle, b.handle}, 7) == 0);
+    arrive();
+    queue.clear();
+    hold = true;
+    for (int n = 0; n < 5; ++n) CHECK(submit(n & 1, {a.handle, b.handle}, 7) == 0);
+    CHECK(queue.empty());
+    CHECK(!idle(a.handle) && queue.empty()); // known to be in use, without a wait
+    Buffer d = create(4096);                 // these depend on nothing
+    map(d);
+    unmap(d);
+    CHECK(idle(c.handle));
+    const auto after = [](auto&& what) {
+        hold = true;
+        std::atomic<bool> done{false};
+        std::thread t([&] {
+            what();
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(!done);
+        hold = false;
+        t.join();
+    };
+    after(arrive); // as a screen's request for the next picture
+    CHECK(queue.size() == 5);
+    for (int n = 0; n < 5; ++n) CHECK(queue[std::size_t(n)].fragment == (n & 1)); // in order
+    hold = true;
+    CHECK(submit(true, {a.handle}, 7) == 0);
+    after([&] { close_buffer(a); }); // the job still finds its buffer
+    CHECK(queue.size() == 6);
+    hold = true;
+    CHECK(submit(true, {b.handle}, 7) == 0);
+    after([&] {
+        std::uint32_t w[4] = {b.handle, 0, 1, 0};
+        CHECK(ioctl(device, 0x40106441, w) == -1 && errno == ETIMEDOUT);
+    });
+    hold = true;
+    CHECK(submit(true, {b.handle}, 7) == 0);
+    after([&] {
+        advise(b, 1);
+        driver_memory::relief();
+    });
+    // A request that has nothing to do with graphics does not wait.
+    hold = true;
+    CHECK(submit(true, {c.handle}, 7) == 0);
+    std::uint32_t other[4] = {};
+    ioctl(device, 0x5401, other);
+    hold = false;
+    arrive();
+    for (const Buffer& x : {b, c, d}) close_buffer(x);
+    queue.clear();
+    CHECK(driver_memory::stats().failed == 0);
+}
 } // namespace
 
 int main() {
@@ -375,6 +444,7 @@ int main() {
     CHECK(ioctl(device, 0x40286440, other) == 77);
 
     passes();
+    slow_kernel();
 
     // A mapping of only a part, and a second mapping of the same buffer, are not kept.
     Buffer b = create(1 << 16);

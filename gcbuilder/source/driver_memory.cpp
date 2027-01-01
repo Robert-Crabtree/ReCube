@@ -7,17 +7,26 @@
 // Two more things the driver need not ask the kernel for: every drawing pass is handed over as two jobs, each with the list
 // of all buffers it uses, and the kernel looks up, locks and marks each one twice (submit()); and whether a buffer is still
 // in use, although a buffer handed over later is known to be done with (idle()).
+//
+// Handing over a job takes the kernel a tenth or more of the GL thread's time. A thread of its own does it, on a core that
+// has nothing else to do, in the same order (Handover). Whoever asks the kernel something that depends on such a job waits
+// until it is there.
 #include "driver_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <mutex>
 #include <sys/mman.h>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace driver_memory {
 namespace {
@@ -113,6 +122,84 @@ Kernel& kernel() {
     return k;
 }
 
+// Jobs on their way to the kernel.
+struct Handover {
+    struct Item {
+        int fd = -1;
+        Submit job{};
+        std::vector<std::uint32_t> handles;
+        std::uint64_t number = 0;
+    };
+    static constexpr std::size_t kMost = 64;
+    std::mutex mutex;
+    std::condition_variable work, empty;
+    std::deque<Item> items;
+    std::vector<std::vector<std::uint32_t>> spare;
+    bool running = false;
+    std::atomic<std::uint64_t> last{0}, given{0}; // numbers of the last job put here, and of the last the kernel has
+    std::atomic<std::uint64_t> failed{0};
+    std::atomic<int> error{0};
+
+    void start() {
+        running = true;
+        std::thread([this] {
+            std::unique_lock<std::mutex> l(mutex);
+            for (;;) {
+                work.wait(l, [this] { return !items.empty(); });
+                Item item = std::move(items.front());
+                items.pop_front();
+                l.unlock();
+                item.job.handles = reinterpret_cast<std::uintptr_t>(item.handles.data());
+                int r;
+                do r = kernel().ioctl(item.fd, kSubmit, &item.job);
+                while (r == -1 && (errno == EINTR || errno == EAGAIN));
+                if (r != 0) {
+                    error = r == -1 ? errno : r;
+                    ++failed;
+                }
+                l.lock();
+                given.store(item.number, std::memory_order_release);
+                if (spare.size() < 16) spare.push_back(std::move(item.handles));
+                empty.notify_all();
+            }
+        }).detach();
+    }
+    void put(int fd, const Submit& job, const std::uint32_t* handles, std::uint32_t n, std::uint64_t number) {
+        std::unique_lock<std::mutex> l(mutex);
+        if (!running) start();
+        empty.wait(l, [this] { return items.size() < kMost; });
+        Item item;
+        if (!spare.empty()) {
+            item.handles = std::move(spare.back());
+            spare.pop_back();
+        }
+        item.fd = fd;
+        item.job = job;
+        item.handles.assign(handles, handles + n);
+        item.number = number;
+        items.push_back(std::move(item));
+        last.store(number, std::memory_order_release);
+        l.unlock();
+        work.notify_one();
+    }
+    // Waits until the kernel has this job and all before it.
+    void wait_for(std::uint64_t number) {
+        if (given.load(std::memory_order_acquire) >= number) return;
+        ++waits;
+        std::unique_lock<std::mutex> l(mutex);
+        empty.wait(l, [&] { return given.load(std::memory_order_relaxed) >= number; });
+    }
+    void wait_for_all() { wait_for(last.load(std::memory_order_acquire)); }
+    std::atomic<std::uint64_t> waits{0};
+};
+auto& handover = *new Handover;
+// The requests of the kernel's graphics and shared-buffer interfaces ('d' and 'b'), to any device: a screen waits for the
+// jobs that draw its picture, so the kernel has to know them.
+bool graphics(unsigned long request) {
+    const auto type = request >> 8 & 0xFF;
+    return type == 'd' || type == 'b';
+}
+
 using Entry = std::unordered_map<Key, Buffer>::iterator;
 // A mapping the driver still has is its own from here on.
 void forget(Entry e) {
@@ -166,6 +253,7 @@ int offset_of(int fd, MmapBo* arg) {
 void tell_all() {
     for (auto& [k, b] : buffers) {
         if (!b.aside) continue;
+        handover.wait_for(std::max(b.vertex, b.fragment));
         Madvise arg{std::uint32_t(k), kDontNeed, 0};
         kernel().ioctl(int(k >> 32), kMadvise, &arg);
         b.aside = false; // The kernel answers from here on whether it is still there.
@@ -209,6 +297,14 @@ bool idle(int fd, const WaitBo& arg, Done& last) {
 int wait(int fd, WaitBo* arg) {
     Done last;
     if (idle(fd, *arg, last)) return 0;
+    const std::uint64_t newest = std::max(last.vertex, last.fragment);
+    if (newest > handover.given.load(std::memory_order_acquire) && !arg->timeout) {
+        errno = ETIMEDOUT; // Not even with the kernel yet.
+        return -1;
+    }
+    // One whose jobs are not all seen here: last is empty.
+    if (newest) handover.wait_for(newest);
+    else handover.wait_for_all();
     const int r = kernel().ioctl(fd, kWaitBo, arg);
     if (r == 0) {
         std::lock_guard<std::mutex> l(lock);
@@ -229,11 +325,12 @@ int submit(int fd, const Submit* arg) {
     const std::uint32_t n = handles ? arg->handle_count : 0;
     const bool fragment = arg->requirements & kFragment;
     std::uint32_t first = 0;
+    std::uint64_t job;
     {
         std::lock_guard<std::mutex> l(lock);
         if (!fragment && !arg->out_sync && n > 2)
             if (const auto h = heaps.find(fd); h != heaps.end() && h->second == handles[n - 2]) first = n - 2;
-        const std::uint64_t job = ++jobs;
+        job = ++jobs;
         for (std::uint32_t i = first; i < n; ++i)
             if (const auto e = buffers.find(key(fd, handles[i])); e != buffers.end())
                 (fragment ? e->second.fragment : e->second.vertex) = job;
@@ -244,6 +341,11 @@ int submit(int fd, const Submit* arg) {
     Submit less = *arg;
     less.handles += first * sizeof(std::uint32_t);
     less.handle_count = n - first;
+    if (handles && !arg->in_sync_count) {
+        handover.put(fd, less, handles + first, n - first, job);
+        return 0;
+    }
+    handover.wait_for_all();
     return kernel().ioctl(fd, kSubmit, &less);
 }
 
@@ -256,18 +358,25 @@ int call(int fd, unsigned long request, void* arg) {
         }
         return r;
     }
-    if (!enabled.load(std::memory_order_relaxed) || !arg) return kernel().ioctl(fd, request, arg);
+    if (!enabled.load(std::memory_order_relaxed) || !arg) {
+        if (graphics(request)) handover.wait_for_all(); // from before it was switched off
+        return kernel().ioctl(fd, request, arg);
+    }
     switch (request) {
     case kSubmit: return submit(fd, static_cast<const Submit*>(arg));
     case kWaitBo: return wait(fd, static_cast<WaitBo*>(arg));
     case kHandleToPrime: {
+        handover.wait_for_all();
         std::lock_guard<std::mutex> l(lock);
         if (auto e = buffers.find(key(fd, static_cast<const PrimeHandle*>(arg)->handle)); e != buffers.end())
             e->second.shared = true;
         return kernel().ioctl(fd, request, arg);
     }
     case kMmapBo: return offset_of(fd, static_cast<MmapBo*>(arg));
-    case kMadvise: return put_aside(fd, static_cast<Madvise*>(arg)) ? 0 : kernel().ioctl(fd, request, arg);
+    case kMadvise:
+        if (put_aside(fd, static_cast<Madvise*>(arg))) return 0;
+        handover.wait_for_all();
+        return kernel().ioctl(fd, request, arg);
     case kCreateBo: {
         int r = kernel().ioctl(fd, request, arg);
         if (r != 0 && errno == ENOMEM) {
@@ -300,10 +409,17 @@ int call(int fd, unsigned long request, void* arg) {
     case kGemClose: {
         // The next buffer can get this handle at once, so in one go.
         std::lock_guard<std::mutex> l(lock);
-        forget(key(fd, static_cast<const GemClose*>(arg)->handle));
+        const Key k = key(fd, static_cast<const GemClose*>(arg)->handle);
+        // The kernel needs the handle for the jobs still to come.
+        if (const auto e = buffers.find(k); e != buffers.end() && e->second.size && !e->second.shared)
+            handover.wait_for(std::max(e->second.vertex, e->second.fragment));
+        else handover.wait_for_all();
+        forget(k);
         return kernel().ioctl(fd, request, arg);
     }
-    default: return kernel().ioctl(fd, request, arg);
+    default:
+        if (graphics(request)) handover.wait_for_all();
+        return kernel().ioctl(fd, request, arg);
     }
 }
 
@@ -364,6 +480,9 @@ void set_kernel(const Kernel& k) { kernel() = k; }
 Stats stats() {
     std::lock_guard<std::mutex> l(lock);
     count.aside = aside_bytes;
+    count.handed = handover.last;
+    count.handed_waits = handover.waits;
+    count.failed = handover.failed;
     return count;
 }
 void log(std::uint64_t frames) {
@@ -380,10 +499,14 @@ void log(std::uint64_t frames) {
     if (now.jobs != before.jobs && frames > frames_before) {
         const double n = double(frames - frames_before);
         std::printf("driver: per frame %.1f jobs with %.0f buffers, %.0f of them not listed twice; %.1f buffers known to be "
-                    "idle\n",
+                    "idle; waited %.1f times for the handing over\n",
                     double(now.jobs - before.jobs) / n, double(now.listed - before.listed) / n,
-                    double(now.left_out - before.left_out) / n, double(now.known_idle - before.known_idle) / n);
+                    double(now.left_out - before.left_out) / n, double(now.known_idle - before.known_idle) / n,
+                    double(now.handed_waits - before.handed_waits) / n);
     }
+    if (now.failed != before.failed)
+        std::printf("driver: the kernel refused %llu jobs: %s\n", static_cast<unsigned long long>(now.failed - before.failed),
+                    std::strerror(handover.error));
     if (now.refused != before.refused)
         std::printf("driver: %llu new buffers found no memory at first\n",
                     static_cast<unsigned long long>(now.refused - before.refused));

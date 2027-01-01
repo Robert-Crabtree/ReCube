@@ -21,6 +21,9 @@ struct Stats {
     std::uint64_t refused = 0; // new buffers the kernel had no memory for at first
     std::uint64_t jobs = 0, listed = 0, left_out = 0; // handed over, their buffers, and of these those left out
     std::uint64_t known_idle = 0;                     // questions answered here
+    std::uint64_t handed = 0;       // the number of the last job given to the thread that hands them to the kernel
+    std::uint64_t handed_waits = 0; // times something had to wait for it
+    std::uint64_t failed = 0;       // jobs the kernel refused
 };
 Stats stats();
 // A line for the log about the time since the last call, or nothing while the driver has not used it. frames: of the
