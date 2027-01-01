@@ -50,6 +50,7 @@ struct Setting {
     const char* help;
     bool per_game = false;
 };
+constexpr int kNoStick = 3; // of kSide
 enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kDriver, kRumble, kCable, kSettings };
 bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe || n == kDriver; }
 Setting settings[kSettings] = {
@@ -58,7 +59,7 @@ Setting settings[kSettings] = {
     {"skip", "Frame skip", {"Auto", "Off", "1 in 2", "1 in 3", "1 in 4", "1 in 5", "1 in 6"}, 0, nullptr, true}, // skip_help()
     {"show_fps", "Show FPS", {"Off", "On"}, 0, "The speed, at the top of this screen."},
     {"show_temp", "Show temp", {"Off", "On"}, 0, "The processor's temperature, beside the FPS."},
-    {"cstick_position", "C-stick position", {"Left", "Middle", "Right"}, 2, "Where the touch C-stick is on this screen."},
+    {"cstick_position", "Touch C-stick", {"Left", "Middle", "Right", "Off"}, 2, "Where the C-stick is on this screen, or Off for none."},
     {"cstick_size", "C-stick size", {"Small", "Medium", "Large"}, 1, "How large the touch C-stick is."},
     {"cstick_sensitivity", "C-stick sensitivity", {"Low", "Normal", "High"}, 1, "High needs a shorter push of the finger."},
     {"safe_drawing", "Safe drawing", {"Off", "On"}, 0, "The slow, plain way to draw.", true},
@@ -89,21 +90,22 @@ constexpr Control controls[] = {
     {"map_start", "Start", gcrt::PAD_START, kKeyStart, kKeyStart},
     {"map_l", "L", gcrt::PAD_L, kKeyL1, kKeyL1 | kKeyL2},
     {"map_l_half", "L halfway", 0, kKeyL2, 0},
-    {"map_r", "R", gcrt::PAD_R, kKeyR1, kKeyR2},
-    {"map_r_half", "R halfway", 0, kKeyR2, 0},
-    {"map_z", "Z", gcrt::PAD_Z, 0, kKeyR1}, // the touch screen has one
+    {"map_r", "R", gcrt::PAD_R, kKeyR2, kKeyR2},
+    {"map_r_half", "R halfway", 0, 0, 0},
+    {"map_z", "Z", gcrt::PAD_Z, kKeyR1, kKeyR1},
     {"map_up", "D-pad up", gcrt::PAD_UP, kKeyUp, kKeyUp},
     {"map_down", "D-pad down", gcrt::PAD_DOWN, kKeyDown, kKeyDown},
     {"map_left", "D-pad left", gcrt::PAD_LEFT, kKeyLeft, kKeyLeft},
     {"map_right", "D-pad right", gcrt::PAD_RIGHT, kKeyRight, kKeyRight},
 };
-constexpr int kControls = int(std::size(controls)), kHalfL = 6, kHalfR = 8;
+constexpr int kControls = int(std::size(controls)), kHalfL = 6, kHalfR = 8, kZControl = 9;
 std::atomic<unsigned> keys_of[kControls]; // the lower screen's thread changes them, the game's reads them
 std::atomic<bool> swap_stick{false};      // the D-pad is the stick, and the stick the D-pad
 enum { kZOff, kZRight, kZLeft };
-std::atomic<int> touch_z{kZRight}; // a Z button in a top corner of the touch screen
+std::atomic<int> touch_z{kZRight};         // a button in a top corner of the touch screen
+std::atomic<int> touch_does{kZControl};    // and the control it presses
 bool controls_changed() {
-    bool differs = swap_stick || touch_z != kZRight;
+    bool differs = swap_stick || touch_z != kZRight || touch_does != kZControl;
     for (int n = 0; n < kControls; ++n) differs |= keys_of[n] != controls[n].normal;
     return differs;
 }
@@ -111,6 +113,7 @@ void reset_controls() {
     for (int n = 0; n < kControls; ++n) keys_of[n] = controls[n].normal;
     swap_stick = false;
     touch_z = kZRight;
+    touch_does = kZControl;
 }
 // The control gets this key alone. What had the key before gets the control's old keys, so that none is lost.
 void assign(int control, unsigned key) {
@@ -119,6 +122,24 @@ void assign(int control, unsigned key) {
     for (int n = 0; n < kControls; ++n)
         if (n != control && keys_of[n] & key) keys_of[n] = (keys_of[n] & ~key) | old;
     keys_of[control] = key;
+}
+// Up to test 60 R1 was R, R2 was R halfway and Z had no key. Only what differs from normal is written down, so a game whose keys
+// were changed around those gets the rest of its old layout written out. The others take the new one.
+void keep_old_layouts(std::map<std::string, int>& all) {
+    constexpr const char* kMark = "controls_layout";
+    if (all.contains(kMark)) return;
+    const std::pair<const char*, int> old[] = {{"map_r", kKeyR1}, {"map_r_half", kKeyR2}, {"map_z", 0}};
+    std::map<std::string, int> kept;
+    for (const auto& [key, value] : all) {
+        const std::size_t dot = key.rfind(".map_");
+        if (dot == std::string::npos) continue;
+        bool around = value & (kKeyR1 | kKeyR2);
+        for (const auto& [name, keys] : old) around |= key.substr(dot + 1) == name;
+        if (around)
+            for (const auto& [name, keys] : old) kept.emplace(key.substr(0, dot + 1) + name, keys);
+    }
+    all.insert(kept.begin(), kept.end()); // what is there already stays
+    all[kMark] = 2;
 }
 std::string names_of(unsigned keys) {
     std::string all;
@@ -157,6 +178,7 @@ void load_settings() {
     for (int n = 0; n < kSettings; ++n) settings[n].value = normal[std::size_t(n)];
     FILE* f = std::fopen((conf_dir() + "/settings.ini").c_str(), "r");
     if (!f) return;
+    saved.clear();
     char key[64];
     int value;
     while (std::fscanf(f, " %63[^=]=%d", key, &value) == 2) saved[key] = value;
@@ -172,11 +194,13 @@ void load_settings() {
         if (at->second > 0) saved.emplace(at->first.substr(0, dot) + ".skip", at->second + 1);
         at = saved.erase(at);
     }
+    keep_old_layouts(saved);
     for (int n = 0; n < kControls; ++n)
         if (const auto at = saved.find(game_id + "." + controls[n].key); at != saved.end())
             keys_of[n] = unsigned(at->second) & 0xffff;
     if (const auto at = saved.find(game_id + ".swap_stick"); at != saved.end()) swap_stick = at->second != 0;
     if (const auto at = saved.find(game_id + ".touch_z"); at != saved.end()) touch_z = std::clamp(at->second, int(kZOff), int(kZLeft));
+    if (const auto at = saved.find(game_id + ".touch_does"); at != saved.end()) touch_does = std::clamp(at->second, 0, kControls - 1);
     for (Setting& s : settings)
         if (const auto at = saved.find(key_of(s)); at != saved.end())
             s.value = std::clamp(at->second, 0, int(s.choices.size()) - 1);
@@ -214,6 +238,9 @@ void save_settings() {
     else saved.erase(game_id + ".swap_stick");
     if (touch_z != kZRight) saved[game_id + ".touch_z"] = touch_z;
     else saved.erase(game_id + ".touch_z");
+    if (touch_does != kZControl) saved[game_id + ".touch_does"] = touch_does;
+    else saved.erase(game_id + ".touch_does");
+    keep_old_layouts(saved); // marks a new file
     const std::string dir = conf_dir(), path = dir + "/settings.ini", temp = path + ".tmp";
     mkdir(dir.c_str(), 0755);
     FILE* f = std::fopen(temp.c_str(), "w");
@@ -340,6 +367,7 @@ private:
     Inputs inputs_;
 
     // The C-stick
+    static bool has_stick() { return settings[kSide].value != kNoStick; }
     int radius() const { return 140 + 40 * settings[kSize].value; }
     int centre_x() const { return (canvas_.w * (1 + 2 * settings[kSide].value)) / 6 + (1 - settings[kSide].value) * 60; }
     int centre_y() const { return canvas_.h / 2; }
@@ -354,8 +382,10 @@ private:
             return;
         }
         base_.rect(0, 0, base_.w, base_.h, kBack);
-        base_.disc(centre_x(), centre_y(), radius() + 6, kEdge);
-        base_.disc(centre_x(), centre_y(), radius(), kRing);
+        if (has_stick()) {
+            base_.disc(centre_x(), centre_y(), radius() + 6, kEdge);
+            base_.disc(centre_x(), centre_y(), radius(), kRing);
+        }
         if (touch_z) draw_z(false);
         draw_icon(base_, false);
         base_.text(icon_box().x + icon_box().w + 20, base_.h - 32, "Anbernic button: settings", Canvas::Font::small, kDim);
@@ -574,7 +604,7 @@ private:
         }
         return false;
     }
-    // The Z button is an even arch in the top right or left corner. It does not move with the C-stick, but is in line with
+    // The touch button, Z unless the player gives it something else, is an even arch in the top right or left corner. It does not move with the C-stick, but is in line with
     // one on its side.
     static constexpr float kZInner = 236, kZThick = 70, kZHalf = .46f, kZUp = 1.5708f;
     static constexpr int kZX = 793, kZY = 363; // of 1024x768
@@ -593,9 +623,10 @@ private:
     }
     void draw_z(bool down) {
         const float k = z_scale(), r = (kZInner + kZThick / 2) * k;
+        const char* name = controls[touch_does].title;
         base_.arch(z_x(), z_y(), r, (kZThick + 10) * k, kZHalf, kEdge);
         base_.arch(z_x(), z_y(), r, kZThick * k, kZHalf, down ? kZDown : kZ);
-        base_.text(z_x(), z_y() - int(r), "Z", Canvas::Font::large, kText, Canvas::Align::centre);
+        base_.text(z_x(), z_y() - int(r), name, Canvas::text_width(name, Canvas::Font::large) > 170 ? Canvas::Font::small : Canvas::Font::large, kText, Canvas::Align::centre);
     }
     void z_touch() {
         bool down = false;
@@ -615,6 +646,7 @@ private:
     }
     // Redraws the knob's old place and its new one.
     void draw_stick() {
+        if (!has_stick()) return;
         const int knob = radius() * 45 / 100;
         const int x = centre_x() + int(std::lround(knob_x_ * (radius() - knob / 2)));
         const int y = centre_y() + int(std::lround(knob_y_ * (radius() - knob / 2)));
@@ -684,6 +716,7 @@ private:
         panel_.show(game_, 0, over_.top, game_.w, game_.h - over_.top);
     }
     void stick_touch() {
+        if (!has_stick()) return;
         const auto at = [&](int n) {
             const Finger& f = inputs_.fingers[n];
             return std::pair{f.x * canvas_.w - centre_x(), f.y * canvas_.h - centre_y()};
@@ -714,8 +747,8 @@ private:
     std::time_t drawn_minute_ = 0; // of the menu's clock; 0 draws it
 
     // The menu is a few pages of rows, and one with a cell for each button.
-    enum Page { kMenu, kFast, kPad, kWrong, kAdvance, kButtons, kCartridges, kPages };
-    enum What { kSetting, kOpen, kSwap, kTouchZ, kReport, kCartridge, kAdvanceAgain, kHome, kQuit, kClose, kBackToMenu };
+    enum Page { kMenu, kFast, kPad, kWrong, kAdvance, kButtons, kTouchButton, kCartridges, kPages };
+    enum What { kSetting, kOpen, kSwap, kReport, kCartridge, kAdvanceAgain, kHome, kQuit, kClose, kBackToMenu };
     struct Item {
         What what;
         int n = 0; // the setting or the page
@@ -724,7 +757,7 @@ private:
     static const std::vector<Item>& items(int page) {
         static const std::vector<Item> all[] = {
             {{kOpen, kFast, "Speed and picture", "Frame skip, speed boost, sharpness, FPS and temperature."},
-             {kOpen, kPad, "Controls", "Your keys, the touch C-stick and the touch Z button."},
+             {kOpen, kPad, "Controls", "Your keys, the touch C-stick and the touch button."},
              {kOpen, kAdvance, "Game Boy Advance", "For games that work together with one, on this screen."},
              {kOpen, kWrong, "Picture looks wrong?", "Save a report of it, or try safe drawing."},
              {kHome, 0, "Return to ReCube", "Ends the game and shows your recomps."},
@@ -733,7 +766,7 @@ private:
             {{kSetting, kSkip}, {kSetting, kBoost}, {kSetting, kDriver}, {kSetting, kPicture}, {kSetting, kFps}, {kSetting, kTemp}, {kBackToMenu, 0, "Back"}},
             {{kOpen, kButtons, "Buttons", "Which key is which button of the GameCube."},
              {kSwap, 0, "Stick and D-pad", "Swapped: the D-pad moves you, and the stick is the D-pad."},
-             {kTouchZ, 0, "Touch Z button", "The corner of this screen where the Z button is."},
+             {kOpen, kTouchButton, "Touch button", "What the button on this screen does, and its corner."},
              {kSetting, kSide}, {kSetting, kSize}, {kSetting, kSpeed}, {kSetting, kRumble}, {kBackToMenu, 0, "Back"}},
             {{kSetting, kSafe}, {kReport, 0, "Save a report"}, {kBackToMenu, 0, "Back"}},
             {{kSetting, kCable},
@@ -774,8 +807,21 @@ private:
         if (key) assign(waiting_, key);
         if (key || seconds() >= gives_up_) stop_waiting();
     }
+    // The page of the touch button has the same cells: what it can be, then its place.
+    bool on_cells() const { return page_ == kButtons || page_ == kTouchButton; }
     void choose_cell(int n) {
-        picked_[kButtons] = n;
+        picked_[page_] = n;
+        if (page_ == kTouchButton) {
+            if (n == kCellBack) {
+                page_ = kPad;
+            } else if (n == kReset) {
+                touch_z = (touch_z + 1) % 3;
+            } else {
+                touch_does = n;
+                if (!touch_z) touch_z = kZRight;
+            }
+            return;
+        }
         if (n < kControls) {
             waiting_ = n;
             gives_up_ = seconds() + 10;
@@ -788,7 +834,7 @@ private:
         }
     }
     void cell_buttons(unsigned pressed) {
-        int& picked = picked_[kButtons];
+        int& picked = picked_[page_];
         const int rows = kCellRows, row = picked % rows, column = picked - row;
         if (pressed & kUp) picked = column + (row + rows - 1) % rows;
         if (pressed & kDown) picked = column + (row + 1) % rows;
@@ -828,7 +874,6 @@ private:
     bool change(const Item& item, int by) {
         if (item.what == kSetting) step(item.n, by);
         else if (item.what == kSwap) swap_stick = !swap_stick;
-        else if (item.what == kTouchZ) touch_z = (touch_z + by + 3) % 3;
         else return false;
         return true;
     }
@@ -839,7 +884,7 @@ private:
         switch (item.what) {
         case kOpen:
             page_ = item.n;
-            picked_[page_] = page_ == kWrong ? 1 : 0; // Save a report
+            picked_[page_] = page_ == kWrong ? 1 : page_ == kTouchButton ? int(touch_does) : 0; // 1: Save a report
             break;
         case kReport: report::start(conf_dir() + "/..", game_id); break;
         case kCartridge: open_cartridges(); break;
@@ -863,7 +908,7 @@ private:
     }
     void menu_buttons(unsigned pressed) {
         if (!pressed || waiting_ >= 0) return;
-        if (page_ == kButtons) {
+        if (on_cells()) {
             cell_buttons(pressed);
             return;
         }
@@ -913,7 +958,7 @@ private:
             if (none || tapped(answer(false))) stop_waiting();
             return true;
         }
-        if (page_ == kButtons) {
+        if (on_cells()) {
             for (int n = 0; n < kCells; ++n)
                 if (tapped(cell(n))) {
                     choose_cell(n);
@@ -1053,14 +1098,21 @@ private:
     void draw_cells() {
         using Font = Canvas::Font;
         using Align = Canvas::Align;
-        canvas_.text(cell(0).x + 8, 52, "Buttons", Font::large, kText);
+        const bool touch = page_ == kTouchButton;
+        canvas_.text(cell(0).x + 8, 52, touch ? "Touch button" : "Buttons", Font::large, kText);
         canvas_.text(cell(kCells - 1).x + cell(0).w - 8, 52, "for this game", Font::small, kDim, Align::right);
         for (int n = 0; n < kCells; ++n) {
             const Box b = cell(n);
-            draw_row(b, n == picked_[kButtons], false);
+            draw_row(b, n == picked_[page_], false);
             const int y = b.y + b.h / 2;
-            canvas_.text(b.x + 28, y, n < kControls ? controls[n].title : n == kReset ? "Reset all controls" : "Back", Font::small, kText);
-            if (n < kControls) canvas_.text(b.x + b.w - 24, y, names_of(keys_of[n]), Font::small, kStick, Align::right);
+            canvas_.text(b.x + 28, y, n < kControls ? controls[n].title : n == kCellBack ? "Back" : touch ? "Place" : "Reset all controls", Font::small, kText);
+            const std::string value = !touch ? (n < kControls ? names_of(keys_of[n]) : "") : n == kReset ? touch_place() : n == touch_does && touch_z ? "This one" : "";
+            canvas_.text(b.x + b.w - 24, y, value, Font::small, kStick, Align::right);
+        }
+        if (touch) {
+            canvas_.text(canvas_.w / 2, canvas_.h - 132, "Choose what the button on this screen does.", Font::small, kDim, Align::centre);
+            canvas_.text(canvas_.w / 2, canvas_.h - 92, "Place is its corner: Right, Left, or Off for no button.", Font::small, kDim, Align::centre);
+            return;
         }
         canvas_.text(canvas_.w / 2, canvas_.h - 132, "Left: the GameCube's button. Right: your key for it.", Font::small, kDim,
                      Align::centre);
@@ -1072,12 +1124,14 @@ private:
         canvas_.round_rect(b.x, b.y, b.w, b.h, 16, red ? kRed : picked ? kPicked : kCard);
         if (picked) canvas_.round_rect(b.x, b.y, 12, b.h, 6, kStick);
     }
+    static std::string touch_place() { return touch_z == kZRight ? "Right" : touch_z == kZLeft ? "Left" : "Off"; }
     std::string value_of(const Item& item) const {
         switch (item.what) {
         case kSetting: return choice(item.n);
-        case kOpen: return item.n == kButtons && controls_changed() ? "Changed  >" : ">";
+        case kOpen:
+            if (item.n == kTouchButton) return (touch_z ? controls[touch_does].title + std::string(", ") : "") + touch_place() + "  >";
+            return item.n == kButtons && controls_changed() ? "Changed  >" : ">";
         case kSwap: return swap_stick ? "Swapped" : "Normal";
-        case kTouchZ: return touch_z == kZRight ? "Right" : touch_z == kZLeft ? "Left" : "Off";
         case kReport: return report_text();
         case kCartridge: return inserted_.empty() ? "None  >" : shortened(cartridge::name_of(inserted_), 560) + "  >";
         case kAdvanceAgain:
@@ -1175,7 +1229,7 @@ private:
         canvas_.rect(0, 0, canvas_.w, canvas_.h, kBack);
         if (waiting_ >= 0) {
             draw_waiting();
-        } else if (page_ == kButtons) {
+        } else if (on_cells()) {
             draw_cells();
         } else if (page_ == kCartridges) {
             draw_cartridges();
@@ -1368,7 +1422,15 @@ void pad(gcrt::PadState& pad) {
     }
     gba_port::set_keys(0);
     if (SDL_NumJoysticks()) remap(pad, keys);
-    if (touch_z && (z_tapped.exchange(false) || z_down)) pad.buttons |= PAD_Z;
+    if (touch_z && (z_tapped.exchange(false) || z_down)) {
+        const int n = touch_does;
+        pad.buttons |= controls[n].button;
+        const auto pull = [&](std::uint8_t& trigger, unsigned button, int half) {
+            trigger = std::max(trigger, std::uint8_t(controls[n].button == button ? 255 : n == half ? 140 : 0));
+        };
+        pull(pad.trigger_l, PAD_L, kHalfL);
+        pull(pad.trigger_r, PAD_R, kHalfR);
+    }
     const std::uint16_t c = cstick;
     if (c == 0x8080) return; // no finger on it: the RG DS has a real one, which the engine has read
     pad.cstick_x = static_cast<std::uint8_t>(c >> 8);

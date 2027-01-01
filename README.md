@@ -7,14 +7,14 @@ ReCube turns your own GameCube discs into native ARM64 games, right on the handh
 **Engine by HammyGameDev. Recomp by Producdevity** ([gekko-recomp](https://github.com/Producdevity/gekko-recomp) and
 [Starlet](https://github.com/Producdevity/starlet)).
 
-ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com/Bananalinux/BananaLinux). The regular RG DS is supported since test 57, with its right stick as the C-stick (not confirmed on one yet). Other devices are untested.
+ReCube is made for the Anbernic RG DS Plus running [BananaOS](https://github.com/Bananalinux/BananaLinux). The regular RG DS is supported since test 57, with its right stick as the C-stick. Other devices are untested.
 
 ## What it does
 
 - Finds your games in `roms/gc`: ISO, GCM, CISO, GCZ, RVZ and WIA.
 - Recompiles a game once and keeps it in `roms/gc/recomps`. You start your games from the home screen.
 - Keeps your saves in `saves/gc`, beside BananaOS's other saves.
-- Uses the lower screen for a touch C-stick, a touch Z button and a settings menu (Anbernic button).
+- Uses the lower screen for a touch C-stick, a touch button (Z, or whatever you choose) and a settings menu (Anbernic button).
 - Lets you put every GameCube button on any key, for each game.
 - Has a Game Boy Advance on the lower screen for games that work together with one, such as Animal Crossing's island. It can also run your own
   games from `roms/gba`, with the saves BananaOS keeps for them.
@@ -71,7 +71,7 @@ Test 56 removes the tearing on the lower screen: each new picture now appears at
 
 Test 57 is for the regular RG DS: everything fits its 640x480 screens, its right stick is the C-stick, and its upper touchscreen no longer presses what is on the lower one. Nothing changes on the RG DS Plus.
 
-Test 58 is for European discs and the Crash Bandicoot games. Games from Europe now find a European console (50 Hz, or 60 where the game offers it); before, many of them stopped on a black screen, Crash Tag Team Racing among them. Crash Bandicoot: The Wrath of Cortex no longer closes at its first loading screen. Both were only tried in part here, without the whole discs.
+Test 58 is for European discs and the Crash Bandicoot games. Games from Europe now find a European console (50 Hz, or 60 where the game offers it); before, many of them stopped on a black screen, Crash Tag Team Racing among them. Crash Bandicoot: The Wrath of Cortex no longer closes at its first loading screen. Both run on a regular RG DS.
 
 Test 59 is for speed in heavy games, Star Wars Rogue Squadron II above all. That game and the part of ReCube that draws it often waited for each other; now the game can work further ahead. Handing finished work to the graphics chip also has a thread of its own, on a processor core that was mostly idle. All of it belongs to "Speed boost". The gain on a handheld has not been measured yet.
 
@@ -79,11 +79,16 @@ Test 60 is for Super Smash Bros. Melee, whose menus showed only a line of text: 
 everything drawn after it was thought to be hidden. A replay of its main menu on a PC shows the whole menu now. ReCube also draws the lit lines
 the game uses, up to 900 in every picture, which it left out before and which slowed one scene down to 14 fps. Not yet confirmed on the handheld.
 
+Test 61 changes the normal keys for every game: R1 is Z and R2 is R. "R halfway" (Super Mario Sunshine sprays with it) has no key any more; give
+it one under Settings > Controls > Buttons, or put it on the touch button. A game whose keys you had changed around those keeps your own. The touch
+button can be any button of the GameCube now, and the touch C-stick can be turned off. Super Smash Bros. Melee (USA) prepares 480 shaders before its
+first start, so that stages and characters no longer appear piece by piece.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen
 
-A small Game Boy Advance icon in the lower left corner of the lower screen switches between it and the touch C-stick with its Z button. The
+A small Game Boy Advance icon in the lower left corner of the lower screen switches between it and the touch C-stick with its button. The
 picture fills the whole screen, and the icon is see-through on top of it. The buttons go with it: they play the Game Boy Advance while its picture shows, and the GameCube otherwise. It sits in the second controller
 socket: from the start for Animal Crossing, and from your first tap on the icon for other games (Settings > Game Boy Advance > Link cable).
 
