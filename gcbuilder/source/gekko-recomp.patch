@@ -3726,13 +3726,15 @@ index 0000000..fed805c
 +
 +} // namespace gcrt
 diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
-index 547d13f..ab01f63 100644
+index 547d13f..be2b0e6 100644
 --- a/runtime/include/gcrt/devices.hpp
 +++ b/runtime/include/gcrt/devices.hpp
-@@ -11,6 +11,7 @@ namespace gcrt {
+@@ -10,7 +10,8 @@ namespace gcrt {
+ 
  // Runs on the guest thread at each display interrupt: the top field's physical address and a running field count.
  using RetraceHook = std::function<void(std::uint32_t framebuffer, std::uint64_t field)>;
- void vi_init(RetraceHook, std::uint32_t retrace_wait = 0);
+-void vi_init(RetraceHook, std::uint32_t retrace_wait = 0);
++void vi_init(RetraceHook, std::uint32_t retrace_wait = 0, bool pal = false);
 +std::uint32_t vi_rows(); // XFB rows that VI shows; 0 before the game sets it up. Any thread.
  void vi_guest_idle(); // delivers a held retrace if the guest has come to wait for it
  
@@ -3763,6 +3765,24 @@ index 547d13f..ab01f63 100644
  struct AudioClock {
      std::uint64_t block_late_ns;
      int correction_ppm;
+diff --git a/runtime/include/gcrt/gcrt.hpp b/runtime/include/gcrt/gcrt.hpp
+index cc88459..434d4e2 100644
+--- a/runtime/include/gcrt/gcrt.hpp
++++ b/runtime/include/gcrt/gcrt.hpp
+@@ -25,6 +25,13 @@ struct BootOptions {
+     AudioSink audio;
+ };
+ 
++// Whether a disc with this region letter (the fourth of its game ID) is for a PAL console.
++constexpr bool pal_disc(char region) {
++    for (const char c : {'P', 'D', 'F', 'H', 'I', 'L', 'M', 'S', 'U', 'V', 'X', 'Y', 'Z'})
++        if (region == c) return true;
++    return false;
++}
++
+ // Runs the game on the calling thread. Returns only on failure.
+ bool boot(const BootOptions&, std::string& error);
+ 
 diff --git a/runtime/include/gcrt/gx.hpp b/runtime/include/gcrt/gx.hpp
 index 84d8741..ba3162d 100644
 --- a/runtime/include/gcrt/gx.hpp
@@ -4133,6 +4153,39 @@ index 7602cc9..5898f6e 100644
  std::uint32_t& spr(std::uint32_t n);
  bool decrementer_pending();
  // Any thread: sets gc_attn and the running context's copy of it (gc_ctx::attn).
+diff --git a/runtime/src/boot.cpp b/runtime/src/boot.cpp
+index 36ad190..c461d33 100644
+--- a/runtime/src/boot.cpp
++++ b/runtime/src/boot.cpp
+@@ -18,7 +18,7 @@ constexpr std::uint32_t kDiscHeader = 0x80000000, kBootMagic = 0x80000020, kBoot
+                         kArenaHigh = 0x80000034, kFstAddress = 0x80000038, kFstMaxSize = 0x8000003C,
+                         kTvMode = 0x800000CC, kAramSizeWord = 0x800000D0, kSimulatedMemorySize = 0x800000F0,
+                         kBi2Address = 0x800000F4, kBusClock = 0x800000F8, kCoreClock = 0x800000FC;
+-constexpr std::uint32_t kNormalBoot = 0x0D15EA5E, kRetailGameCube = 1, kRetailWii = 0x23, kNtsc = 0;
++constexpr std::uint32_t kNormalBoot = 0x0D15EA5E, kRetailGameCube = 1, kRetailWii = 0x23, kNtsc = 0, kPal = 1;
+ 
+ std::uint64_t fnv1a(const std::uint8_t* p, std::size_t n) {
+     std::uint64_t h = 0xcbf29ce484222325ull;
+@@ -117,7 +117,9 @@ bool boot(const BootOptions& options, std::string& error) {
+     write32(kArenaHigh, bi2);
+     write32(kFstAddress, fst);
+     write32(kFstMaxSize, fst_max);
+-    write32(kTvMode, kNtsc);
++    const bool pal = pal_disc(static_cast<char>(disc[3]));
++    // The SDK's VIConfigure stops a European game on a console that started in NTSC.
++    write32(kTvMode, pal ? kPal : kNtsc);
+     write32(kAramSizeWord, kAramSize);
+     write32(kSimulatedMemorySize, kRamSize);
+     write32(kBi2Address, bi2);
+@@ -139,7 +141,7 @@ bool boot(const BootOptions& options, std::string& error) {
+         if (!wii_boot(disc, options.saves, std::move(remotes), options.motor, error)) return false;
+     }
+ 
+-    vi_init(options.retrace, options.retrace_wait);
++    vi_init(options.retrace, options.retrace_wait, pal);
+     si_init(options.pads, options.motor);
+     exi_init(options.saves, static_cast<char>(disc[3]));
+     dsp_init(options.audio);
 diff --git a/runtime/src/counters.cpp b/runtime/src/counters.cpp
 new file mode 100644
 index 0000000..ebe94c4
@@ -4746,10 +4799,17 @@ index e2c2474..f7b30ed 100644
      dsp.sink = std::move(sink);
      dsp.model.out = &api;
 diff --git a/runtime/src/exi.cpp b/runtime/src/exi.cpp
-index 9ebca1e..a16f3c2 100644
+index 9ebca1e..06691e2 100644
 --- a/runtime/src/exi.cpp
 +++ b/runtime/src/exi.cpp
-@@ -90,12 +90,7 @@ struct IplChip final : ExiDevice {
+@@ -1,5 +1,6 @@
+ // Memory cards are device 0 of channels 0 and 1; the IPL chip (RTC, SRAM, UART, ROM) is device 1 of channel 0.
+ #include "gcrt/devices.hpp"
++#include "gcrt/gcrt.hpp"
+ #include "gcrt/gx.hpp"
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+@@ -90,12 +91,7 @@ struct IplChip final : ExiDevice {
          }
      }
      std::uint32_t rtc() const {
@@ -4763,6 +4823,17 @@ index 9ebca1e..a16f3c2 100644
      }
      void write(const std::uint8_t* b, std::size_t n) override {
          for (std::size_t i = 0; i < n; ++i) {
+@@ -420,6 +416,10 @@ void set_flash_id(unsigned slot, const std::array<std::uint8_t, 12>& id) {
+ 
+ void exi_init(const std::string& saves, char game_region) {
+     namespace sc = starlet::card;
++    if (pal_disc(game_region)) {
++        exi.ipl.sram[0x11] |= 0x40; // 60 Hz allowed (OSGetEuRgb60Mode), as the screen here runs at that
++        exi.ipl.checksum();
++    }
+     sc::Console console;
+     const sc::Region region = sc::region_of(game_region);
+     console.encoding = region == sc::Region::japan ? sc::Encoding::shift_jis : sc::Encoding::ansi;
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
 index 5988e2a..e6eb356 100644
 --- a/runtime/src/gx.cpp
@@ -6534,7 +6605,7 @@ index fe9311c..9dae356 100644
      si.source = std::move(source);
      si.motor = std::move(motor);
 diff --git a/runtime/src/vi.cpp b/runtime/src/vi.cpp
-index 9806d51..24ef126 100644
+index 9806d51..621468a 100644
 --- a/runtime/src/vi.cpp
 +++ b/runtime/src/vi.cpp
 @@ -5,6 +5,7 @@
@@ -6566,7 +6637,28 @@ index 9806d51..24ef126 100644
          if (o >= 0x30 && o < 0x40) {
              interrupts_changed();
              arm();
-@@ -200,6 +208,8 @@ void vi_init(RetraceHook hook, std::uint32_t retrace_wait) {
+@@ -185,7 +193,7 @@ VideoInterface vi;
+ 
+ } // namespace
+ 
+-void vi_init(RetraceHook hook, std::uint32_t retrace_wait) {
++void vi_init(RetraceHook hook, std::uint32_t retrace_wait, bool pal) {
+     const char* mode = std::getenv("GCRT_VI");
+     const char* site = std::getenv("GCRT_VI_WAIT");
+     if (site) retrace_wait = static_cast<std::uint32_t>(std::strtoul(site, nullptr, 16));
+@@ -197,9 +205,20 @@ void vi_init(RetraceHook hook, std::uint32_t retrace_wait) {
+     vi.epoch = vi.checked = now_ns();
+     vi.hook = std::move(hook);
+     register_device(0x2000, 0x1000, &vi);
++    // VIInit starts an idle VI in NTSC and notes that as the console's own standard, which later stops a PAL game. A PAL
++    // console's IPL leaves it running: these are the SDK's own values for that (__VIInit, interlaced PAL).
++    if (pal) {
++        constexpr std::uint16_t running[][2] = {
++            {0x00, 0x0005}, {0x04, 0x4B6A}, {0x06, 0x01B0}, {0x08, 0x02F8}, {0x0A, 0x5640}, {0x0C, 0x0003}, {0x0E, 0x025F},
++            {0x10, 0x0002}, {0x12, 0x0260}, {0x14, 0x4D2B}, {0x16, 0x4D6D}, {0x18, 0x4D8A}, {0x1A, 0x4D4C}, {0x30, 0x1139},
++            {0x32, 0x01B1}, {0x34, 0x1001}, {0x36, 0x0001}, {0x48, 0x2828}, {0x02, 0x0101}};
++        for (const auto& r : running) vi.regs[r[0] / 2] = r[1];
++    }
      vi.arm();
  }
  
@@ -6576,7 +6668,7 @@ index 9806d51..24ef126 100644
      if (!vi.held || !vi.engine_waiting()) return;
      cancel(vi.next);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5f0d452..f0adab2 100644
+index 5f0d452..3ed95f6 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -17,6 +17,14 @@ add_test(NAME gx_lifetime COMMAND gc-gx-lifetime-test)
@@ -6594,7 +6686,7 @@ index 5f0d452..f0adab2 100644
  
  add_executable(gc-gx-fifo-test gx_fifo_run.cpp)
  target_link_libraries(gc-gx-fifo-test PRIVATE gcrt)
-@@ -26,6 +34,28 @@ add_executable(gc-draw-rate-test draw_rate_run.cpp)
+@@ -26,14 +34,47 @@ add_executable(gc-draw-rate-test draw_rate_run.cpp)
  target_link_libraries(gc-draw-rate-test PRIVATE gcrt)
  add_test(NAME draw_rate COMMAND gc-draw-rate-test)
  
@@ -6623,7 +6715,11 @@ index 5f0d452..f0adab2 100644
  add_executable(gc-vi-slip-test vi_slip_run.cpp)
  target_link_libraries(gc-vi-slip-test PRIVATE gcrt)
  add_test(NAME vi_slip COMMAND gc-vi-slip-test)
-@@ -34,6 +64,14 @@ add_executable(gc-dsp-poll-test dsp_poll_run.cpp)
++add_executable(gc-pal-start-test pal_start_run.cpp)
++target_link_libraries(gc-pal-start-test PRIVATE gcrt)
++add_test(NAME pal_start COMMAND gc-pal-start-test)
+ 
+ add_executable(gc-dsp-poll-test dsp_poll_run.cpp)
  target_link_libraries(gc-dsp-poll-test PRIVATE gcrt)
  add_test(NAME dsp_poll COMMAND gc-dsp-poll-test)
  
@@ -6638,7 +6734,7 @@ index 5f0d452..f0adab2 100644
  add_executable(gc-ai-dma-test ai_dma_run.cpp)
  target_link_libraries(gc-ai-dma-test PRIVATE gcrt)
  add_test(NAME ai_dma COMMAND gc-ai-dma-test)
-@@ -87,3 +125,6 @@ if(Python3_Interpreter_FOUND)
+@@ -87,3 +128,6 @@ if(Python3_Interpreter_FOUND)
      add_test(NAME compare_runs COMMAND Python3::Interpreter -I "${CMAKE_CURRENT_SOURCE_DIR}/compare_runs_test.py"
          "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compare_runs.py")
  endif()
@@ -8676,6 +8772,64 @@ index 0000000..aaec4cb
 +    run(argv[1], true);
 +    std::printf("paged memory: %d failures\n", failures);
 +    return failures != 0;
++}
+diff --git a/tests/pal_start_run.cpp b/tests/pal_start_run.cpp
+new file mode 100644
+index 0000000..03f4841
+--- /dev/null
++++ b/tests/pal_start_run.cpp
+@@ -0,0 +1,52 @@
++// A European disc starts on a console whose VI already runs in PAL, or the SDK's VIInit makes it an NTSC one and
++// VIConfigure stops the game.
++#include "gcrt/devices.hpp"
++#include "gcrt/gcrt.hpp"
++#include "gcrt/io.hpp"
++#include "gcrt/runtime.hpp"
++
++#include <cstdint>
++#include <cstdio>
++
++namespace {
++unsigned failures = 0, retraces = 0;
++void check(bool ok, const char* what) {
++    if (ok) return;
++    std::printf("FAIL %s\n", what);
++    ++failures;
++}
++unsigned retraces_in_a_second() {
++    const unsigned before = retraces;
++    const std::uint64_t end = gcrt::now_ns() + 1000000000ull;
++    while (gcrt::now_ns() < end) {
++        gcrt::advance_virtual_time(gcrt::now_ns() + 100000);
++        gcrt::run_due_events();
++    }
++    return retraces - before;
++}
++} // namespace
++
++int main() {
++    for (const char c : {'P', 'D', 'F', 'I', 'S', 'X', 'Y'}) check(gcrt::pal_disc(c), "a European letter");
++    for (const char c : {'E', 'J', 'K', 'W', '0', '\0'}) check(!gcrt::pal_disc(c), "any other letter");
++
++    if (!gcrt::memory_init()) return 1;
++    gcrt::io_init();
++    gcrt::virtual_time = true;
++    gcrt::advance_virtual_time(1000000000ull);
++    const auto hook = [](std::uint32_t, std::uint64_t) { ++retraces; };
++    gcrt::vi_init(hook, 0, true);
++    const std::uint32_t control = gcrt::read16(0xCC002002u);
++    check(control & 1, "VI runs at the start");
++    check((control >> 8 & 3) == 1, "in PAL");
++    const unsigned pal = retraces_in_a_second();
++    check(pal >= 49 && pal <= 51, "fifty pictures a second");
++    // What a game at 60 Hz sets.
++    gcrt::write16(0xCC002002u, 0x0001);
++    gcrt::write16(0xCC002030u, 0x1000 | 264);
++    const unsigned sixty = retraces_in_a_second();
++    check(sixty >= 59 && sixty <= 61, "sixty once the game asks for it");
++
++    if (!failures) std::puts("all PAL start tests passed");
++    return failures ? 1 : 0;
 +}
 diff --git a/tests/ppc_tests.hpp b/tests/ppc_tests.hpp
 index e124b5f..5ec88d7 100644

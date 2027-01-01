@@ -71,6 +71,8 @@ Test 56 removes the tearing on the lower screen: each new picture now appears at
 
 Test 57 is for the regular RG DS: everything fits its 640x480 screens, its right stick is the C-stick, and its upper touchscreen no longer presses what is on the lower one. Nothing changes on the RG DS Plus.
 
+Test 58 is for European discs and the Crash Bandicoot games. Games from Europe now find a European console (50 Hz, or 60 where the game offers it); before, many of them stopped on a black screen, Crash Tag Team Racing among them. Crash Bandicoot: The Wrath of Cortex no longer closes at its first loading screen. Both were only tried in part here, without the whole discs.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen

@@ -1833,7 +1833,7 @@ index 895211d..b7e51ff 100644
      }
  }
 diff --git a/src/gx/decoder.cpp b/src/gx/decoder.cpp
-index 789c58c..3c92621 100644
+index 789c58c..f31839a 100644
 --- a/src/gx/decoder.cpp
 +++ b/src/gx/decoder.cpp
 @@ -54,10 +54,15 @@ bool primitive(std::uint8_t opcode) {
@@ -1913,7 +1913,31 @@ index 789c58c..3c92621 100644
      }
      if (!handled) {
          fail(Error::sink_rejected, "GX sink rejected a host command");
-@@ -578,7 +583,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+@@ -499,13 +504,18 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+                 std::string error;
+                 if (!state_.vertex_layout(opcode & 7, cached.layout, error)) {
+                     cached.revision = ~std::uint64_t{0};
+-                    fail(Error::invalid_vertex_layout, error.c_str());
+-                    return Parse::failed;
++                    // An empty draw needs no format: the SDK's GXBegin sends one in format 0 to flush the one before,
++                    // and the game need not have set that format up.
++                    if (vertex_count) {
++                        fail(Error::invalid_vertex_layout, error.c_str());
++                        return Parse::failed;
++                    }
++                } else {
++                    cached.revision = state_.cp_layout_revision_;
+                 }
+-                cached.revision = state_.cp_layout_revision_;
+             }
+-            layout = &cached.layout;
+-            consumed += layout->stride * vertex_count;
++            if (cached.revision == state_.cp_layout_revision_) layout = &cached.layout;
++            if (layout) consumed += layout->stride * vertex_count;
+             if (limits_.merge_primitives && triangles(opcode) && vertex_count && input.size >= consumed) {
+                 std::uint32_t total = vertex_count;
+                 while (consumed + 3 <= input.size && runs_.size() < 0xfffe) {
+@@ -578,7 +588,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
              ok = fail(Error::invalid_xf_range, "GX indexed XF transfer exceeds matrix memory");
          } else if (source > std::numeric_limits<std::uint32_t>::max()) {
              ok = fail(Error::memory_read, "GX indexed XF address overflow");
@@ -1922,7 +1946,7 @@ index 789c58c..3c92621 100644
                                              bytes.data(), count * 4)) {
              ok = fail(Error::memory_read, "GX memory range is unavailable");
          } else {
-@@ -602,7 +607,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+@@ -602,10 +612,10 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
      } else if (opcode == 0x40) {
          ok = execute_list(be32(input.data + 1), be32(input.data + 5), depth + 1, budget);
      } else if (opcode == 0x48) {
@@ -1930,8 +1954,12 @@ index 789c58c..3c92621 100644
 +        if (!sink().invalidate_vertices()) {
              ok = fail(Error::sink_rejected, "GX sink rejected vertex-cache invalidation");
          }
-     } else if (primitive(opcode)) {
-@@ -626,7 +631,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
+-    } else if (primitive(opcode)) {
++    } else if (layout) {
+         Draw draw;
+         draw.primitive = opcode & 0xf8;
+         draw.vat = opcode & 7;
+@@ -626,7 +636,7 @@ Decoder::Parse Decoder::command(ByteView input, std::size_t& consumed, unsigned
              }
              return draw.vertices.data + (n - 1) * draw.layout.stride;
          };
@@ -4494,7 +4522,7 @@ index bdc6cd1..a147aa6 100644
      return planned;
  }
 diff --git a/src/gx/state.cpp b/src/gx/state.cpp
-index 331605f..205db2d 100644
+index 331605f..ba5f4be 100644
 --- a/src/gx/state.cpp
 +++ b/src/gx/state.cpp
 @@ -21,6 +21,17 @@ constexpr auto register_coefficients = [] {
@@ -4524,7 +4552,22 @@ index 331605f..205db2d 100644
          } else if (a >= 0x10 && a < 0x20) m.program = 26 + a - 0x10;
          else if (a >= 0x25 && a < 0x30) m.program = 42 + a - 0x25;
          else if (a >= 0xc0 && a < 0xe0) m.program = 53 + a - 0xc0;
-@@ -160,6 +171,9 @@ void State::rebuild_registers() const {
+@@ -73,12 +84,11 @@ std::uint32_t bits(std::uint32_t word, unsigned shift, unsigned count) {
+     return (word >> shift) & ((1u << count) - 1u);
+ }
+ 
+-bool attribute_size(Attribute& attribute, bool color, bool normal, std::string& error) {
++bool attribute_size(Attribute& attribute, bool color, std::string& error) {
+     if (attribute.mode == AttributeMode::none) {
+         return true;
+     }
+-    if ((color && attribute.format > 5) || (!color && attribute.format > 4) ||
+-        (normal && attribute.format != 1 && attribute.format != 3 && attribute.format != 4)) {
++    if ((color && attribute.format > 5) || (!color && attribute.format > 4)) {
+         error = "unsupported vertex component format";
+         return false;
+     }
+@@ -160,6 +170,9 @@ void State::rebuild_registers() const {
      for (unsigned i = 0; i < 6; ++i) w[256 + i] = xf_[0x101a + i];
      weighted_lanes(w.data(), 0, 270, draw_registers_.lanes.data());
      weighted_lanes(w.data() + 270, 270, 8, draw_registers_.lanes.data() + 4);
@@ -4534,7 +4577,7 @@ index 331605f..205db2d 100644
      auto& p = program_registers_;
      p[0] = xf_[0x1005];
      p[1] = xf_[0x1009];
-@@ -170,7 +184,7 @@ void State::rebuild_registers() const {
+@@ -170,7 +183,7 @@ void State::rebuild_registers() const {
          p[9 + i] = xf_[0x1040 + i];
          p[17 + i] = xf_[0x1050 + i];
      }
@@ -4543,7 +4586,7 @@ index 331605f..205db2d 100644
      for (unsigned i = 0; i < 16; ++i) p[26 + i] = bp_[0x10 + i];
      for (unsigned i = 0; i < 11; ++i) p[42 + i] = bp_[0x25 + i];
      for (unsigned i = 0; i < 32; ++i) p[53 + i] = bp_[0xc0 + i];
-@@ -196,7 +210,7 @@ void State::sync_dirty() const {
+@@ -196,7 +209,7 @@ void State::sync_dirty() const {
          count += __builtin_popcountll(bp[w]);
      }
      // From here a full rebuild is cheaper.
@@ -4552,7 +4595,7 @@ index 331605f..205db2d 100644
          xf_dirty_ = {};
          rebuild_registers();
          return;
-@@ -217,6 +231,16 @@ std::uint64_t State::DrawRegisters::hash(bool batched, bool indirect) const {
+@@ -217,6 +230,16 @@ std::uint64_t State::DrawRegisters::hash(bool batched, bool indirect) const {
          for (unsigned i = 6; i < 15; ++i) sums[i & 3] -= words[i] * register_coefficients[i];
      return fold_lanes(sums.data()) ^ (batched ? 0 : fold_lanes(lanes.data() + 4) * 0xd6e8feb86659fd93ull);
  }
@@ -4569,7 +4612,7 @@ index 331605f..205db2d 100644
  bool State::DrawRegisters::matches(const DrawRegisters& other, bool batched, bool indirect) const {
      const unsigned first = indirect ? 0 : 15, end = batched ? 270 : words.size();
      return (indirect || !std::memcmp(words.data(), other.words.data(), 6 * sizeof(words[0]))) &&
-@@ -226,6 +250,7 @@ void State::draw_word(unsigned index, std::uint32_t value) const {
+@@ -226,6 +249,7 @@ void State::draw_word(unsigned index, std::uint32_t value) const {
      auto& old = draw_registers_.words[index];
      if (old == value) return;
      draw_registers_.lanes[(index >= 270 ? 4 : 0) + (index & 3)] += (value - old) * register_coefficients[index];
@@ -4577,6 +4620,52 @@ index 331605f..205db2d 100644
      old = value;
  }
  std::uint32_t State::tev_register(bool konst, std::uint8_t half) const {
+@@ -291,9 +315,11 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+                      0,
+                      static_cast<std::uint8_t>(bits(a, 9, 1) && bits(a, 31, 1) ? 3 : 1),
+                      0};
+-    layout.normal.fraction_bits = layout.normal.format == 1 ? 6 : (layout.normal.format == 3 ? 14 : 0);
++    // The SDK documents only the signed and float formats for normals; the hardware reads the unsigned ones too.
++    constexpr std::uint8_t normal_fraction[] = {7, 6, 15, 14, 0, 0, 0, 0};
++    layout.normal.fraction_bits = normal_fraction[layout.normal.format];
+     layout.byte_dequant = bits(a, 30, 1) != 0;
+-    if (!attribute_size(layout.position, false, false, error) || !attribute_size(layout.normal, false, true, error)) {
++    if (!attribute_size(layout.position, false, error) || !attribute_size(layout.normal, false, error)) {
+         return false;
+     }
+     layout.stride += layout.position.fifo_bytes + layout.normal.fifo_bytes;
+@@ -305,7 +331,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+                  0,
+                  1,
+                  0};
+-        if (!attribute_size(color, true, false, error)) {
++        if (!attribute_size(color, true, error)) {
+             return false;
+         }
+         layout.stride += color.fifo_bytes;
+@@ -321,7 +347,7 @@ bool State::vertex_layout(std::uint8_t vat, VertexLayout& layout, std::string& e
+                static_cast<std::uint8_t>(bits(descriptor, 4, 5)),
+                1,
+                0};
+-        if (!attribute_size(tex, false, false, error)) {
++        if (!attribute_size(tex, false, error)) {
+             return false;
+         }
+         layout.stride += tex.fifo_bytes;
+diff --git a/src/gx/tev.cpp b/src/gx/tev.cpp
+index 7550c3b..b4ee733 100644
+--- a/src/gx/tev.cpp
++++ b/src/gx/tev.cpp
+@@ -370,7 +370,8 @@ TevCapture capture_tev(const State& state) {
+         const auto raster = field(order, 7, 3);
+         if (raster != 0 && raster != 1 && raster != 7)
+             return {failure(TevError::unsupported_state, "bump or reserved TEV raster channel is unsupported"), {}};
+-        stage.raster = static_cast<TevRaster>(raster);
++        // A color channel that XF doesn't put out reads zero (Crash Tag Team Racing asks for one).
++        stage.raster = raster < (state.xf(0x1009) & 3) ? static_cast<TevRaster>(raster) : TevRaster::zero;
+         const auto ksel = state.bp(0xf6 + i / 2);
+         if (uses_color(stage, TevColorInput::konst) &&
+             !decode_konst(field(ksel, 4 + (i & 1) * 10, 5), false, stage.color_konst))
 diff --git a/src/gx/texture.cpp b/src/gx/texture.cpp
 index 0ec6db0..bcb8e6c 100644
 --- a/src/gx/texture.cpp
@@ -5788,8 +5877,21 @@ index c0b48e6..f059e1a 100644
      early_skipped_voices();
      jasystem_protocol();
      later_protocol(kWindWakerHash);
+diff --git a/tests/gx/core_tests.cpp b/tests/gx/core_tests.cpp
+index 65a7ef2..d146002 100644
+--- a/tests/gx/core_tests.cpp
++++ b/tests/gx/core_tests.cpp
+@@ -469,6 +469,8 @@ void rejected_inputs_and_limits() {
+         Decoder d(memory, sink);
+         cp(d, 0x50, 0x200);
+         cp(d, 0x70, 0x0e);
++        const std::uint8_t none[] = {0x98, 0, 0};
++        require(bool(d.feed({none, sizeof(none)})), "an empty draw needs no valid format");
+         const std::uint8_t x[] = {0xb8, 0, 1};
+         require(d.feed({x, sizeof(x)}).error == Error::invalid_vertex_layout, "invalid position format rejected");
+     }
 diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
-index 03d0da0..14ab8dd 100644
+index 03d0da0..95485c7 100644
 --- a/tests/gx/draw_tests.cpp
 +++ b/tests/gx/draw_tests.cpp
 @@ -323,9 +323,10 @@ void inactive_indirect_inputs() {
@@ -5848,8 +5950,12 @@ index 03d0da0..14ab8dd 100644
      f.bp(0x10, 0x670);
      const auto matrix2 = f.capture();
      pipeline(plan_gles_draw(packet(matrix2)));
-@@ -711,7 +719,7 @@ void rejection_and_limits() {
-     check(!bad && bad.status.error == DrawError::missing_input, "missing raster channel rejected");
+@@ -708,10 +716,10 @@ void rejection_and_limits() {
+     f.xf(0x103f, 2);
+     f.xf(0x1009, 0);
+     bad = f.capture();
+-    check(!bad && bad.status.error == DrawError::missing_input, "missing raster channel rejected");
++    check(bad && bad.packet->tev->pipeline.stages[0].raster == TevRaster::zero, "a color channel that is off reads zero");
      f.xf(0x1009, 1);
      const std::pair<unsigned, unsigned> unsupported[] = {
 -        {0x83, 4u << 5}, {0x83, 1u << 19}, {0x83, 1u << 21}, {0x87, 1}, {0x33, 0x20003}};

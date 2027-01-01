@@ -4,6 +4,7 @@
 #include "driver.hpp"
 #include "driver_memory.hpp"
 #include "gcrt/frontend.hpp"
+#include "gcrt/gcrt.hpp"
 #include "gcrt/gx_starlet.hpp"
 #include "cartridge.hpp"
 #include "gba_port.hpp"
@@ -113,7 +114,8 @@ std::string tuning(const std::string& id, const char* kind) {
 gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) {
     gcrt::GameInfo game{};
     game.title = "ReCube";
-    game.efb_height = 480;
+    // European games draw 528 rows.
+    game.efb_height = id.size() > 3 && gcrt::pal_disc(id[3]) ? 528 : 480;
     game.render_divisor = video.half_size ? 2 : 1;
     game.draw_skip = video.skip_one_in;
     game.present_thread = game.late_reads = video.present_thread;
