@@ -3464,10 +3464,10 @@ index 336d40f..35919f4 100644
      src/wii/boot.cpp
 diff --git a/runtime/include/gcrt/auto_skip.hpp b/runtime/include/gcrt/auto_skip.hpp
 new file mode 100644
-index 0000000..5e25ed7
+index 0000000..e5d2cbb
 --- /dev/null
 +++ b/runtime/include/gcrt/auto_skip.hpp
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,268 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -3558,6 +3558,7 @@ index 0000000..5e25ed7
 +    static constexpr double kEnough = 0.8;       // and ends where the game would reach this without
 +    static constexpr double kFull = 0.95;        // good enough while skipping
 +    static constexpr double kWorth = 1.25;       // the least gain
++    static constexpr double kHeavier = 1.3;      // than before: another scene
 +    static constexpr double kFewest = 29;        // pictures a second
 +    static constexpr double kSkippedCost = 0.2;  // for the GX thread, which still reads a skipped frame's commands
 +    static constexpr double kWaits = 0.04;       // drawing is what holds the game up
@@ -3600,6 +3601,8 @@ index 0000000..5e25ed7
 +        if (since_stop_ < kMostCalm) ++since_stop_;
 +        else calm_needed_ = kCalm;
 +        if (barred_left_) --barred_left_;
++        // Much slower than when skipping didn't help: another scene, where it may.
++        if (!level_ && w.time > kHeavier * barred_time_) barred_left_ = 0;
 +        if (!level_) {
 +            own_ = w.time * (1 - w.waited);
 +            gx_ = w.gx, gl_ = w.gl;
@@ -3624,6 +3627,15 @@ index 0000000..5e25ed7
 +            return;
 +        }
 +        if (!proved_) {
++            // Drawing got much more expensive meanwhile, as where a battle comes into view: what counts is how slow the
++            // game would be now.
++            if (std::max(w.gx / std::max(1e-3, before_.gx), w.gl / std::max(1e-3, before_.gl)) > kHeavier) {
++                own_ = w.time * (1 - w.waited);
++                gx_ = w.gx, gl_ = w.gl;
++                before_.gx = w.gx, before_.gl = w.gl;
++                before_.time = std::max(before_.time, expected(0));
++                before_.pictures = 1 / before_.time;
++            }
 +            const bool good = before_.time / w.time >= 1.12 && w.pictures >= fewest(before_.pictures) - 0.02;
 +            if (!good && !doubted_) {
 +                doubted_ = true;
@@ -3632,6 +3644,7 @@ index 0000000..5e25ed7
 +            if (!good) {
 +                barred_left_ = barred_;
 +                barred_ = std::min(2 * barred_, kLongestBar);
++                barred_time_ = before_.time;
 +                return stop("it doesn't help here", w);
 +            }
 +            proved_ = true;
@@ -3717,7 +3730,7 @@ index 0000000..5e25ed7
 +             less_ = 0, ease_ = 0, ease_needed_ = kEase, barred_ = kBar, barred_left_ = 0, skipped_ = 0,
 +             most_ = kLevels - 1;
 +    bool proved_ = false, doubted_ = false;
-+    double own_ = 0, gx_ = 0, gl_ = 0, scale_ = 1, fewest_ = 0, trial_speed_ = 0;
++    double own_ = 0, gx_ = 0, gl_ = 0, scale_ = 1, fewest_ = 0, trial_speed_ = 0, barred_time_ = 0;
 +    Window before_;
 +    Report report_;
 +};
@@ -6962,10 +6975,10 @@ index f1e22d8..5c9ccac 100644
  }
 diff --git a/tests/auto_skip_run.cpp b/tests/auto_skip_run.cpp
 new file mode 100644
-index 0000000..a58959b
+index 0000000..6872c9e
 --- /dev/null
 +++ b/tests/auto_skip_run.cpp
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,254 @@
 +// AutoSkip against made-up games: how long their own code, the GX thread and the GL thread take for a frame.
 +#include "gcrt/auto_skip.hpp"
 +
@@ -7192,6 +7205,29 @@ index 0000000..a58959b
 +        }
 +        check(g.changes < 90 && lost / 20 < 12, "heavy and light places in turn");
 +        if (std::getenv("SHOW")) std::printf("in turn: %u changes, %.1f pictures lost\n", g.changes, lost / 20);
++    }
++    {
++        // Rogue Squadron II in the owner's log of test 63: a battle comes into view just as skipping is tried.
++        for (const double later : {0.2, 0.7, 1.2, 1.7, 3.0}) {
++            Game g;
++            g.play(5);
++            g.costs(13, 27, 18); // 37 a second
++            for (int i = 0; i < 40 && !g.changes; ++i) g.play(0.25);
++            g.play(later);
++            g.costs(24, 53.5, 34); // 16 a second
++            g.play(4);
++            const auto r = g.play(20);
++            check(r.rate > 27 && r.pictures > 13, "a battle comes into view while skipping is tried");
++        }
++        Game g;
++        g.noise = 0.1;
++        g.play(5);
++        g.costs(27, 12, 31);
++        g.play(20);
++        g.costs(24, 53.5, 34);
++        g.play(5);
++        const auto r = g.play(20);
++        check(r.rate > 27 && r.pictures > 13, "or after it was of no use");
 +    }
 +    if (failures) return 1;
 +    std::printf("auto skip: ok\n");

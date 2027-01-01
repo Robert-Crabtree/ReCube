@@ -93,6 +93,12 @@ handed a picture over, with its sound and clock standing still too. In a made-up
 instead of 17. Both belong to "Speed boost". The program is also arranged by a new profile of eight games. Not measured on a handheld yet; the new
 "queues:" lines in log.txt show what still waits for what.
 
+Test 64 follows the log of test 63, which shows that those stops are gone. In heavy battles automatic frame skip could try once, just as the scene got
+much heavier, call it useless and then stay off for 20 seconds while the game ran in slow motion at 16 pictures a second. It judges such a scene anew
+now; in a model of it the game runs about twice as fast and shows as many pictures as before. The core that prepares the drawing, the one that limits
+Rogue Leader, also has less to do: finding textures again beside picture copies, unpacking textures and fetching memory for each part of a picture.
+The gain of that on a handheld is not measured yet.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen
