@@ -87,6 +87,12 @@ first start, so that stages and characters no longer appear piece by piece.
 Test 62 leaves the touch button off until you ask for it, now that R1 is Z: Settings > Controls > Touch button. It stays where you had chosen what it
 does or put it on the left, and in games where none of your keys is Z.
 
+Test 63 is for speed again, above all in the heaviest scenes of Rogue Leader. Its pictures are drawn in up to 90 parts, and only 32 could wait in
+line, so two processor cores kept stopping for each other; now a whole picture may wait. The game could also stand still for up to 130 ms while it
+handed a picture over, with its sound and clock standing still too. In a made-up scene on a PC with the same kind of work a picture takes about 12 ms
+instead of 17. Both belong to "Speed boost". The program is also arranged by a new profile of eight games. Not measured on a handheld yet; the new
+"queues:" lines in log.txt show what still waits for what.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen

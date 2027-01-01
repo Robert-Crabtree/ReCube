@@ -1034,7 +1034,7 @@ index a491a07..5bea717 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..dfad70c 100644
+index c582959..fac062c 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1445,12 +1445,15 @@ index c582959..dfad70c 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1061,45 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1061,48 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
 +    limits.render_divisor = game.render_divisor;
      if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
++    // Rogue Leader draws up to 90 passes for a frame. With room for 32, the GX thread stood still while the GL thread was
++    // busy with one frame, and the GL thread while the GX thread caught up.
++    if (game.far_ahead) limits.queued_frame_tasks = 1024;
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
      // Recompiled code writes guest RAM without telling the renderer.
      limits.direct.stamp_resident_copies = true;
@@ -1495,7 +1498,7 @@ index c582959..dfad70c 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1122,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1125,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1505,7 +1508,7 @@ index c582959..dfad70c 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,42 +1133,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,42 +1136,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1565,7 +1568,7 @@ index c582959..dfad70c 100644
          };
      } else {
          if (!std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, nullptr);
-@@ -995,9 +1192,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -995,9 +1195,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -1585,7 +1588,7 @@ index c582959..dfad70c 100644
      options.pads = [&pads](int port) { return pads.read(port); };
      options.motor = [&pads](int port, bool on) {
          if (pads.controllers) pads.controllers->motor(static_cast<unsigned>(port), on);
-@@ -1007,7 +1213,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1216,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1594,7 +1597,7 @@ index c582959..dfad70c 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1221,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1224,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -1739,7 +1742,7 @@ index c582959..dfad70c 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1361,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1364,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1748,7 +1751,7 @@ index c582959..dfad70c 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1369,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1372,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1757,7 +1760,7 @@ index c582959..dfad70c 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1103,14 +1382,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1103,14 +1385,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const auto& d = r.direct;
              const auto& o = stats.gles.direct;
              log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
@@ -1774,7 +1777,7 @@ index c582959..dfad70c 100644
                  (r.live_peeks - stats.gles.live_peeks) / f, (r.peek_waits - stats.gles.peek_waits) / f,
                  (r.shader_compiles - stats.gles.shader_compiles) / f,
                  (r.format_conversions - stats.gles.format_conversions) / f,
-@@ -1118,6 +1397,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1118,6 +1400,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -1783,12 +1786,21 @@ index c582959..dfad70c 100644
 +                d.textures, d.texture_bytes >> 20, (d.texture_mutations - o.texture_mutations) / f,
 +                (d.textures_crowded_out - o.textures_crowded_out) / f, available_memory() >> 20,
 +                static_cast<unsigned long long>(d.upload_waits - o.upload_waits));
++            // Who holds up whom. The GL thread waits for the frame before to be shown, and that for the graphics chip.
++            {
++                static std::uint64_t written = 0;
++                const std::uint64_t write = gx_write_waited_ns();
++                log("queues: per frame the game waited %.1f ms in a write; GX %.1f ms for the GL thread; the GL thread %.1f ms "
++                    "for the graphics chip, %.1f ms until the frame before was shown\n",
++                    (write - std::exchange(written, write)) / 1e6 / f, (r.queue_wait_ns - stats.gles.queue_wait_ns) / 1e6 / f,
++                    (r.gpu_wait_ns - stats.gles.gpu_wait_ns) / 1e6 / f, (r.shown_wait_ns - stats.gles.shown_wait_ns) / 1e6 / f);
++            }
 +            if (d.frame_tiles != o.frame_tiles)
 +                log("small pictures: %.1f per frame drawn beside each other\n", (d.frame_tiles - o.frame_tiles) / f);
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1413,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1425,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1802,7 +1814,7 @@ index c582959..dfad70c 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1427,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1439,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1844,7 +1856,7 @@ index c582959..dfad70c 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1477,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1489,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
@@ -3786,7 +3798,7 @@ index cc88459..434d4e2 100644
  bool boot(const BootOptions&, std::string& error);
  
 diff --git a/runtime/include/gcrt/gx.hpp b/runtime/include/gcrt/gx.hpp
-index 84d8741..5cd5fee 100644
+index 84d8741..8b7e6a2 100644
 --- a/runtime/include/gcrt/gx.hpp
 +++ b/runtime/include/gcrt/gx.hpp
 @@ -36,6 +36,10 @@ public:
@@ -3800,7 +3812,7 @@ index 84d8741..5cd5fee 100644
      // Any thread.
      virtual bool snapshot_ready(int) const { return false; }
      virtual bool peek_snapshot(int, bool, int, int, std::uint32_t&) const { return false; }
-@@ -58,20 +62,39 @@ public:
+@@ -58,20 +62,41 @@ public:
  // forced: the GX thread waited for a token's readback; late: the token was delivered after 100 ms without it.
  struct GxSyncStats {
      std::uint64_t snapshot_tokens = 0, snapshot_peeks = 0, waited_peeks = 0, late_tokens = 0, forced_tokens = 0;
@@ -3818,6 +3830,8 @@ index 84d8741..5cd5fee 100644
 +void gx_late_reads(bool);
 +// Guest thread: how long it has waited for the GX thread in all, idle time included.
 +std::uint64_t gx_waited_ns();
++// Of it, in the middle of a write, where no interrupt arrives.
++std::uint64_t gx_write_waited_ns();
  void gx_draw_done();
  void gx_token(std::uint16_t token, bool interrupt);
  void gx_flush();
@@ -4839,7 +4853,7 @@ index 9ebca1e..06691e2 100644
      const sc::Region region = sc::region_of(game_region);
      console.encoding = region == sc::Region::japan ? sc::Encoding::shift_jis : sc::Encoding::ansi;
 diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
-index 5988e2a..db25f3e 100644
+index 5988e2a..152a26c 100644
 --- a/runtime/src/gx.cpp
 +++ b/runtime/src/gx.cpp
 @@ -4,6 +4,7 @@
@@ -4885,7 +4899,7 @@ index 5988e2a..db25f3e 100644
  // Per token, the EFB rectangle its handler read in its latest interrupt: bit 56 valid, then y1, x1, y0, x0 (10 bits
  // each, inclusive) above the token. Snapshots read back that rectangle widened by kRegionMargin; reads outside it
  // wait for the GX thread. GCRT_SNAPSHOT_FULL=1 reads back the whole EFB.
-@@ -65,8 +75,13 @@ std::vector<std::uint8_t> pending;
+@@ -65,8 +75,16 @@ std::vector<std::uint8_t> pending;
  constexpr std::size_t kFeedThreshold = 4 * 1024;
  // The FIFO address after the last byte the backend consumed.
  std::atomic<std::uint32_t> gp_read{0};
@@ -4895,15 +4909,19 @@ index 5988e2a..db25f3e 100644
 +std::uint64_t pending_place = 0;
 +// A game whose FIFO is smaller than this may still run that far ahead of the GX thread (gx_far_ahead).
 +constexpr std::size_t kSmallFifo = 256 * 1024, kFarAhead = 512 * 1024;
++// And a write waits for room only this much later than the game is asked to rest. Without interrupts it can't rest: Rogue
++// Leader's breakpoint handler lets go of a whole picture, 200 KB, which stood still in there for up to 130 ms.
++constexpr std::size_t kSlack = 1024 * 1024;
 +bool far_ahead = false;
  
  // GXDrawDone's wait ends at any finish interrupt. A console's GP raises the one before long before the game asks for the
  // next; the GX thread may not, so a finish waits while a later draw done is queued.
-@@ -87,11 +102,14 @@ bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
+@@ -87,11 +105,15 @@ bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
      return false;
  }
  
 +std::uint64_t waited_ns = 0; // guest thread, on the GX thread
++std::uint64_t write_waited_ns = 0; // of it, in a write
 +
  struct Worker {
      struct Item {
@@ -4914,7 +4932,7 @@ index 5988e2a..db25f3e 100644
          unsigned epoch = 0;
          std::uint64_t draw_dones = 0;
      };
-@@ -99,7 +117,30 @@ struct Worker {
+@@ -99,7 +121,30 @@ struct Worker {
      std::condition_variable work, progress;
      std::deque<Item> items;
      std::size_t queued = 0;
@@ -4945,7 +4963,7 @@ index 5988e2a..db25f3e 100644
      std::thread thread;
      std::thread::id id;
  
-@@ -108,31 +149,45 @@ struct Worker {
+@@ -108,31 +153,45 @@ struct Worker {
              id = std::this_thread::get_id();
              backend->attach();
              std::uint64_t draw_dones_read = 0;
@@ -4992,7 +5010,7 @@ index 5988e2a..db25f3e 100644
              }
          });
          thread.detach();
-@@ -140,15 +195,45 @@ struct Worker {
+@@ -140,15 +199,48 @@ struct Worker {
      template <class Ready> void wait(std::unique_lock<std::mutex>& lock, const char* what, Ready ready) {
          if (ready()) return;
          const std::uint64_t since = now_ns();
@@ -5010,7 +5028,11 @@ index 5988e2a..db25f3e 100644
      }
      void post(Item item, std::size_t limit) {
          std::unique_lock<std::mutex> lock(mutex);
-         wait(lock, "full graphics queue", [&] { return !queued || queued + item.bytes.size() <= limit; });
+-        wait(lock, "full graphics queue", [&] { return !queued || queued + item.bytes.size() <= limit; });
++        const std::size_t most = limit + (far_ahead ? kSlack : 0);
++        const std::uint64_t waited = waited_ns;
++        wait(lock, "full graphics queue", [&] { return !queued || queued + item.bytes.size() <= most; });
++        write_waited_ns += waited_ns - waited;
 +        const bool over = !virtual_time && queued && queued + item.bytes.size() > rest_at(limit);
          queued += item.bytes.size();
          items.push_back(std::move(item));
@@ -5039,7 +5061,7 @@ index 5988e2a..db25f3e 100644
      }
      void drain() {
          std::unique_lock<std::mutex> lock(mutex);
-@@ -158,6 +243,45 @@ struct Worker {
+@@ -158,6 +250,45 @@ struct Worker {
  };
  Worker* worker = nullptr;
  
@@ -5085,7 +5107,7 @@ index 5988e2a..db25f3e 100644
  struct CommandProcessor final : Device {
      std::uint16_t regs[0x40] = {};
      const char* name() const override { return "CP"; }
-@@ -170,19 +294,98 @@ struct CommandProcessor final : Device {
+@@ -170,19 +301,98 @@ struct CommandProcessor final : Device {
      // The end register ignores the low five bits; the SDK sets some.
      std::uint32_t fifo_size() const { return (pair(CP_FIFO_END) & ~31u) + 32 - pair(CP_FIFO_BASE); }
      // How far the guest may run ahead: about a frame of commands, and never past the FIFO's size, where a console's
@@ -5187,7 +5209,7 @@ index 5988e2a..db25f3e 100644
      // A high half read latches the value for the low half read after it (GXGetFifoPtrs).
      std::uint32_t latch = 0;
      unsigned latched = 0;
-@@ -195,8 +398,16 @@ struct CommandProcessor final : Device {
+@@ -195,8 +405,16 @@ struct CommandProcessor final : Device {
              latched = high ? lo : 0;
              return high ? value >> 16 : value & 0xFFFF;
          }
@@ -5205,7 +5227,7 @@ index 5988e2a..db25f3e 100644
          return o < 0x80 ? regs[o / 2] : 0;
      }
      void write16(std::uint32_t o, std::uint32_t v) override {
-@@ -206,9 +417,18 @@ struct CommandProcessor final : Device {
+@@ -206,9 +424,18 @@ struct CommandProcessor final : Device {
          if (o == CP_FIFO_READ || o == CP_FIFO_READ + 2) {
              gp_epoch.fetch_add(1, std::memory_order_relaxed);
              gp_read.store(pair(CP_FIFO_READ), std::memory_order_release);
@@ -5225,7 +5247,7 @@ index 5988e2a..db25f3e 100644
  };
  
  struct PixelEngine final : Device {
-@@ -229,8 +449,15 @@ struct PixelEngine final : Device {
+@@ -229,8 +456,15 @@ struct PixelEngine final : Device {
          read_y1 = std::max(read_y1, y);
          learn_bounds(token, read_x0, read_y0, read_x1, read_y1);
      }
@@ -5241,7 +5263,7 @@ index 5988e2a..db25f3e 100644
          snapshot = -1;
          gx_post([s] { backend->release_snapshot(s); });
      }
-@@ -297,10 +524,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
+@@ -297,10 +531,147 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
      if (bytes) std::memcpy(e.bytes, bytes, 32);
  }
  
@@ -5391,7 +5413,7 @@ index 5988e2a..db25f3e 100644
  
      void set_cpu_fifo(std::uint32_t b, std::uint32_t e, std::uint32_t w) override {
          if (verbosity > 3 && b != base)
-@@ -311,7 +675,10 @@ struct Pipe final : GatherPipe {
+@@ -311,7 +682,10 @@ struct Pipe final : GatherPipe {
          wptr = w & 0x03FFFFE0u;
          wrap = w & 0x04000000u;
      }
@@ -5403,7 +5425,7 @@ index 5988e2a..db25f3e 100644
  
      void write_bursts(const std::uint8_t* bytes, std::size_t count, bool linked) {
          for (std::size_t k = 0; k < count; ++k) {
-@@ -333,7 +700,8 @@ struct Pipe final : GatherPipe {
+@@ -333,7 +707,8 @@ struct Pipe final : GatherPipe {
  
      void burst(const std::uint8_t* bytes, std::size_t count) override {
          const bool linked = cp.linked();
@@ -5413,7 +5435,7 @@ index 5988e2a..db25f3e 100644
          if (!tracing && wptr >= 0x3100 && phys_ok(wptr, size) && (!end || wptr + size <= end)) {
              std::memcpy(phys(wptr), bytes, size);
              wptr += size;
-@@ -343,23 +711,101 @@ struct Pipe final : GatherPipe {
+@@ -343,23 +718,101 @@ struct Pipe final : GatherPipe {
          set_cpu_fifo_write(wptr | wrap);
          if (linked) {
              cp.set_pair(CP_FIFO_WRITE, wptr);
@@ -5525,7 +5547,7 @@ index 5988e2a..db25f3e 100644
      std::uint32_t read32(std::uint32_t a) override {
          static const bool zero = std::getenv("GCRT_EFB_ZERO") != nullptr;
          static unsigned reads = 0;
-@@ -374,16 +820,23 @@ struct Efb final : EfbAccess {
+@@ -374,16 +827,23 @@ struct Efb final : EfbAccess {
                  ++sync_stats.snapshot_peeks;
                  if (backend->peek_snapshot(s, depth, x, y, value)) return value;
                  ++sync_stats.waited_peeks;
@@ -5552,7 +5574,7 @@ index 5988e2a..db25f3e 100644
      }
      void write16(std::uint32_t a, std::uint32_t v) override { write32(a & ~3u, v); }
  };
-@@ -417,6 +870,12 @@ void gx_trace_dump() {
+@@ -417,6 +877,12 @@ void gx_trace_dump() {
      }
  }
  
@@ -5565,7 +5587,7 @@ index 5988e2a..db25f3e 100644
  void gx_flush() {
      if (gc_gp.fill >= 32) gc_gather_burst();
      if (pending.empty()) return;
-@@ -434,9 +893,10 @@ void gx_flush() {
+@@ -434,9 +900,10 @@ void gx_flush() {
          Worker::Item item;
          item.bytes.swap(pending);
          item.fifo_end = pending_end;
@@ -5577,7 +5599,7 @@ index 5988e2a..db25f3e 100644
          worker->post(std::move(item), cp.queue_limit());
      } else if (backend) {
          std::vector<std::uint8_t> bytes;
-@@ -451,6 +911,9 @@ void gx_flush() {
+@@ -451,6 +918,9 @@ void gx_flush() {
      }
  }
  
@@ -5587,7 +5609,7 @@ index 5988e2a..db25f3e 100644
  bool gx_busy() {
      if (!worker) return false;
      std::lock_guard<std::mutex> lock(worker->mutex);
-@@ -489,6 +952,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
+@@ -489,6 +959,16 @@ void gx_before_dma(std::uint32_t physical, std::uint32_t size, bool write) {
      gx_call([physical, size, write] { backend->before_dma(physical, size, write); });
  }
  
@@ -5604,7 +5626,7 @@ index 5988e2a..db25f3e 100644
  namespace {
  // From the GX thread, at the guest's next safepoint.
  void on_guest(std::function<void()> change) {
-@@ -511,6 +984,9 @@ struct Ordered {
+@@ -511,6 +991,9 @@ struct Ordered {
  };
  std::deque<Ordered> ordered;
  bool pump_scheduled = false;
@@ -5614,7 +5636,7 @@ index 5988e2a..db25f3e 100644
  
  void pump() {
      while (!ordered.empty()) {
-@@ -548,6 +1024,7 @@ void deliver(int snapshot, std::function<void()> event) {
+@@ -548,6 +1031,7 @@ void deliver(int snapshot, std::function<void()> event) {
          return;
      }
      ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
@@ -5622,7 +5644,7 @@ index 5988e2a..db25f3e 100644
      pump();
  }
  
-@@ -569,6 +1046,35 @@ void gx_draw_done() {
+@@ -569,6 +1053,35 @@ void gx_draw_done() {
      else finish_read(1, draw_dones);
  }
  
@@ -5658,7 +5680,7 @@ index 5988e2a..db25f3e 100644
  // A token whose handler reads the EFB gets a snapshot, and its interrupt runs once the GPU has reached the token, as on
  // the console. The guest would otherwise wait at its first read for everything queued since.
  // GCRT_SYNC_LIVE=1 keeps the live reads, for A/B checks.
-@@ -576,7 +1082,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -576,7 +1089,7 @@ void gx_token(std::uint16_t token, bool interrupt) {
      static const bool live = std::getenv("GCRT_SYNC_LIVE") != nullptr;
      int snapshot = -1;
      if (interrupt && !live && worker && worker->on_worker() && !virtual_time && reads_efb(token))
@@ -5667,13 +5689,15 @@ index 5988e2a..db25f3e 100644
      on_guest([token, interrupt, snapshot] {
          deliver(snapshot, [token, interrupt, snapshot] {
              if (pe.snapshot >= 0) pe.drop_snapshot();
-@@ -593,6 +1099,11 @@ void gx_token(std::uint16_t token, bool interrupt) {
+@@ -593,6 +1106,13 @@ void gx_token(std::uint16_t token, bool interrupt) {
      });
  }
  
 +void gx_late_reads(bool on) { late_reads.enabled = on && !std::getenv("GCRT_SYNC_LIVE"); }
 +
 +std::uint64_t gx_waited_ns() { return waited_ns + idle_time().gx_busy_ns; }
++
++std::uint64_t gx_write_waited_ns() { return write_waited_ns; }
 +
  const GxSyncStats& gx_sync_stats() { return sync_stats; }
 +void gx_reset_longest_wait() { sync_stats.longest_wait_ns = 0; }
@@ -7901,10 +7925,10 @@ index 05fea90..d76684a 100644
  }
 diff --git a/tests/gx_breakpoint_run.cpp b/tests/gx_breakpoint_run.cpp
 new file mode 100644
-index 0000000..0f9b749
+index 0000000..6c0ed11
 --- /dev/null
 +++ b/tests/gx_breakpoint_run.cpp
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,383 @@
 +// GXEnableBreakPt as the SDK does it: a game marks the end of a frame in the FIFO, goes on writing the next one, and
 +// waits for the CP interrupt before the GP may read further.
 +#include "gcrt/gx.hpp"
@@ -8240,6 +8264,28 @@ index 0000000..0f9b749
 +    disable_breakpoint();
 +    settle();
 +    check(gx.bytes == sent, "nothing is lost far ahead");
++    // A whole picture held back behind a breakpoint, let go by an interrupt handler: it must not wait for the GX thread, for
++    // no interrupt arrives meanwhile.
++    enable_breakpoint(write_pointer());
++    write_bursts(8);
++    settle();
++    write_bursts(500 * 32);
++    release = false;
++    gcrt::gx_post([&] { while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
++    std::thread late([&] {
++        std::this_thread::sleep_for(std::chrono::milliseconds(300));
++        release = true;
++    });
++    const std::uint64_t since = gcrt::now_ns();
++    gcrt::gx_post([] {});
++    disable_breakpoint();
++    write_bursts(100 * 32);
++    gcrt::gx_flush();
++    check(gcrt::now_ns() - since < 200000000, "a picture let go in an interrupt handler doesn't wait");
++    check(gcrt::gx_crowded(), "but the game rests at its next safepoint");
++    late.join();
++    settle();
++    check(gx.bytes == sent, "nothing of it is lost");
 +    gcrt::gx_far_ahead(false);
 +}
 +} // namespace

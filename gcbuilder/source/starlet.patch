@@ -424,10 +424,29 @@ index f6f9c2c..bea5d03 100644
      bool resident_in(const void* data, std::size_t size) const;
      GlesDirectStats stats() const;
 diff --git a/include/starlet/gx/gles/renderer.hpp b/include/starlet/gx/gles/renderer.hpp
-index 2c82874..853a77c 100644
+index 2c82874..e1b82a4 100644
 --- a/include/starlet/gx/gles/renderer.hpp
 +++ b/include/starlet/gx/gles/renderer.hpp
-@@ -46,6 +46,8 @@ struct GlesStats {
+@@ -27,6 +27,9 @@ struct GlesLimits {
+     // GL tasks the recording thread may queue before it waits. More raise throughput in copy-heavy scenes, and input
+     // latency when the GL thread stalls.
+     std::size_t queued_tasks = 32;
++    // Up to this many while no more than one finished frame is among them, so that the recording thread can work on the
++    // next frame for as long as the GL thread needs for this one. 0: queued_tasks is the limit.
++    std::size_t queued_frame_tasks = 0;
+     VertexCacheLimits geometry;
+     GlesDirectLimits direct;
+ };
+@@ -40,12 +43,17 @@ struct GlesStats {
+     std::uint64_t invalidations = 0;
+     std::uint64_t render_passes = 0, pass_switches_avoided = 0;
+     std::uint64_t merged_copies = 0;
++    // Waits: the recording thread's for a place in the GL thread's queue, the GL thread's for the GPU to finish the frame
++    // before, and for that frame to be shown.
++    std::uint64_t queue_wait_ns = 0, gpu_wait_ns = 0, shown_wait_ns = 0;
+     // Resident copies into write_back ranges: written to memory, dropped (released, materialized or overwritten by the
+     // game first), and landings that waited for their readback.
+     std::uint64_t write_backs = 0, write_backs_dropped = 0, write_back_waits = 0;
      std::uint64_t write_back_issue_us = 0, write_back_copy_us = 0;
      // copy_texture_known calls, and those whose copy already held the bytes.
      std::uint64_t known_copies = 0, unchanged_copies = 0;
@@ -436,7 +455,7 @@ index 2c82874..853a77c 100644
      // Frames ended after skip_frame(), and those that rendered anyway.
      std::uint64_t skipped_frames = 0, skipped_frames_rendered = 0;
      TextureCacheStats capture_cache;
-@@ -77,6 +79,10 @@ public:
+@@ -77,6 +85,10 @@ public:
      // idle boundary. The only entry that accepts merged draws (Limits::merge_primitives).
      void draw_direct(const State&, const Draw&, MemoryReader&, TextureCmprModel = TextureCmprModel::reject_unverified);
      void clear_efb(const EfbClear&) override;
@@ -447,7 +466,7 @@ index 2c82874..853a77c 100644
      std::uint32_t peek_depth(int x, int y) override;
      std::uint32_t peek_color(int x, int y) override;
      // The EFB's packed depth as of now, read back without waiting for earlier GL work. request returns a handle (-1
-@@ -161,6 +167,9 @@ public:
+@@ -161,6 +173,9 @@ public:
      void write_back(std::uint32_t token, std::size_t bytes, bool on);
      std::uint64_t write_backs_issued() const;
      bool land_write_backs(std::uint64_t through, bool wait);
@@ -4046,7 +4065,7 @@ index 25c4e8f..1f9c759 100644
      return impl_->resident_in(reinterpret_cast<std::uintptr_t>(data), size);
  }
 diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
-index 38f1868..47013d3 100644
+index 38f1868..be62524 100644
 --- a/src/gx/gles/renderer.cpp
 +++ b/src/gx/gles/renderer.cpp
 @@ -376,11 +376,11 @@ struct GlesRenderer::Impl {
@@ -4213,7 +4232,89 @@ index 38f1868..47013d3 100644
      static GlesDrawPipeline tiles_pipeline() {
          GlesDrawPipeline p;
          p.vertex = fullscreen_vertex;
-@@ -1438,6 +1581,9 @@ void main(){
+@@ -1042,6 +1185,17 @@ void main(){
+         d.published.store(d.fenced, std::memory_order_release);
+     }
+     // Runs GL work in call order, or inline when not started.
++    std::atomic<std::uint64_t> queue_wait_ns{0}, gpu_wait_ns{0}, shown_wait_ns{0};
++    struct TimedWait {
++        explicit TimedWait(std::atomic<std::uint64_t>& t) : total(t) {}
++        ~TimedWait() {
++            total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since)
++                                .count(),
++                            std::memory_order_relaxed);
++        }
++        std::atomic<std::uint64_t>& total;
++        const std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
++    };
+     struct Submission {
+         std::thread thread;
+         std::thread::id id;
+@@ -1049,6 +1203,7 @@ void main(){
+         std::condition_variable ready, done;
+         std::deque<std::function<void()>> queue;
+         std::uint64_t submitted = 0, completed = 0;
++        std::size_t frames = 0; // ends of frames among those not completed
+         bool running = false, stopping = false;
+         // Set by a thread that waits for a readback.
+         bool poll_now = false;
+@@ -1080,6 +1235,7 @@ void main(){
+         auto& p = presentation;
+         std::unique_lock<std::mutex> lock(p.mutex);
+         sync_stats::Wait blocked("presentation (previous frame)");
++        const TimedWait timed(shown_wait_ns);
+         p.changed.wait(lock, [&] { return !p.busy; });
+         if (p.failure) std::rethrow_exception(p.failure);
+         return lock;
+@@ -1192,7 +1348,7 @@ void main(){
+         p.running = false;
+     }
+     // keeps_clears: the task leaves the waiting clears to later work, or settles those it reads itself.
+-    void execute(std::function<void()> op, bool wait, bool keeps_clears = false) {
++    void execute(std::function<void()> op, bool wait, bool keeps_clears = false, bool ends_frame = false) {
+         auto& q = submission;
+         if (!keeps_clears)
+             op = [this, inner = std::move(op)] {
+@@ -1208,9 +1364,14 @@ void main(){
+         if (q.failure) std::rethrow_exception(q.failure);
+         {
+             sync_stats::Wait blocked("gl-queue-full");
+-            q.done.wait(lock, [&] {
+-                return (q.post ? q.submitted - q.completed : q.queue.size()) < limits.queued_tasks || q.failure;
+-            });
++            const auto room = [&] {
++                const std::size_t tasks = q.post ? q.submitted - q.completed : q.queue.size();
++                return tasks < limits.queued_tasks || (tasks < limits.queued_frame_tasks && q.frames < 2) || q.failure;
++            };
++            if (!room()) {
++                const TimedWait timed(queue_wait_ns);
++                q.done.wait(lock, room);
++            }
+         }
+         if (q.failure) std::rethrow_exception(q.failure);
+         if (sync_stats::enabled()) {
+@@ -1221,6 +1382,20 @@ void main(){
+             };
+         }
+         const auto target = ++q.submitted;
++        if (ends_frame) {
++            ++q.frames;
++            op = [this, inner = std::move(op)] {
++                // Also when it throws.
++                struct Ended {
++                    Submission& q;
++                    ~Ended() {
++                        std::lock_guard<std::mutex> lock(q.mutex);
++                        --q.frames;
++                    }
++                } ended{submission};
++                inner();
++            };
++        }
+         if (q.post) {
+             lock.unlock();
+             q.post([this, op = std::move(op)]() mutable { run_task(op); });
+@@ -1438,6 +1613,9 @@ void main(){
          if (tile_framebuffer) glDeleteFramebuffers(1, &tile_framebuffer);
          if (tile_color) glDeleteTextures(1, &tile_color);
          if (tile_depth) glDeleteTextures(1, &tile_depth);
@@ -4223,7 +4324,7 @@ index 38f1868..47013d3 100644
          if (tile_program) glDeleteProgram(tile_program);
          if (strip_color) glDeleteTextures(1, &strip_color);
          if (strip_depth) glDeleteTextures(1, &strip_depth);
-@@ -1476,6 +1622,9 @@ void main(){
+@@ -1476,6 +1654,9 @@ void main(){
                                     if (strip && !g.tiles.empty()) g.settle_strip();
                                 },
                                 [&g](const GlesDirect::StripTile& tile) { return g.place_tile(tile); },
@@ -4233,7 +4334,7 @@ index 38f1868..47013d3 100644
                                 [&g](unsigned texture) { g.settle_copy(texture); },
                                 [&g](const std::vector<std::uint32_t>& words) { return g.internal_sources(words); }});
          shared_direct.store(direct.get(), std::memory_order_release);
-@@ -1907,6 +2056,7 @@ precision highp int;
+@@ -1907,6 +2088,7 @@ precision highp int;
  uniform sampler2D uImage;
  uniform ivec4 uGeometry;
  uniform ivec4 uFilter;
@@ -4241,7 +4342,7 @@ index 38f1868..47013d3 100644
  layout(location=0) out vec4 color;
  ivec3 sampleRgb(int x,int y){return ivec3(floor(texelFetch(uImage,ivec2(x,GX_EFB_TOP-y),0).rgb*255.0+0.5));}
  ivec3 filtered(int x,int y){
-@@ -1920,7 +2070,7 @@ ivec3 filtered(int x,int y){
+@@ -1920,7 +2102,7 @@ ivec3 filtered(int x,int y){
                (439*c.r-368*c.g-71*c.b+128000)/1000);
  }
  void main(){
@@ -4250,7 +4351,7 @@ index 38f1868..47013d3 100644
   ivec3 l=filtered(x-1,y),m=filtered(x,y),r=filtered(x+1,y);
   color=vec4(m.x,(l.y+2*m.y+r.y)/4,r.x,(l.z+2*m.z+r.z)/4)/255.0;
  })GLSL";
-@@ -1964,6 +2114,7 @@ void main(){
+@@ -1964,6 +2146,7 @@ void main(){
          if (copy) {
              copy_geometry = glGetUniformLocation(name, "uGeometry");
              copy_filter = glGetUniformLocation(name, "uFilter");
@@ -4258,7 +4359,7 @@ index 38f1868..47013d3 100644
          } else {
              present_source = glGetUniformLocation(name, "uSource");
              present_destination = glGetUniformLocation(name, "uDestination");
-@@ -1979,9 +2130,10 @@ precision highp int;
+@@ -1979,9 +2162,10 @@ precision highp int;
  uniform sampler2D uImage;
  uniform ivec4 uGeometry;
  uniform ivec4 uFilter;
@@ -4270,7 +4371,7 @@ index 38f1868..47013d3 100644
   int top=((uFilter.w&1)!=0)?uGeometry.y:0;
   int bottom=((uFilter.w&2)!=0)?uGeometry.y+uGeometry.w-1:GX_EFB_TOP;
   vec3 sum=texelFetch(uImage,ivec2(x,GX_EFB_TOP-clamp(y-1,top,bottom)),0).rgb*float(uFilter.x)+
-@@ -2036,6 +2188,7 @@ void main(){
+@@ -2036,6 +2220,7 @@ void main(){
          glUniform1i(glGetUniformLocation(copy_rgb_program, "uImage"), 0);
          copy_rgb_geometry = glGetUniformLocation(copy_rgb_program, "uGeometry");
          copy_rgb_filter = glGetUniformLocation(copy_rgb_program, "uFilter");
@@ -4278,7 +4379,7 @@ index 38f1868..47013d3 100644
          glUseProgram(present_rgb_program);
          glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
          gl_check("native RGB display-copy/presentation shader");
-@@ -2151,13 +2304,6 @@ void main(){
+@@ -2151,13 +2336,6 @@ void main(){
          p.split = mode >> 16 & 1;
          return p;
      }
@@ -4292,7 +4393,7 @@ index 38f1868..47013d3 100644
      std::vector<PendingCopy> pending_copies;
      static constexpr std::size_t merged_targets = 4; // guaranteed by GLES 3
      static constexpr std::size_t strip_targets = 8, strip_run_limit = 4 * strip_targets;
-@@ -2414,7 +2560,11 @@ ivec4 pair(int x,int y){
+@@ -2414,7 +2592,11 @@ ivec4 pair(int x,int y){
              const auto n = std::to_string(i);
              outputs += "layout(location=" + n + ") out vec4 color" + n + ";\n";
              const auto texel = "texelFetch(uStrip,uOrigins[" + n + "]+o,0)";
@@ -4305,7 +4406,7 @@ index 38f1868..47013d3 100644
          }
          pipeline.fragment =
              "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D uStrip;\nuniform ivec2 uOrigins[" +
-@@ -2423,6 +2573,9 @@ ivec4 pair(int x,int y){
+@@ -2423,6 +2605,9 @@ ivec4 pair(int x,int y){
              pipeline.fragment += "#define FORMAT " + std::to_string(int(p.format)) + "\n#define RGBA6 " +
                                   std::to_string(int(p.rgba6)) + "\n#define LUMINANCE " +
                                   std::to_string(int(p.luminance)) + "\n" + decode_copy;
@@ -4315,7 +4416,7 @@ index 38f1868..47013d3 100644
          pipeline.fragment += "void main(){\n ivec2 o=ivec2(gl_FragCoord.xy)*ivec2(1,-1);\n" + body + "}";
          return pipeline;
      }
-@@ -2502,6 +2655,7 @@ ivec4 pair(int x,int y){
+@@ -2502,6 +2687,7 @@ ivec4 pair(int x,int y){
      // GL thread. Waiting to share a pass; plan.x is the tile target's column.
      std::vector<PendingCopy> tile_copies;
      void render_tile_copies() {
@@ -4323,7 +4424,7 @@ index 38f1868..47013d3 100644
          if (tile_copies.empty()) return;
          const auto copies = std::move(tile_copies);
          tile_copies.clear();
-@@ -2510,6 +2664,9 @@ ivec4 pair(int x,int y){
+@@ -2510,6 +2696,9 @@ ivec4 pair(int x,int y){
              render_pass.bind(GL_FRAMEBUFFER, tile_framebuffer);
              glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
          }
@@ -4333,7 +4434,7 @@ index 38f1868..47013d3 100644
          for (std::size_t from = 0; from < copies.size();) {
              const auto& p = copies[from].plan;
              unsigned count = 1;
-@@ -2522,12 +2679,15 @@ ivec4 pair(int x,int y){
+@@ -2522,12 +2711,15 @@ ivec4 pair(int x,int y){
                      break;
                  ++count;
              }
@@ -4350,7 +4451,7 @@ index 38f1868..47013d3 100644
          if (std::any_of(tile_copies.begin(), tile_copies.end(),
                          [&](const PendingCopy& c) { return c.target.texture == texture; }))
              render_tile_copies();
-@@ -2559,6 +2719,23 @@ ivec4 pair(int x,int y){
+@@ -2559,6 +2751,23 @@ ivec4 pair(int x,int y){
      }
      // GL thread. Only a strip run has more than one clear.
      void render_copies(const std::vector<PendingCopy>& copies) {
@@ -4374,7 +4475,7 @@ index 38f1868..47013d3 100644
          if (queue_tile_copies(copies)) return;
          render_tile_copies();
          const auto &p = copies.front().plan, &last = copies.back().plan;
-@@ -2621,10 +2798,12 @@ ivec4 pair(int x,int y){
+@@ -2621,10 +2830,12 @@ ivec4 pair(int x,int y){
      }
      void materialize(const GlesResidentCopy& c) {
          // The game reused the memory.
@@ -4390,7 +4491,7 @@ index 38f1868..47013d3 100644
          // Its bytes have landed in memory.
          if (c.landed) return;
          const auto width = c.plan.destination_width(), height = c.plan.destination_height();
-@@ -2638,7 +2817,8 @@ ivec4 pair(int x,int y){
+@@ -2638,7 +2849,8 @@ ivec4 pair(int x,int y){
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
              gl_check("resident texture-copy materialization");
@@ -4400,7 +4501,7 @@ index 38f1868..47013d3 100644
              return;
          }
          const auto bytes = GLsizeiptr(width) * height * 4;
-@@ -2664,7 +2844,7 @@ ivec4 pair(int x,int y){
+@@ -2664,7 +2876,7 @@ ivec4 pair(int x,int y){
          std::vector<std::uint8_t> pixels(mapped, mapped + bytes);
          glUnmapBuffer(GL_COPY_READ_BUFFER);
          glBindBuffer(GL_COPY_READ_BUFFER, 0);
@@ -4409,7 +4510,15 @@ index 38f1868..47013d3 100644
          gl_check("resident texture-copy materialization");
      }
      // The wait and the fence both flush on Mali. Retire before the window is drawn and fence after the swap, or the
-@@ -2812,6 +2992,38 @@ void GlesRenderer::clear_efb(const EfbClear& operation) {
+@@ -2672,6 +2884,7 @@ ivec4 pair(int x,int y){
+     void retire_frames() {
+         while (frames.size() >= frames_in_flight) {
+             sync_stats::Wait blocked("frame-fence (previous frame)");
++            const TimedWait timed(gpu_wait_ns);
+             render_pass.end();
+             if (!retired(frames.front(), GL_SYNC_FLUSH_COMMANDS_BIT, "previous frame"))
+                 throw std::runtime_error("GLES previous frame did not retire");
+@@ -2812,6 +3025,38 @@ void GlesRenderer::clear_efb(const EfbClear& operation) {
      sync_stats::Context ctx("gl: clear");
      g.execute([&g, operation] { g.clear_efb_gl(operation); }, false);
  }
@@ -4448,7 +4557,7 @@ index 38f1868..47013d3 100644
  void GlesRenderer::begin_offscreen() {
      STARLET_GX_TRACE_RENDERER(begin_offscreen);
      auto& g = *impl_;
-@@ -3095,7 +3307,17 @@ void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
+@@ -3095,7 +3340,17 @@ void GlesRenderer::Impl::clear_efb_gl(const EfbClear& operation) {
          if (r.width && r.height) {
              auto frame = operation;
              frame.strip_rectangle = {};
@@ -4467,7 +4576,16 @@ index 38f1868..47013d3 100644
          }
          return;
      }
-@@ -3454,11 +3676,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
+@@ -3430,7 +3685,7 @@ void GlesRenderer::present(int width, int height) {
+                 throw;
+             }
+         },
+-        false);
++        false, false, true);
+     if (g.direct) g.direct->next_frame();
+ }
+ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination, std::size_t capacity) {
+@@ -3454,11 +3709,12 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
          throw std::invalid_argument("invalid display-copy clear operation");
      if (p.clear) g.count_strip_write(*p.clear);
      const auto serial = ++g.display_copies;
@@ -4482,7 +4600,7 @@ index 38f1868..47013d3 100644
      sync_stats::Context ctx("gl: display copy");
      g.execute([&g, p, destination] { g.copy_display_gl(p, destination); }, false);
  }
-@@ -3469,19 +3692,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3469,19 +3725,21 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
          g.copy_surface();
          g.display_programs(true);
          g.fullscreen_state();
@@ -4509,7 +4627,7 @@ index 38f1868..47013d3 100644
                  glGenTextures(1, &created.texture);
                  glActiveTexture(GL_TEXTURE0);
                  glBindTexture(GL_TEXTURE_2D, created.texture);
-@@ -3491,6 +3716,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3491,6 +3749,17 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
                  glGenFramebuffers(1, &created.framebuffer);
                  render_pass.bind(GL_FRAMEBUFFER, created.framebuffer);
                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
@@ -4527,7 +4645,7 @@ index 38f1868..47013d3 100644
                  g.xfbs.push_back(created);
                  xfb = g.xfbs.end() - 1;
              }
-@@ -3504,11 +3740,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3504,11 +3773,12 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              }
              render_pass.bind(GL_FRAMEBUFFER, g.copy_framebuffer);
          }
@@ -4542,7 +4660,7 @@ index 38f1868..47013d3 100644
                            p.filter[0] + p.filter[1] + p.filter[2] == 64;
          if (taps) {
              glUseProgram(g.copy_rgb_taps_program);
-@@ -3520,6 +3757,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+@@ -3520,6 +3790,7 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
              glUniform4i(rgb ? g.copy_rgb_geometry : g.copy_geometry, p.x, p.y, p.width, p.height);
              glUniform4i(rgb ? g.copy_rgb_filter : g.copy_filter, p.filter[0], p.filter[1], p.filter[2],
                          int(p.clamp_top) | (int(p.clamp_bottom) << 1));
@@ -4550,7 +4668,7 @@ index 38f1868..47013d3 100644
          }
          render_pass.draw_full_viewport();
          glBindSampler(0, 0);
-@@ -3666,8 +3904,14 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3666,8 +3937,14 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          return;
      }
      try {
@@ -4566,7 +4684,7 @@ index 38f1868..47013d3 100644
          if (p.clear) g.count_strip_write(*p.clear);
          std::shared_ptr<Impl::WriteBack> write_back;
          if (contents || g.writes_back(token, required)) {
-@@ -3694,7 +3938,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
+@@ -3694,7 +3971,12 @@ void GlesRenderer::copy_texture_known(const TextureCopy& p, std::uint8_t* destin
          }
          const auto target = g.direct->resident_copy(p, token, destination, capacity,
                                                      write_back ? write_back->sequence : 0, contents != nullptr);
@@ -4580,7 +4698,7 @@ index 38f1868..47013d3 100644
          g.pending_copies.push_back({p, target, token, required});
          if (write_back) {
              write_back->texture = target.texture;
-@@ -3800,7 +4049,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3800,7 +4082,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
      bool done;
      {
          sync_stats::Wait blocked(sync_stats::context("gl-sync-other"));
@@ -4589,7 +4707,7 @@ index 38f1868..47013d3 100644
      }
      if (q.failure) std::rethrow_exception(q.failure);
      if (!done) throw std::runtime_error(timeout);
-@@ -3808,7 +4057,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
+@@ -3808,7 +4090,7 @@ void GlesRenderer::Impl::wait_collected(Collect collect, Arrived arrived, const
  void GlesRenderer::Impl::wait_write_back(std::uint64_t sequence) {
      wait_collected([&] { collect_write_backs(sequence); },
                     [&] { return read_write_backs.load(std::memory_order_acquire) >= sequence; },
@@ -4598,7 +4716,7 @@ index 38f1868..47013d3 100644
  }
  void GlesRenderer::release_resident(std::uint32_t token, std::size_t bytes) {
      STARLET_GX_TRACE_RENDERER(release_resident, [&](trace::Encoder& e) {
-@@ -3854,6 +4103,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
+@@ -3854,6 +4136,13 @@ void GlesRenderer::before_dma_write(const void* data, std::size_t bytes) {
          throw;
      }
  }
@@ -4612,7 +4730,16 @@ index 38f1868..47013d3 100644
  bool GlesRenderer::resident_in(const void* data, std::size_t bytes) const {
      const auto* direct = impl_->shared_direct.load(std::memory_order_acquire);
      return direct && direct->resident_in(data, bytes);
-@@ -4157,7 +4413,7 @@ void GlesRenderer::wait_snapshot(int index) {
+@@ -3886,7 +4175,7 @@ bool GlesRenderer::present_framebuffer(const FramebufferView& f, int width, int
+         g.presented = next;
+     }
+     sync_stats::Context ctx("gl: present");
+-    g.execute([&g, f, width, height, black] { g.present_gl(f, width, height, black); }, false);
++    g.execute([&g, f, width, height, black] { g.present_gl(f, width, height, black); }, false, false, true);
+     if (g.direct) g.direct->next_frame();
+     return true;
+ }
+@@ -4157,7 +4446,7 @@ void GlesRenderer::wait_snapshot(int index) {
  }
  void GlesRenderer::Impl::wait_readback(int index) {
      wait_collected([&] { collect_snapshots(index); }, [&] { return snapshot_ready(index); },
@@ -4621,6 +4748,25 @@ index 38f1868..47013d3 100644
  }
  namespace {
  std::uint32_t packed_depth(const std::uint8_t* p) {
+@@ -4295,7 +4584,7 @@ void GlesRenderer::end_frame() {
+                 throw;
+             }
+         },
+-        false);
++        false, false, true);
+     if (g.direct) g.direct->next_frame();
+ }
+ void GlesRenderer::present_into(unsigned framebuffer, int source_width, int source_height, int x, int y, int width,
+@@ -4689,6 +4978,9 @@ GlesStats GlesRenderer::stats() const {
+     result.write_back_copy_us = impl_->write_back_copy_us.load(std::memory_order_relaxed);
+     result.render_passes = impl_->render_pass.passes.load(std::memory_order_relaxed);
+     result.pass_switches_avoided = impl_->render_pass.switches_avoided.load(std::memory_order_relaxed);
++    result.queue_wait_ns = impl_->queue_wait_ns.load(std::memory_order_relaxed);
++    result.gpu_wait_ns = impl_->gpu_wait_ns.load(std::memory_order_relaxed);
++    result.shown_wait_ns = impl_->shown_wait_ns.load(std::memory_order_relaxed);
+     result.capture_cache = impl_->capture_cache.stats();
+     result.geometry_cache = impl_->geometry_cache.stats();
+     if (impl_->direct) result.direct = impl_->direct->stats();
 diff --git a/src/gx/indirect.cpp b/src/gx/indirect.cpp
 index 0644927..d1c0190 100644
 --- a/src/gx/indirect.cpp
@@ -6617,7 +6763,7 @@ index 977e4f1..de699c4 100644
  void glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {}
  void glBlendFunc(GLenum sfactor, GLenum dfactor) {}
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index 465317c..8944147 100644
+index 465317c..36dc003 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -29,6 +29,7 @@ extern bool track_uniforms;
@@ -7389,7 +7535,59 @@ index 465317c..8944147 100644
  void direct_clip_culling() {
      for (const auto shading : {DirectShading::exact, DirectShading::fast}) {
          GlesLimits limits;
-@@ -5202,8 +5872,11 @@ int main() {
+@@ -4124,6 +4794,51 @@ void queued_task_limit() {
+         check(waited && held == limit && posted == 12, "recording waits at the queue limit");
+     }
+ }
++// queued_frame_tasks: past queued_tasks only while fewer than two frames are in the queue.
++void queued_frame_limit() {
++    for (const bool ends : {false, true}) {
++        GlesLimits limits;
++        limits.direct.shading = DirectShading::fast;
++        limits.queued_tasks = 2;
++        limits.queued_frame_tasks = 9;
++        HostThread host;
++        std::unique_ptr<GlesRenderer> renderer;
++        std::atomic<std::size_t> posted{0};
++        host.run([&] {
++            renderer = std::make_unique<GlesRenderer>(limits);
++            renderer->start_submission_on([&](std::function<void()> task) {
++                ++posted;
++                host.post(std::move(task));
++            });
++        });
++        std::promise<void> gate;
++        host.post([held = gate.get_future().share()] { held.wait(); });
++        posted = 0;
++        alignas(32) static std::uint8_t picture[32 * 32 * 2 * 12];
++        auto recording = std::async(std::launch::async, [&] {
++            renderer->adopt_thread();
++            for (unsigned i = 0; i < 12; ++i) {
++                if (ends) {
++                    renderer->end_frame();
++                    continue;
++                }
++                DisplayCopy copy;
++                copy.width = copy.height = 32;
++                copy.stride = 64;
++                renderer->copy_display(copy, picture + i * 2048, 2048);
++            }
++            renderer->stop_submission();
++        });
++        const bool waited = recording.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
++        const std::size_t held = posted;
++        gate.set_value();
++        recording.get();
++        host.run([] {});
++        renderer->adopt_thread();
++        renderer.reset();
++        check(waited && held == (ends ? 2u : 9u) && posted >= 12, "a frame's tasks may queue up, whole frames may not");
++    }
++}
+ void shared_depth_snapshots() {
+     GlesLimits limits;
+     limits.direct.shading = DirectShading::fast;
+@@ -5202,8 +5917,11 @@ int main() {
          efb_layout_boundary();
          display_copy_boundary();
          repeated_presentation();
@@ -7401,7 +7599,7 @@ index 465317c..8944147 100644
          direct_draw_path();
          live_depth_peeks_share_a_readback();
          strip_row_peeks();
-@@ -5226,8 +5899,13 @@ int main() {
+@@ -5226,8 +5944,13 @@ int main() {
          resident_copy_extension();
          strided_resident_copies();
          composed_resident_copies();
@@ -7415,7 +7613,7 @@ index 465317c..8944147 100644
          stamped_resident_copies();
          written_back_copies();
          known_copies();
-@@ -5243,6 +5921,8 @@ int main() {
+@@ -5243,6 +5966,8 @@ int main() {
          merged_copies();
          strip_copy_runs();
          strip_tiles();
@@ -7424,7 +7622,7 @@ index 465317c..8944147 100644
          direct_batched_draws();
          direct_batched_normals();
          direct_batch_merging();
-@@ -5260,9 +5940,13 @@ int main() {
+@@ -5260,9 +5985,13 @@ int main() {
          state_equality_ignores_padding();
          direct_full_matrix_block();
          direct_lines_with_vertex_matrices();
@@ -7438,6 +7636,14 @@ index 465317c..8944147 100644
          direct_clip_culling();
          direct_guard_band_discard();
          direct_indexed_clip_culling();
+@@ -5272,6 +6001,7 @@ int main() {
+         direct_texture_copy_readback();
+         host_thread_submission();
+         queued_task_limit();
++        queued_frame_limit();
+         host_bloom();
+         fill_by_alpha();
+         offscreen_pass();
 diff --git a/tests/gx/line_point_tests.cpp b/tests/gx/line_point_tests.cpp
 index 0b6a0dd..31d1f8c 100644
 --- a/tests/gx/line_point_tests.cpp
