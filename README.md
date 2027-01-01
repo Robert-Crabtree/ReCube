@@ -75,21 +75,28 @@ Test 58 is for European discs and the Crash Bandicoot games. Games from Europe n
 
 Test 59 is for speed in heavy games, Star Wars Rogue Squadron II above all. That game and the part of ReCube that draws it often waited for each other; now the game can work further ahead. Handing finished work to the graphics chip also has a thread of its own, on a processor core that was mostly idle. All of it belongs to "Speed boost". The gain on a handheld has not been measured yet.
 
+Test 60 is for Super Smash Bros. Melee, whose menus showed only a line of text: the game clears the screen in a way ReCube read wrong, so that
+everything drawn after it was thought to be hidden. A replay of its main menu on a PC shows the whole menu now. ReCube also draws the lit lines
+the game uses, up to 900 in every picture, which it left out before and which slowed one scene down to 14 fps. Not yet confirmed on the handheld.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen
 
 A small Game Boy Advance icon in the lower left corner of the lower screen switches between it and the touch C-stick with its Z button. The
 picture fills the whole screen, and the icon is see-through on top of it. The buttons go with it: they play the Game Boy Advance while its picture shows, and the GameCube otherwise. It sits in the second controller
-socket, and Settings > Game Boy Advance turns it on or off for each game (it is on for Animal Crossing).
+socket: from the start for Animal Crossing, and from your first tap on the icon for other games (Settings > Game Boy Advance > Link cable).
 
-- **Without a cartridge** it waits for what the GameCube game sends over the cable. For Animal Crossing's island, talk to Kapp'n at the dock.
-- **With a cartridge**: Settings > Game Boy Advance > Cartridge lists your own `.gba` and `.zip` files in `roms/gba`. The game starts when you tap the
-  icon, and uses the same save as in BananaOS (`saves/gba`). Before ReCube changes a save it keeps a copy in `gcbuilder/gba-backups`.
+The icon is there in every game since test 60. While nothing runs on the Game Boy Advance, it opens the list of your own games.
+
+- **Without a cartridge** it waits for what the GameCube game sends over the cable; once that has arrived, the icon shows it. For Animal Crossing's
+  island, talk to Kapp'n at the dock.
+- **With a cartridge**: pick one of your own `.gba` or `.zip` files from `roms/gba` in the list. It starts at once, and uses the same save as in
+  BananaOS (`saves/gba`). To take it out again: Settings > Game Boy Advance > Cartridge. Before ReCube changes a save it keeps a copy in `gcbuilder/gba-backups`.
   "Turn it off and on" restarts it, which some GameCube games ask for.
 
 Checked on a PC with Animal Crossing's own link code: the island goes over, shows, and comes back unchanged. Trading with a cartridge, as Pokémon
-Colosseum does, is built but has not been tried with real games yet. None of it has been tried on the handheld so far.
+Colosseum does, is built but has not been tried with real games yet. The island has been seen on the handheld too.
 
 ## You need your own games
 

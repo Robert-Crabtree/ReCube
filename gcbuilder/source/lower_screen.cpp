@@ -50,7 +50,7 @@ struct Setting {
     const char* help;
     bool per_game = false;
 };
-enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kDriver, kRumble, kGameBoy, kSettings };
+enum { kPicture, kBoost, kSkip, kFps, kTemp, kSide, kSize, kSpeed, kSafe, kDriver, kRumble, kCable, kSettings };
 bool at_next_start(int n) { return n == kPicture || n == kBoost || n == kSafe || n == kDriver; }
 Setting settings[kSettings] = {
     {"picture", "Picture", {"Sharp", "Faster"}, 0, "Faster draws at half the size: blurrier, less work for the graphics chip.", true},
@@ -64,10 +64,8 @@ Setting settings[kSettings] = {
     {"safe_drawing", "Safe drawing", {"Off", "On"}, 0, "The slow, plain way to draw.", true},
     {"graphics_driver", "Graphics driver", {"BananaOS's", "ReCube's"}, 1, "ReCube's is made for these games. Try the other one if the picture misbehaves.", true},
     {"rumble", "Rumble", {"Off", "Low", "Normal"}, 0, "How hard the handheld shakes when the game wants it to."},
-    {"game_boy", "Game Boy Advance", {"Off", "On"}, 0, "Plugs one into the game's second controller socket.", true},
+    {"link_cable", "Link cable", {"Automatic", "Unplugged", "Plugged in"}, 0, "Automatic: plugged in once you tap the icon.", true},
 };
-// Games known to make use of a Game Boy Advance here: Animal Crossing.
-bool wants_game_boy(const std::string& id) { return id.starts_with("GAF"); }
 
 // ---- which key does what, per game. A key is a bit; a GameCube button holds the keys that press it.
 enum Key : unsigned {
@@ -133,6 +131,13 @@ std::string names_of(unsigned keys) {
 }
 
 std::string game_id;
+// A game can see what is in its second controller socket, and some show something else then (Double Dash's first screens do). So
+// the Game Boy Advance is there from the start only for Animal Crossing, which sends it the island, else once it is used.
+bool game_boy_used = false;
+bool cable_in() {
+    const int n = settings[kCable].value;
+    return n == 2 || (n == 0 && (game_boy_used || game_id.starts_with("GAF")));
+}
 int running[kSettings]{}; // what the game started with; the picture and the speed boost change at its next start
 std::map<std::string, int> saved; // the whole file, other games' lines too
 std::string key_of(const Setting& s) { return s.per_game ? game_id + "." + s.key : s.key; }
@@ -150,7 +155,6 @@ void load_settings() {
         return values;
     }();
     for (int n = 0; n < kSettings; ++n) settings[n].value = normal[std::size_t(n)];
-    settings[kGameBoy].value = wants_game_boy(game_id);
     FILE* f = std::fopen((conf_dir() + "/settings.ini").c_str(), "r");
     if (!f) return;
     char key[64];
@@ -159,6 +163,8 @@ void load_settings() {
     std::fclose(f);
     // Up to test 18 there was only a choice for L2 (up to 16, for L1).
     std::erase_if(saved, [](const auto& s) { return s.first.ends_with(".l1_button") || s.first.ends_with(".l2_button"); });
+    // Up to test 59 the whole Game Boy Advance was on or off, and off was written down for nearly every game.
+    std::erase_if(saved, [](const auto& s) { return s.first.ends_with(".game_boy"); });
     // Up to test 30: Off, which was the normal choice, or 1 in 2 and so on. Off makes way for Auto.
     for (auto at = saved.begin(); at != saved.end();) {
         const std::size_t dot = at->first.rfind(".frame_skip");
@@ -175,7 +181,7 @@ void load_settings() {
         if (const auto at = saved.find(key_of(s)); at != saved.end())
             s.value = std::clamp(at->second, 0, int(s.choices.size()) - 1);
 }
-// The GBA game that is put into the Game Boy Advance, per GameCube game: a file's name does not fit in settings.ini.
+// The GBA game that was picked last, per GameCube game, where the list begins: a file's name does not fit in settings.ini.
 std::string cartridge_path;
 std::string cartridge_file() { return conf_dir() + "/" + game_id + ".cartridge"; }
 void load_cartridge() {
@@ -296,6 +302,11 @@ public:
         inputs_.open();
         draw_all();
         for (;;) {
+            if (quick_ && gba_port::playing()) { // the game has sent something while the list was open
+                set_menu(false);
+                set_view(true);
+            }
+            if (!menu_open) game_boy_came_or_went();
             panel_.present(game_boy_view_ && !menu_open ? game_ : canvas_); // all that this round changed
             const bool ticking = menu_open || settings[kFps].value || settings[kTemp].value;
             const bool touched = inputs_.wait(wake, ticking ? 1000 : -1);
@@ -309,8 +320,8 @@ public:
                 const std::time_t minute = std::time(nullptr) / 60;
                 if (menu_open && (pressed || tapped || std::exchange(drawn_minute_, minute) != minute)) draw_menu();
             } else {
-                game_boy_came_or_went();
                 const bool switched = touched && game_boy_touch();
+                if (menu_open) continue;
                 if (touched && !switched && !game_boy_view_) {
                     stick_touch();
                     z_touch();
@@ -346,9 +357,8 @@ private:
         base_.disc(centre_x(), centre_y(), radius() + 6, kEdge);
         base_.disc(centre_x(), centre_y(), radius(), kRing);
         if (touch_z) draw_z(false);
-        const bool icon = gba_port::plugged_in();
-        if (icon) draw_icon(base_);
-        base_.text(icon ? icon_box().x + icon_box().w + 20 : 24, base_.h - 32, "Anbernic button: settings", Canvas::Font::small, kDim);
+        draw_icon(base_, false);
+        base_.text(icon_box().x + icon_box().w + 20, base_.h - 32, "Anbernic button: settings", Canvas::Font::small, kDim);
         canvas_ = base_;
         shown_status_.clear();
         const int knob = radius() * 45 / 100;
@@ -358,8 +368,8 @@ private:
         draw_status();
     }
     // The Game Boy Advance's view: its picture on the whole screen. A small icon in the bottom left corner, see-through over the
-    // picture, switches between it and the C-stick with its Z button, and the keys go with it (the owner's wishes): to the GBA
-    // while it shows and runs.
+    // picture, switches between it and the C-stick with its Z button, and the keys go with it: to the GBA while it shows and runs.
+    // The icon is there in every game. While nothing runs on the GBA it opens the list of cartridges (all of this the owner's wishes).
     bool game_boy_view_ = false, had_game_boy_ = false;
     std::string shown_trouble_;
     std::vector<std::uint32_t> pixels_ = std::vector<std::uint32_t>(240 * 160), on_panel_ = pixels_;
@@ -379,12 +389,42 @@ private:
         if (gba_port::playing() == had_game_boy_ && trouble == shown_trouble_) return;
         had_game_boy_ = gba_port::playing();
         shown_trouble_ = trouble;
+        if (!had_game_boy_ && !trouble.empty()) { // the cartridge doesn't start: another one, then
+            const std::string why = cartridge::name_of(inserted_) + ": " + trouble;
+            eject();
+            set_view(false);
+            open_picker(why);
+            return;
+        }
+        if (!had_game_boy_) game_boy_view_ = false; // it has ended
         give_keys();
         draw_all();
     }
+    std::string inserted_; // the cartridge's file
+    void eject() {
+        gba_port::insert("");
+        inserted_.clear();
+        shown_trouble_.clear();
+        cartridge_path.clear();
+        save_cartridge();
+    }
+    bool quick_ = false; // the list of cartridges, opened with the icon and not from the menu
+    std::string why_;    // the last one didn't start
+    void open_picker(const std::string& why) {
+        game_boy_used = true;
+        gba_port::plug_in(cable_in());
+        set_menu(true);
+        quick_ = true;
+        why_ = why;
+        open_cartridges();
+        draw_menu();
+    }
     void set_view(bool game_boy) {
         game_boy_view_ = game_boy;
-        if (game_boy) gba_port::turn_on(); // a cartridge starts when it is looked at first
+        if (game_boy) {
+            game_boy_used = true;
+            gba_port::plug_in(cable_in());
+        }
         give_keys();
         cstick = 0x8080;
         z_down = z_tapped = false;
@@ -393,11 +433,11 @@ private:
         draw_all();
     }
     // Yellow while a program runs that is not on the screen.
-    void draw_icon(Canvas& c) const {
+    void draw_icon(Canvas& c, bool open) const {
         const Box b = icon_box();
-        c.round_rect(b.x, b.y, b.w, b.h, 16, game_boy_view_ ? kPicked : kCard);
-        const std::uint32_t body = game_boy_view_ ? kText : had_game_boy_ ? kStick : kDim;
-        const std::uint32_t hole = game_boy_view_ ? kPicked : kCard;
+        c.round_rect(b.x, b.y, b.w, b.h, 16, open ? kPicked : kCard);
+        const std::uint32_t body = open ? kText : had_game_boy_ ? kStick : kDim;
+        const std::uint32_t hole = open ? kPicked : kCard;
         const int x = b.x + b.w / 2, y = b.y + b.h / 2;
         c.round_rect(x - 48, y - 25, 96, 50, 20, body);
         c.round_rect(x - 24, y - 17, 48, 34, 4, hole);
@@ -411,13 +451,9 @@ private:
         using Align = Canvas::Align;
         canvas_.rect(0, 0, canvas_.w, canvas_.h, 0);
         if (!had_game_boy_) {
-            const std::string trouble = gba_port::trouble();
-            const std::string what = cartridge_path.empty() ? "Waiting for the game to send something"
-                                     : trouble.empty()      ? "Starting " + cartridge::name_of(cartridge_path)
-                                                            : cartridge::name_of(cartridge_path) + ": " + trouble;
+            const std::string what = "Starting " + cartridge::name_of(inserted_);
             canvas_.text(canvas_.w / 2, canvas_.h / 2 - 30, "Game Boy Advance", Font::large, kText, Align::centre);
             canvas_.text(canvas_.w / 2, canvas_.h / 2 + 30, shortened(what, canvas_.w - 80), Font::small, kDim, Align::centre);
-            canvas_.text(canvas_.w / 2, canvas_.h / 2 + 70, "Until then your buttons play the game", Font::small, kDim, Align::centre);
         }
         game_ = canvas_.fitted(game_.w, game_.h);
         make_over({});
@@ -498,7 +534,7 @@ private:
         on[1].rect(0, b.y, canvas_.w, b.h, 0xffffff);
         int right = b.x + b.w;
         for (Canvas& c : on) {
-            draw_icon(c);
+            draw_icon(c, true);
             if (more) right = std::min(std::max(right, more(c)), canvas_.w);
             c = c.fitted(game_.w, game_.h);
         }
@@ -529,11 +565,11 @@ private:
     }
     // Returns whether the icon was touched.
     bool game_boy_touch() {
-        if (!gba_port::plugged_in()) return false;
         for (Finger& f : inputs_.fingers) {
             if (!f.pressed || !icon_box().holds(f.x * canvas_.w, f.y * canvas_.h)) continue;
             f.pressed = false;
-            set_view(!game_boy_view_);
+            if (game_boy_view_ || gba_port::playing()) set_view(!game_boy_view_);
+            else open_picker("");
             return true;
         }
         return false;
@@ -700,7 +736,7 @@ private:
              {kTouchZ, 0, "Touch Z button", "The corner of this screen where the Z button is."},
              {kSetting, kSide}, {kSetting, kSize}, {kSetting, kSpeed}, {kSetting, kRumble}, {kBackToMenu, 0, "Back"}},
             {{kSetting, kSafe}, {kReport, 0, "Save a report"}, {kBackToMenu, 0, "Back"}},
-            {{kSetting, kGameBoy},
+            {{kSetting, kCable},
              {kCartridge, 0, "Cartridge", "One of your own games from roms/gba, with the save you play it with in BananaOS."},
              {kAdvanceAgain, 0, "Turn it off and on", "If it hangs, or to start over. What it has not saved is lost."},
              {kBackToMenu, 0, "Back"}}};
@@ -765,6 +801,7 @@ private:
         if (menu_open == open) return;
         stop_waiting();
         page_ = kMenu;
+        quick_ = false;
         cstick = 0x8080;
         z_down = z_tapped = false;
         finger_ = tap_ = -1;
@@ -785,7 +822,7 @@ private:
         settings[n].value = (settings[n].value + by + count) % count;
         if (n == kSkip) set_skip();
         if (n == kDriver) driver::forget();
-        if (n == kGameBoy) set_game_boy();
+        if (n == kCable) gba_port::plug_in(cable_in());
     }
     // Left and right change what has a value; A does that too, or what the row says.
     bool change(const Item& item, int by) {
@@ -892,7 +929,8 @@ private:
                 }
             for (int way : {-1, 1})
                 if (tapped(turner(way))) turn_page(way);
-            if (tapped(turner(0))) page_ = kAdvance;
+            if (quick_ && (tapped(icon_box()) || tapped(turner(0)))) set_menu(false);
+            else if (tapped(turner(0))) page_ = kAdvance;
             return true;
         }
         if (confirm_) {
@@ -910,17 +948,18 @@ private:
             }
         return true;
     }
-    // The list of GBA games: none, then the files. The way back is a place below it, and B.
+    // The list of GBA games: none (only from the menu), then the files. The way back is a place below it, and B.
     static constexpr int kListRows = 7;
     std::vector<cartridge::Game> games_;
     int first_game_ = 0;
-    int listed() const { return int(games_.size()) + 1; }
-    Box turner(int way) const { return {canvas_.w / 2 - 440 + (way + 1) * 300, 96 + kListRows * 72 + 8, 280, 60}; }
+    int extra() const { return quick_ ? 0 : 1; }
+    int listed() const { return int(games_.size()) + extra(); }
+    Box turner(int way) const { return {canvas_.w / 2 - 440 + (way + 1) * 300, 96 + kListRows * 72 + 2, 280, 60}; }
     void open_cartridges() {
         games_ = cartridge::find();
         int& picked = picked_[kCartridges] = 0;
         for (int n = 0; n < int(games_.size()); ++n)
-            if (games_[std::size_t(n)].path == cartridge_path) picked = n + 1;
+            if (games_[std::size_t(n)].path == cartridge_path) picked = n + extra();
         first_game_ = picked / kListRows * kListRows;
         page_ = kCartridges;
     }
@@ -930,33 +969,36 @@ private:
         first_game_ = picked_[kCartridges] = next;
     }
     void choose_cartridge(int n) {
-        const std::string path = n ? games_[std::size_t(n) - 1].path : "";
-        page_ = kAdvance;
-        if (path == cartridge_path) return;
-        cartridge_path = path;
-        save_cartridge();
-        std::printf("Settings: GBA cartridge %s\n", n ? cartridge::name_of(path).c_str() : "none");
-        gba_port::insert(path);
-        if (n) settings[kGameBoy].value = 1;
-        set_game_boy();
-        if (game_boy_view_) gba_port::turn_on(); // it is being looked at
+        if (n < extra()) {
+            page_ = kAdvance;
+            if (!inserted_.empty()) eject();
+            return;
+        }
+        const std::string path = games_[std::size_t(n - extra())].path;
+        if (path != inserted_ || !gba_port::playing()) {
+            cartridge_path = inserted_ = path;
+            save_cartridge();
+            shown_trouble_.clear();
+            gba_port::insert(path);
+            gba_port::turn_on();
+        }
+        set_menu(false);
+        set_view(true);
     }
     void cartridge_buttons(unsigned pressed) {
         int& picked = picked_[kCartridges];
-        const int count = listed();
+        const int count = std::max(listed(), 1);
         if (pressed & kUp) picked = (picked + count - 1) % count;
         if (pressed & kDown) picked = (picked + 1) % count;
         if (pressed & (kUp | kDown)) first_game_ = picked / kListRows * kListRows;
         if (pressed & kLeft) turn_page(-1);
         if (pressed & kRight) turn_page(1);
-        if (pressed & kCancel) page_ = kAdvance;
-        else if (pressed & kOk) choose_cartridge(picked);
-    }
-    void set_game_boy() {
-        gba_port::plug_in(settings[kGameBoy].value);
-        if (settings[kGameBoy].value) return;
-        game_boy_view_ = had_game_boy_ = false;
-        give_keys();
+        if (pressed & kCancel) {
+            if (quick_) set_menu(false);
+            else page_ = kAdvance;
+        } else if (pressed & kOk && picked < listed()) {
+            choose_cartridge(picked);
+        }
     }
     static std::string shortened(std::string s, int width) {
         if (Canvas::text_width(s, Canvas::Font::small) <= width) return s;
@@ -967,13 +1009,14 @@ private:
         using Font = Canvas::Font;
         using Align = Canvas::Align;
         const Box top = row(0);
-        canvas_.text(top.x + 8, 52, "Cartridge", Font::large, kText);
+        canvas_.text(top.x + 8, 52, quick_ ? "Game Boy Advance" : "Cartridge", Font::large, kText);
         canvas_.text(top.x + top.w - 8, 52, std::to_string(games_.size()) + " in roms/gba", Font::small, kDim, Align::right);
         for (int n = first_game_; n < std::min(first_game_ + kListRows, listed()); ++n) {
             const Box b = row(n - first_game_);
-            const bool in = n ? games_[std::size_t(n) - 1].path == cartridge_path : cartridge_path.empty();
+            const auto* game = n < extra() ? nullptr : &games_[std::size_t(n - extra())];
+            const bool in = game ? game->path == inserted_ : inserted_.empty();
             draw_row(b, n == picked_[kCartridges], false);
-            canvas_.text(b.x + 32, b.y + b.h / 2, shortened(n ? games_[std::size_t(n) - 1].name : "No cartridge", b.w - 180), Font::small, kText);
+            canvas_.text(b.x + 32, b.y + b.h / 2, shortened(game ? game->name : "No cartridge: wait for the GameCube game", b.w - 180), Font::small, kText);
             if (in) canvas_.text(b.x + b.w - 32, b.y + b.h / 2, "In", Font::small, kStick, Align::right);
         }
         for (int way : {-1, 0, 1}) {
@@ -983,8 +1026,14 @@ private:
             canvas_.round_rect(b.x, b.y, b.w, b.h, 16, kCard);
             canvas_.text(b.x + b.w / 2, b.y + b.h / 2, way < 0 ? "< Page" : way ? "Page >" : "Back", Font::small, kText, Align::centre);
         }
-        canvas_.text(canvas_.w / 2, canvas_.h - 40, games_.empty() ? "Put .gba or .zip files in roms/gba." : "Your own games: .gba and .zip files in roms/gba.",
-                     Font::small, kDim, Align::centre);
+        // Beside the icon, which is in its place here too.
+        if (quick_) draw_icon(canvas_, true);
+        if (quick_ && games_.empty()) canvas_.text(canvas_.w / 2, canvas_.h / 2 - 60, "No games there yet", Font::large, kText, Align::centre);
+        const int middle = canvas_.w / 2, width = canvas_.w - 2 * (icon_box().x + icon_box().w + 16);
+        canvas_.text(middle, canvas_.h - 70, shortened(!why_.empty() && quick_ ? why_ : "Put .gba or .zip files in roms/gba.", width), Font::small,
+                     !why_.empty() && quick_ ? kStick : kDim, Align::centre);
+        if (quick_ && gba_port::plugged_in())
+            canvas_.text(middle, canvas_.h - 32, shortened("What the GameCube sends opens here.", width), Font::small, kDim, Align::centre);
     }
     void draw_waiting() {
         using Font = Canvas::Font;
@@ -1023,16 +1072,16 @@ private:
         canvas_.round_rect(b.x, b.y, b.w, b.h, 16, red ? kRed : picked ? kPicked : kCard);
         if (picked) canvas_.round_rect(b.x, b.y, 12, b.h, 6, kStick);
     }
-    static std::string value_of(const Item& item) {
+    std::string value_of(const Item& item) const {
         switch (item.what) {
         case kSetting: return choice(item.n);
         case kOpen: return item.n == kButtons && controls_changed() ? "Changed  >" : ">";
         case kSwap: return swap_stick ? "Swapped" : "Normal";
         case kTouchZ: return touch_z == kZRight ? "Right" : touch_z == kZLeft ? "Left" : "Off";
         case kReport: return report_text();
-        case kCartridge: return cartridge_path.empty() ? "None  >" : shortened(cartridge::name_of(cartridge_path), 560) + "  >";
+        case kCartridge: return inserted_.empty() ? "None  >" : shortened(cartridge::name_of(inserted_), 560) + "  >";
         case kAdvanceAgain:
-            return !gba_port::plugged_in() ? "Not there" : gba_port::playing() ? "Running" : cartridge_path.empty() ? "Waiting for the game" : "Off";
+            return gba_port::playing() ? "Running" : gba_port::plugged_in() ? "Waiting for the game" : "Off";
         default: return "";
         }
     }
@@ -1089,8 +1138,8 @@ private:
         draw_wrapped(left, y, top.w - 16, help);
         if (page_ == kAdvance) {
             static constexpr const char* lines[] = {
-                "Tap the small icon in the lower left corner to play it,", "and again to go back to the GameCube and the C-stick.",
-                "Animal Crossing's island needs no cartridge."};
+                "The small icon in the lower left corner shows what the", "GameCube game has sent, or else your own games.",
+                "Tap it again for the GameCube and the C-stick."};
             y += 70;
             for (const char* line : lines) canvas_.text(left, y += 42, line, Font::small, kDim);
         }
@@ -1163,13 +1212,14 @@ bool open_panel(Panel& panel, SDL_Window* window, std::string& error) {
 
 Video load(const std::string& id) {
     game_id = id;
+    game_boy_used = false;
     load_settings();
     load_cartridge();
     for (int n = 0; n < kSettings; ++n) running[n] = settings[n].value;
     std::printf("Settings: picture %s, speed boost %s, frame skip %s, safe drawing %s\n",
                 settings[kPicture].choices[std::size_t(running[kPicture])], running[kBoost] ? "on" : "off",
                 settings[kSkip].choices[std::size_t(running[kSkip])], running[kSafe] ? "on" : "off");
-    return {running[kPicture] == 1, running[kBoost] == 1, skip_one_in(), running[kSafe] == 1, running[kDriver] == 1, running[kGameBoy] == 1, cartridge_path};
+    return {running[kPicture] == 1, running[kBoost] == 1, skip_one_in(), running[kSafe] == 1, running[kDriver] == 1, cable_in()};
 }
 
 void open(SDL_Window* window) {

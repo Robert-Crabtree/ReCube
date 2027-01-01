@@ -14,8 +14,8 @@ bool open_panel(Panel& panel, SDL_Window* window, std::string& error);
 struct Video {
     bool half_size, present_thread;
     unsigned skip_one_in; // of the pictures; 0 draws them all, gcrt::kAutoSkip lets the engine decide
-    bool safe_drawing, own_driver, game_boy;
-    std::string cartridge; // a GBA game's file, or nothing
+    bool safe_drawing, own_driver;
+    bool link_cable; // between the game and the Game Boy Advance
 };
 Video load(const std::string& game_id);
 // Once the game's window is on its panel. Without a second panel all of this does nothing.

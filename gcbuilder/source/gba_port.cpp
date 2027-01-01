@@ -194,12 +194,15 @@ gcrt::SerialDevice* socket(void (*changed)()) {
     port->changed = changed;
     return port;
 }
+// Its thread, from the first time that something needs it.
+static void start() {
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread([] { port->run(); }).detach(); });
+}
 void plug_in(bool in) {
     if (!port || plugged.exchange(in) == in) return;
     std::printf("GBA: %s the second controller socket\n", in ? "plugged into" : "taken out of");
-    if (!in) insert(port->rom); // which turns it off
-    static bool started = false;
-    if (in && !std::exchange(started, true)) std::thread([] { port->run(); }).detach();
+    if (in) start();
 }
 bool plugged_in() { return plugged; }
 bool playing() { return is_playing; }
@@ -225,8 +228,12 @@ template <class F> void ask(F what) {
     port->wake.notify_one();
 }
 }
-void insert(const std::string& rom) { ask([&](Port& p) { p.rom = rom, p.change = true, p.turn = false; }); }
-void turn_on() { ask([](Port& p) { p.turn = true; }); }
+void insert(const std::string& rom) { ask([&](Port& p) { p.rom = rom, p.change = true, p.turn = false, p.trouble.clear(); }); }
+void turn_on() {
+    if (!port) return;
+    start();
+    ask([](Port& p) { p.turn = true; });
+}
 void restart() { ask([](Port& p) { p.again = true; }); }
 std::string trouble() {
     if (!port) return {};

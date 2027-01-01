@@ -140,8 +140,7 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     game.second_socket = gba_port::socket(lower_screen::wake_up);
     game.sound = gba_port::mix;
     game.ending = gba_port::finish;
-    gba_port::insert(video.cartridge);
-    gba_port::plug_in(video.game_boy);
+    gba_port::plug_in(video.link_cable);
     game.retrace = [](std::uint64_t field) {
         quit_buttons();
         lower_screen::field(field);

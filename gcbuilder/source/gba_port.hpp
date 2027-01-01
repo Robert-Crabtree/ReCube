@@ -10,6 +10,7 @@ namespace gba_port {
 // For the engine, once. Nothing is in the socket until plug_in. changed: called on the GBA's thread for a new picture and
 // when a program starts or ends.
 gcrt::SerialDevice* socket(void (*changed)());
+// The link cable. A cartridge plays without it too.
 void plug_in(bool in);
 bool plugged_in();
 bool playing();
