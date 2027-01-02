@@ -40,6 +40,7 @@ class Inputs {
 public:
     static constexpr int max_fingers = 10;
     void open();
+    void reopen(); // after a sleep; no finger is down then
     // Waits for input or wake_fd. Returns whether a finger changed.
     bool wait(int wake_fd, int timeout_ms);
     Finger fingers[max_fingers];

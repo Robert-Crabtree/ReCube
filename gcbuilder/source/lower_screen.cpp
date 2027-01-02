@@ -260,6 +260,7 @@ void save_settings() {
 // ---- shared with the game thread
 enum : unsigned { kUp = 1, kDown = 2, kLeft = 4, kRight = 8, kOk = 16, kCancel = 32 };
 std::atomic<bool> live{false}, menu_open{false};
+std::atomic<bool> woke{false}; // the inputs are to be opened again
 std::atomic<bool> z_down{false}, z_tapped{false}; // tapped: since the game last read the pad
 std::atomic<bool> capturing{false};  // the next key pressed goes to captured, not to the menu
 std::atomic<unsigned> captured{0};
@@ -344,6 +345,11 @@ public:
             panel_.present(game_boy_view_ && !menu_open ? game_ : canvas_); // all that this round changed
             const bool ticking = menu_open || settings[kFps].value || settings[kTemp].value;
             const bool touched = inputs_.wait(wake, ticking ? 1000 : -1);
+            if (woke.exchange(false)) {
+                inputs_.reopen();
+                z_down = z_tapped = false;
+                stick_touch();
+            }
             if (std::exchange(inputs_.menu_pressed, false)) set_menu(!menu_open);
             const unsigned pressed = presses.exchange(0), key = captured.exchange(0);
             if (menu_open) {
@@ -1297,6 +1303,12 @@ void open(SDL_Window* window) {
         live = true;
         screen.run();
     }).detach();
+}
+
+void woken() {
+    if (!live) return;
+    woke = true;
+    wake_up();
 }
 
 void field(std::uint64_t field) {

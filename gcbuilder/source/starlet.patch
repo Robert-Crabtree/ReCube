@@ -796,10 +796,17 @@ index e5fed80..6ca8e2a 100644
      std::vector<std::uint8_t> flattened_;
      std::vector<std::uint8_t> disabled_;
 diff --git a/include/starlet/host/controllers.hpp b/include/starlet/host/controllers.hpp
-index 8478de8..305dc4e 100644
+index 8478de8..dad8b3d 100644
 --- a/include/starlet/host/controllers.hpp
 +++ b/include/starlet/host/controllers.hpp
-@@ -24,6 +24,8 @@ public:
+@@ -20,10 +20,15 @@ public:
+ 
+     // On the thread that pumps SDL's events.
+     void update();
++    // The same thread. Closes the controllers, starts SDL's controller support anew and opens them again, for after a
++    // sleep: what SDL held on to from before may be dead without a word.
++    void reopen();
+     // Any thread.
      Gamepad state(unsigned slot) const;
      // Any thread, for the next update(). Without a motor it does nothing.
      void motor(unsigned slot, bool on);
@@ -808,6 +815,49 @@ index 8478de8..305dc4e 100644
      unsigned slots() const noexcept;
  
  private:
+diff --git a/include/starlet/host/wake.hpp b/include/starlet/host/wake.hpp
+new file mode 100644
+index 0000000..5bb9cb7
+--- /dev/null
++++ b/include/starlet/host/wake.hpp
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <cstdint>
++#include <ctime>
++
++namespace starlet::host {
++
++// Tells that the handheld slept, or that the process stood still (firmware stops a game before a sleep, and on the charger
++// that is all it does).
++class WakeWatch {
++public:
++    // stopped_ns: how long without a call counts as standing still; 0: only a real sleep counts.
++    explicit WakeWatch(std::uint64_t stopped_ns = 0) : stopped_ns_(stopped_ns) {}
++    // To be called all the time. The seconds away, 0 when there was nothing.
++    double woke() { return woke(now(CLOCK_MONOTONIC), now(CLOCK_BOOTTIME)); }
++    // running stands still during a sleep, all does not.
++    double woke(std::uint64_t running, std::uint64_t all) {
++        const std::uint64_t ran = running - running_, passed = all - all_;
++        const bool first = !running_;
++        running_ = running;
++        all_ = all;
++        if (first || (passed < ran + kSlept && (!stopped_ns_ || ran < stopped_ns_))) return 0;
++        return double(passed) / 1e9;
++    }
++
++private:
++    static constexpr std::uint64_t kSlept = 300000000;
++    static std::uint64_t now(clockid_t clock) {
++        timespec t{};
++        clock_gettime(clock, &t);
++        return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
++    }
++    std::uint64_t stopped_ns_;
++    std::uint64_t running_ = 0, all_ = 0;
++};
++
++}
 diff --git a/include/starlet/pad/pad.hpp b/include/starlet/pad/pad.hpp
 index ff982f0..c596f30 100644
 --- a/include/starlet/pad/pad.hpp
@@ -6251,7 +6301,7 @@ index b9d3252..3171922 100644
          const std::size_t stride = vertices_.size() / result_.vertices, part = moving_.size() / result_.vertices;
          for (std::size_t i = 0; i < result_.vertices; ++i)
 diff --git a/src/host/controllers.cpp b/src/host/controllers.cpp
-index bacb83d..d76b55a 100644
+index bacb83d..5c7588b 100644
 --- a/src/host/controllers.cpp
 +++ b/src/host/controllers.cpp
 @@ -58,7 +58,8 @@ struct Controllers::Impl {
@@ -6264,7 +6314,7 @@ index bacb83d..d76b55a 100644
      int reported_unmapped = -1;
  
      void say(const std::string& line) const {
-@@ -111,11 +112,10 @@ struct Controllers::Impl {
+@@ -111,21 +112,35 @@ struct Controllers::Impl {
  
      void run_motors() {
          for (unsigned slot = 0; slot < slots; ++slot) {
@@ -6280,7 +6330,24 @@ index bacb83d..d76b55a 100644
          }
      }
  
-@@ -125,7 +125,7 @@ struct Controllers::Impl {
++    void reopen() {
++        for (unsigned slot = 0; slot < slots; ++slot) {
++            if (open[slot]) SDL_GameControllerClose(open[slot]);
++            open[slot] = nullptr;
++            motor_runs[slot] = 0;
++        }
++        // Others may have started it too, and only the last one to quit stops it.
++        unsigned users = 0;
++        for (; SDL_WasInit(SDL_INIT_GAMECONTROLLER) && users < 16; ++users) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
++        for (unsigned n = 0; n < users; ++n)
++            if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) say(std::string("SDL game controllers: ") + SDL_GetError());
++        reported_unmapped = -1;
++        update();
++    }
++
+     void update() {
+         SDL_GameControllerUpdate();
+         for (unsigned slot = 0; slot < slots; ++slot)
              if (open[slot] && !SDL_GameControllerGetAttached(open[slot])) {
                  SDL_GameControllerClose(open[slot]);
                  open[slot] = nullptr;
@@ -6289,7 +6356,16 @@ index bacb83d..d76b55a 100644
                  say("Controller " + std::to_string(slot + 1) + ": removed");
              }
          attach();
-@@ -169,6 +169,7 @@ Gamepad Controllers::state(unsigned slot) const {
+@@ -160,6 +175,8 @@ Controllers::~Controllers() {
+ 
+ void Controllers::update() { impl_->update(); }
+ 
++void Controllers::reopen() { impl_->reopen(); }
++
+ Gamepad Controllers::state(unsigned slot) const {
+     if (slot >= impl_->slots) return {};
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+@@ -169,6 +186,7 @@ Gamepad Controllers::state(unsigned slot) const {
  void Controllers::motor(unsigned slot, bool on) {
      if (slot < impl_->slots) impl_->motor[slot] = on;
  }
@@ -8459,10 +8535,16 @@ index d4c70c6..0971b9f 100644
      captured = f.capture();
      check(bool(captured) && !captured.packet->texture_mask && !captured.packet->tev->uniforms.z_texture_bias,
 diff --git a/tests/host/pad_tests.cpp b/tests/host/pad_tests.cpp
-index 388a66c..bc749bf 100644
+index 388a66c..8eff71c 100644
 --- a/tests/host/pad_tests.cpp
 +++ b/tests/host/pad_tests.cpp
-@@ -390,6 +390,15 @@ void motor() {
+@@ -1,4 +1,5 @@
+ #include "starlet/host/controllers.hpp"
++#include "starlet/host/wake.hpp"
+ #include "starlet/host/pad.hpp"
+ 
+ #include <SDL.h>
+@@ -390,6 +391,15 @@ void motor() {
      pads.update();
      pads.update();
      require(strengths == std::vector<unsigned>{0xFFFFFFFF}, "the motor starts once");
@@ -8478,6 +8560,52 @@ index 388a66c..bc749bf 100644
      pads.motor(0, false);
      pads.motor(1, true);
      pads.update();
+@@ -398,6 +408,19 @@ void motor() {
+     pads.update();
+     pads.motor(0, true);
+     pads.update();
++
++    // After a sleep. Starting anew drops the virtual pad, as it drops whatever SDL held on to; the next one is found.
++    require(SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0, "a second user of SDL's controllers");
++    const int before = SDL_JoystickAttachVirtualEx(&virtual_pad);
++    pads.update();
++    require(before >= 0 && pads.state(0).connected, "a pad before the sleep");
++    pads.reopen();
++    require(SDL_WasInit(SDL_INIT_GAMECONTROLLER) && !SDL_NumJoysticks() && !pads.state(0).connected, "everything anew");
++    SDL_JoystickAttachVirtualEx(&virtual_pad);
++    pads.update();
++    require(pads.state(0).connected, "a pad after the sleep");
++    SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
++    require(SDL_WasInit(SDL_INIT_GAMECONTROLLER), "the first user still has them");
+ #endif
+ }
+ 
+@@ -545,6 +568,17 @@ int controllers() {
+ 
+ }
+ 
++void waking() {
++    constexpr std::uint64_t s = 1000000000;
++    starlet::host::WakeWatch sleeps, stops(3 * s / 2);
++    const auto both = [&](std::uint64_t running, std::uint64_t all) { return std::pair{sleeps.woke(running, all), stops.woke(running, all)}; };
++    require(both(100 * s, 900 * s) == std::pair{0., 0.}, "the first look tells nothing");
++    require(both(101 * s, 901 * s) == std::pair{0., 0.}, "awake");
++    require(both(103 * s, 3903 * s) == std::pair{3002., 3002.}, "asleep for 50 minutes");
++    require(both(104 * s, 3904 * s) == std::pair{0., 0.}, "told once");
++    require(both(164 * s, 3964 * s) == std::pair{0., 60.}, "stopped for a minute, without a sleep");
++}
++
+ int main(int argc, char** argv) {
+     if (argc > 1 && !std::strcmp(argv[1], "controllers")) return controllers();
+     pikmin2_reproduced();
+@@ -553,6 +587,7 @@ int main(int argc, char** argv) {
+     dead_zones();
+     gamecube_sticks();
+     layouts();
++    waking();
+     std::puts("pad: Pikmin 2, gc-recomp and Galaxy input reproduced; dead zones and layouts");
+     return 0;
+ }
 diff --git a/tests/pad/CMakeLists.txt b/tests/pad/CMakeLists.txt
 new file mode 100644
 index 0000000..c8a1187

@@ -22,6 +22,7 @@ Video load(const std::string& game_id);
 void open(SDL_Window* window);
 // Game thread, every field.
 void field(std::uint64_t field);
+void woken(); // GameInfo::woken
 // Game thread, every read of the controller: adds the C-stick, or keeps the game's input while the menu is open.
 void pad(gcrt::PadState& pad);
 // How hard the handheld may shake (GameInfo::rumble).

@@ -99,6 +99,10 @@ now; in a model of it the game runs about twice as fast and shows as many pictur
 Rogue Leader, also has less to do: finding textures again beside picture copies, unpacking textures and fetching memory for each part of a picture.
 The gain of that on a handheld is not measured yet.
 
+Test 65: after the handheld slept, the buttons no longer worked in a game. ReCube now opens the buttons, the touchscreen and the menu button anew when
+it wakes, and tries again for a few seconds if nothing is pressed. A game's clock also no longer jumps ahead by the hours slept, except in games that
+live by the time of day. The cause on the handheld is not proven; log.txt says "Woke up" and whether the buttons answer.
+
 XIII did not start in test 31 and has not been tried since. Other games are untested, and many may not work yet.
 
 ## The Game Boy Advance on the lower screen

@@ -221,6 +221,16 @@ std::uint64_t now_ms() {
 }
 }
 
+void Inputs::reopen() {
+    for (const Device& d : devices_) ::close(d.fd);
+    devices_.clear();
+    for (Finger& f : fingers) f.down = f.pressed = false;
+    slot_ = 0;
+    f_pressed_ms_ = 0;
+    menu_pressed = false;
+    open();
+}
+
 void Inputs::open() {
     for (int n = 0; n < 32; ++n) {
         char path[32];

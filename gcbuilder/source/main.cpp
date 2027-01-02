@@ -54,6 +54,7 @@ void set_up_controller() {
            "dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1," + sticks + "platform:Linux,").c_str(),
            1);
     unsetenv("SDL_GAMECONTROLLERCONFIG_FILE");
+    setenv("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1", 1); // SDL drops presses when it believes that its window lost the keys
 }
 
 // BananaOS keeps the time zone in its settings; its menu hands it on, but a start from elsewhere has none.
@@ -137,6 +138,8 @@ gcrt::GameInfo game_info(const std::string& id, lower_screen::Video video = {}) 
     };
     game.pad = lower_screen::pad;
     game.rumble = lower_screen::rumble;
+    game.woken = lower_screen::woken;
+    game.follow_clock = id.starts_with("GAF") || id.starts_with("GAE"); // Animal Crossing
     game.second_socket = gba_port::socket(lower_screen::wake_up);
     game.sound = gba_port::mix;
     game.ending = gba_port::finish;

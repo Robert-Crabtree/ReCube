@@ -1,5 +1,5 @@
 # home.py BUILD-FOLDER [rgds]: goes through the home screen with a pad and leaves pictures of both screens in BUILD-FOLDER/home.
-import os, shutil, struct, subprocess, sys, time
+import os, shutil, signal, struct, subprocess, sys, time
 from PIL import Image
 s = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); rgds = len(sys.argv) > 2; out = s + ("/home-rgds" if rgds else "/home"); SCREEN = ":78" if rgds else ":77"; W, H = (640, 480) if rgds else (1024, 768)
 shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
@@ -7,7 +7,7 @@ for f in ("touch", "keys", "pad"):
     if not os.path.exists(f"{s}/{f}"): os.mkfifo(f"{s}/{f}")
 shutil.rmtree(s + "/gc", ignore_errors=True); subprocess.run([sys.executable, "-I", here + "/make-discs.py", s + "/gc"], check=True); os.remove(s + "/gc/alpha.plain")
 x = subprocess.Popen(["Xvfb", SCREEN, "-screen", "0", f"{W}x{H}x24", "-nocursor"], stderr=subprocess.DEVNULL); time.sleep(1)
-env = dict(os.environ, DISPLAY=SCREEN, SHIM=s, LD_PRELOAD=s + "/shim.so", GCB_WINDOWED=f"{W}x{H}", LIBGL_ALWAYS_SOFTWARE="1", SDL_VIDEO_X11_FORCE_EGL="1")
+env = dict(os.environ, DISPLAY=SCREEN, SHIM=s, LD_PRELOAD=s + "/shim.so", GCB_WINDOWED=f"{W}x{H}", LIBGL_ALWAYS_SOFTWARE="1", SDL_VIDEO_X11_FORCE_EGL="1", SHIM_SLEEPY_PAD="1")
 if rgds: env["SHIM_RGDS"] = "1"
 t = open(s + "/pad", "r+b", buffering=0); n = 0
 def start(*a): 
@@ -30,7 +30,9 @@ def until(done, secs=40):
 rom = s + "/gc/Alpha Racing (USA).iso"; beta = s + "/gc/recomps/Beta Quest (Europe)/recomp.ini"
 UP, DOWN, LEFT, RIGHT, A, B = 13, 14, 15, 16, 1, 0 # as the RG DS Plus numbers them
 try:
-    p = start(); shot("empty"); press(A); shot("roms")
+    p = start(); shot("empty")
+    p.send_signal(signal.SIGSTOP); time.sleep(2.2); p.send_signal(signal.SIGCONT); time.sleep(.6) # BananaOS does this before a sleep
+    press(A); shot("roms")
     press(B); press(A); press(DOWN, 2); press(A); shot("broken")
     press(UP, 2); press(A); shot("options"); press(UP, 2); press(RIGHT); shot("dont-keep")
     press(DOWN); press(A); shot("dont-keep-full"); press(DOWN); press(A); time.sleep(.4); shot("working"); until(lambda: not os.path.exists(rom)); shot("ready")

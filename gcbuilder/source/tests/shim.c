@@ -126,7 +126,13 @@ void* mmap(void* p, size_t n, int prot, int flags, int fd, off_t o) { return mma
 int SDL_PollEvent(SDL_Event* e) {
 	static int (*real)(SDL_Event*);
 	static SDL_Joystick* pad;
-	static int fd = -2;
+	static int fd = -2, dead;
+	static long long before;
+	/* A pad that no longer answers once the program was stopped, until SDL's controller support is started anew. */
+	long long now = now_us();
+	if (before && now - before > 1500000 && getenv("SHIM_SLEEPY_PAD")) { dead = 1; printf("shim: pad dead\n"); }
+	before = now;
+	if (pad && SDL_WasInit(SDL_INIT_GAMECONTROLLER) && !SDL_NumJoysticks()) { close(fd); fd = -2; pad = 0; dead = 0; }
 	if (!real) real = dlsym(RTLD_NEXT, "SDL_PollEvent");
 	if (fd == -2 && SDL_WasInit(SDL_INIT_GAMECONTROLLER) && (fd = open_any(at("pad"), O_RDWR | O_NONBLOCK, 0)) >= 0) {
 		int n = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 4, 17, 0);
@@ -140,7 +146,7 @@ int SDL_PollEvent(SDL_Event* e) {
 		printf("shim: pad %s, mapping from the %s\n", pad ? "on" : SDL_GetError(), config ? "app" : "test");
 	}
 	unsigned char b[2];
-	if (pad && read(fd, b, 2) == 2) {
+	if (pad && read(fd, b, 2) == 2 && !dead) {
 		if (b[0] < 100) SDL_JoystickSetVirtualButton(pad, b[0], b[1]);
 		else SDL_JoystickSetVirtualAxis(pad, b[0] - 100, (b[1] - 128) * 255);
 	}

@@ -72,6 +72,8 @@ int main() {
     finger(3, 793, 200); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 228, "up is positive");
     finger(3, 793, 474); p = read_pad(); check(abs(p.cstick_x - 128) <= 1 && abs(p.cstick_y - 61) <= 1, "two thirds down");
     lift(3); p = read_pad(); check(p.cstick_x == 128 && p.cstick_y == 128, "lifting centres it");
+    finger(3, 1020, 384); lower_screen::woken(); settle(); check(read_pad().cstick_x == 128, "after a sleep no finger is down"); lift(3);
+    finger(3, 1020, 384); check(read_pad().cstick_x == 228, "and the touchscreen answers"); lift(3);
     tap(100, 100); check(read_pad().cstick_x == 128, "touch elsewhere does nothing");
     std::swap(touch, top_screen); finger(3, 1020, 384); check(read_pad().cstick_x == 128, "nor does the upper screen"); lift(3); std::swap(touch, top_screen);
     p = PadState{}; p.connected = true; p.stick_x = p.stick_y = 128; p.cstick_x = 200; p.cstick_y = 40; const PadState real_stick = p;

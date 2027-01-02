@@ -8,6 +8,7 @@
 #include "translate.hpp"
 
 #include <SDL.h>
+#include <starlet/host/wake.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -181,9 +182,18 @@ private:
         return key;
     }
     int stick_axis_ = -1;
+    starlet::host::WakeWatch wake_{1500000000};
     // The next press, or none after a while so that a progress bar moves on.
     Key next_key() {
         for (const Uint32 until = SDL_GetTicks() + 100; !SDL_TICKS_PASSED(SDL_GetTicks(), until);) {
+            if (wake_.woke() > 0) {
+                // The pad as it was before the sleep may be dead. SDL reports it anew, and it is opened below.
+                unsigned users = 0;
+                for (; SDL_WasInit(SDL_INIT_GAMECONTROLLER) && users < 16; ++users) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+                for (; users; --users) SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+                held_ = Key::none;
+                stick_axis_ = -1;
+            }
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
                 if (e.type == SDL_QUIT) quit_ = true;

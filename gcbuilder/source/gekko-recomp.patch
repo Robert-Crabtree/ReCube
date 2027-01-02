@@ -963,7 +963,7 @@ index 9af98e2..d684136 100644
      gcbe_add_layout_tests(gcbe_differential_exact "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact.gcbe;${GCBE_FUZZ_SEED}"
          "gc-gcbe-fuzz-exact;${gcbe_fuzz}/fuzz-exact-base.gcbe;${GCBE_FUZZ_SEED}")
 diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
-index a491a07..5bea717 100644
+index a491a07..93871be 100644
 --- a/frontend/include/gcrt/frontend.hpp
 +++ b/frontend/include/gcrt/frontend.hpp
 @@ -4,6 +4,8 @@
@@ -975,10 +975,15 @@ index a491a07..5bea717 100644
  #include <vector>
  
  namespace gcrt {
-@@ -26,18 +28,57 @@ struct GameInfo {
+@@ -26,18 +28,62 @@ struct GameInfo {
      void (*retrace)(std::uint64_t field) = nullptr;
      // Game thread, at every read of the first controller.
      void (*pad)(PadState&) = nullptr;
++    // Guest thread: the handheld slept, or the program was stopped for a while. The controllers are open again.
++    void (*woken)() = nullptr;
++    // The game lives by the time of day, so its clock catches up after a sleep while it plays. To any other game that
++    // is hours passing within one picture, which no console ever did.
++    bool follow_clock = true;
 +    // Game thread, with the input: how hard the motor runs, 0 for not at all. Without it, as hard as it can.
 +    std::uint16_t (*rumble)() = nullptr;
 +    // Sits in the second controller socket.
@@ -1034,7 +1039,7 @@ index a491a07..5bea717 100644
  int run_frontend(const GameInfo&, int argc, char** argv);
  
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index c582959..fac062c 100644
+index c582959..f0d98fc 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,6 +1,8 @@
@@ -1046,7 +1051,7 @@ index c582959..fac062c 100644
  #include "gcrt/devices.hpp"
  #include "gcrt/gcrt.hpp"
  #include "gcrt/gx_starlet.hpp"
-@@ -12,6 +14,7 @@
+@@ -12,10 +14,12 @@
  #include <GLES3/gl31.h>
  #include <starlet/disc/image.hpp>
  #include <starlet/gx/gles/renderer.hpp>
@@ -1054,7 +1059,12 @@ index c582959..fac062c 100644
  #include <starlet/host/audio_output.hpp>
  #include <starlet/host/controllers.hpp>
  #include <starlet/host/pad.hpp>
-@@ -23,6 +26,7 @@
+ #include <starlet/host/quit.hpp>
++#include <starlet/host/wake.hpp>
+ #ifdef PORT_HAS_OVERLAY
+ #include <spo.h>
+ #endif
+@@ -23,6 +27,7 @@
  #include "../../tools/nav.hpp"
  #include "a64_translate.hpp"
  #include "gcbe/blob.h"
@@ -1062,7 +1072,7 @@ index c582959..fac062c 100644
  #include "gcbe/loader.h"
  #include "gcbe/modules.hpp"
  #include "module_entries.hpp"
-@@ -41,13 +45,16 @@
+@@ -41,13 +46,16 @@
  #include <map>
  #include <cstring>
  #include <dlfcn.h>
@@ -1079,7 +1089,7 @@ index c582959..fac062c 100644
  #include <string>
  #include <sys/resource.h>
  #include <sys/stat.h>
-@@ -66,23 +73,40 @@ std::uint64_t thread_cpu_ns() {
+@@ -66,23 +74,40 @@ std::uint64_t thread_cpu_ns() {
      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
      return std::uint64_t(t.tv_sec) * 1000000000ull + std::uint64_t(t.tv_nsec);
  }
@@ -1131,7 +1141,7 @@ index c582959..fac062c 100644
  
  #ifdef GCRT_PROFILE_GENERATE
  extern "C" int __llvm_profile_write_file(void);
-@@ -256,6 +280,7 @@ public:
+@@ -256,6 +281,7 @@ public:
      // GCRT_EFB_DUMP=DIR writes the EFB before every 120th display copy.
      std::string efb_dump;
      unsigned copies = 0;
@@ -1139,7 +1149,7 @@ index c582959..fac062c 100644
      void draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
          try {
              r_.draw_direct(state, d, memory, sg::TextureCmprModel::gx_candidate_v1);
-@@ -264,6 +289,7 @@ public:
+@@ -264,6 +290,7 @@ public:
              // the run.
              static const bool strict = std::getenv("GCRT_GX_STRICT") != nullptr;
              const bool fatal_error = r_.failed();
@@ -1147,7 +1157,7 @@ index c582959..fac062c 100644
              if (rejected_[e.what()]++ && !strict && !fatal_error) return;
              log("draw failed: %s\n", e.what());
              log("  xf channels %u: %08x %08x %08x %08x, texgens %u, normal mode %u, matrix %u\n", state.xf(0x1009),
-@@ -293,12 +319,18 @@ public:
+@@ -293,12 +320,18 @@ public:
              write_ppm(efb_dump + name, r_.readback(), 640, efb_height_);
              log("efb dump: copy %d,%d %dx%d stride %zu\n", plan.x, plan.y, plan.width, plan.height, plan.stride);
          }
@@ -1169,7 +1179,7 @@ index c582959..fac062c 100644
      }
      std::uint32_t peek(bool depth, int x, int y) override { return depth ? r_.peek_depth(x, y) : r_.peek_color(x, y); }
      int snapshot_efb() override { return r_.snapshot_efb(); }
-@@ -306,6 +338,7 @@ public:
+@@ -306,6 +339,7 @@ public:
          return r_.snapshot_efb(starlet::gx::EfbRegion{x, y, width, height});
      }
      void release_snapshot(int index) override { r_.release_snapshot(index); }
@@ -1177,7 +1187,7 @@ index c582959..fac062c 100644
      bool snapshot_ready(int index) const override { return r_.snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return depth ? r_.peek_depth_snapshot(index, x, y, value) : r_.peek_color_snapshot(index, x, y, value);
-@@ -322,6 +355,9 @@ public:
+@@ -322,6 +356,9 @@ public:
          }
      }
      void wait_snapshot(int index) override { r_.wait_snapshot(index); }
@@ -1187,7 +1197,7 @@ index c582959..fac062c 100644
      bool resident_in(std::uint32_t physical, std::uint32_t size) const override {
          return r_.resident_in(phys(physical), size);
      }
-@@ -331,6 +367,15 @@ public:
+@@ -331,6 +368,15 @@ public:
      }
  
  private:
@@ -1203,7 +1213,7 @@ index c582959..fac062c 100644
      sg::GlesRenderer& r_;
      int efb_height_;
      std::map<std::string, unsigned> rejected_;
-@@ -345,15 +390,16 @@ public:
+@@ -345,15 +391,16 @@ public:
          if (on_attach) on_attach();
      }
      void feed(const std::uint8_t* bytes, std::size_t size) override {
@@ -1223,7 +1233,7 @@ index c582959..fac062c 100644
      bool snapshot_ready(int index) const override { return inner_->snapshot_ready(index); }
      bool peek_snapshot(int index, bool depth, int x, int y, std::uint32_t& value) const override {
          return inner_->peek_snapshot(index, depth, x, y, value);
-@@ -373,6 +419,14 @@ private:
+@@ -373,6 +420,14 @@ private:
      GxBackend* inner_;
  };
  
@@ -1238,7 +1248,7 @@ index c582959..fac062c 100644
  // The libEGL that SDL loaded, and the display of the context current at construction. Empty without EGL.
  struct Egl {
      void* display = nullptr;
-@@ -520,6 +574,7 @@ struct Pads {
+@@ -520,6 +575,7 @@ struct Pads {
      gcnav::Controller nav;
      bool navigating = false;
      void (*adjust)(PadState&) = nullptr;
@@ -1246,7 +1256,46 @@ index c582959..fac062c 100644
      std::uint64_t start = now_ns();
  
      // GameCube positions: A south, B west, X east, Y north.
-@@ -569,6 +624,7 @@ struct Pads {
+@@ -551,9 +607,38 @@ struct Pads {
+     PadState sampled;
+     bool have_sample = false;
+     void update() {
++        const double away = wake.woke();
+         sampled = sample();
+         have_sample = true;
++        const std::uint64_t now = now_ns();
++        if (away > 0) {
++            log("Woke up after %.1f s\n", away);
++            woke_at = now;
++            tries = 0;
++        }
++        if (!woke_at) return;
++        const double since = (now - woke_at) / 1e9;
++        // Not at once alone: the pad may come back later than the game does.
++        if (tries < 4 && since >= tries * 2) {
++            ++tries;
++            if (controllers) controllers->reopen();
++            if (woken) woken();
++            sampled = sample();
++        }
++        const auto off = [](int axis) { return axis < 98 || axis > 158; };
++        if (sampled.buttons || off(sampled.stick_x) || off(sampled.stick_y)) {
++            log("Controller: answers %.1f s after waking\n", since);
++            woke_at = 0;
++        } else if (since > 30) {
++            log("Controller: no press for 30 s after waking (%d joysticks)\n", SDL_NumJoysticks());
++            woke_at = 0;
++        }
+     }
++    // Loading can keep the game's thread from its retraces for a while too; opening the pad again then does no harm.
++    starlet::host::WakeWatch wake{1500000000};
++    std::uint64_t woke_at = 0;
++    int tries = 0;
++    void (*woken)() = nullptr;
+     PadState read(int port) {
+         PadState p;
+         p.connected = port == 0;
+@@ -569,6 +654,7 @@ struct Pads {
      void open_controllers() {
          if (!controllers)
              controllers = std::make_unique<starlet::host::Controllers>(1, [](const char* line) { log("%s\n", line); });
@@ -1254,7 +1303,7 @@ index c582959..fac062c 100644
          controllers->update();
      }
      PadState sample() {
-@@ -697,9 +753,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
+@@ -697,9 +783,10 @@ std::vector<gcbe::PlacedModule> read_placed_modules(starlet::disc::GameVolume& v
      return modules;
  }
  
@@ -1268,7 +1317,7 @@ index c582959..fac062c 100644
      const std::uint64_t opened = now_ns();
      std::array<std::uint8_t, 0x440> header;
      std::vector<std::uint8_t> dol;
-@@ -719,10 +776,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -719,10 +806,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
      request.module_key = gcr::module_key(module_files);
      if (game.symbols) request.symbols = game.symbols;
      if (game.config) request.config = game.config;
@@ -1288,7 +1337,7 @@ index c582959..fac062c 100644
      log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
      gcbe::enable_module_translation(path + ".modules");
      if (!cached) {
-@@ -765,8 +828,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -765,8 +858,7 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
              finished = true;
          });
          while (!finished) {
@@ -1298,7 +1347,7 @@ index c582959..fac062c 100644
              SDL_Delay(16);
          }
          worker.join();
-@@ -780,6 +842,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -780,6 +872,19 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          log("%s: translated %zu functions (%zu KiB of code) in %.1f s, peak RSS %ld MiB\n", game.title, stats.functions,
              stats.code_bytes / 1024, (now_ns() - start) / 1e9, usage.ru_maxrss / 1024);
      }
@@ -1318,7 +1367,7 @@ index c582959..fac062c 100644
      char message[256];
      gcbe_program* loaded = gcbe_load(path.c_str(), message, sizeof message);
      if (!loaded) {
-@@ -787,6 +862,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -787,6 +892,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
          return false;
      }
      if (std::getenv("GCBE_PERFMAP")) gcbe_write_perf_map(loaded);
@@ -1327,7 +1376,7 @@ index c582959..fac062c 100644
      program = {gcbe_functions(loaded), gcbe_function_count(loaded), gcbe_dol_hash(loaded)};
      sampler_add_functions(program.functions, program.count);
      sampler_add_functions(gcbe_parts(loaded), gcbe_part_count(loaded));
-@@ -796,10 +873,92 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -796,10 +903,92 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
  
  // The guest thread limits the speed: in NSMBW on an H700 it waited for a core 3-4% of the time, and 2.5% with this. New
  // threads inherit the priority, so call it once the others exist.
@@ -1421,7 +1470,7 @@ index c582959..fac062c 100644
  int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (argc < 4) {
          std::fprintf(stderr,
-@@ -809,6 +968,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -809,6 +998,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          return 2;
      }
      setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -1429,15 +1478,16 @@ index c582959..fac062c 100644
      handle_quit();
      std::string disc = argv[1], saves = argv[2], cache = argv[3], capture;
      double seconds = 0;
-@@ -821,6 +981,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -821,6 +1011,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      unsigned draw_rate = game.draw_rate;
      Pads pads;
      pads.adjust = game.pad;
++    pads.woken = game.woken;
 +    pads.rumble = game.rumble;
      for (int n = 4; n < argc; ++n) {
          std::string a = argv[n];
          auto value = [&]() -> std::string { return n + 1 < argc ? argv[++n] : ""; };
-@@ -880,6 +1041,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -880,6 +1072,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      int width = 0, height = 0;
      SDL_GL_GetDrawableSize(display.window, &width, &height);
      log("Display: %dx%d\n", width, height);
@@ -1445,7 +1495,7 @@ index c582959..fac062c 100644
      // Before the renderer takes the GL context to its submission thread.
      Program program = game.program;
      bool translated = false;
-@@ -899,20 +1061,48 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -899,20 +1092,48 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
  
      sg::GlesLimits limits;
      limits.efb.height = game.efb_height;
@@ -1498,7 +1548,7 @@ index c582959..fac062c 100644
      renderer.set_swap([&display, &game] {
  #ifdef PORT_HAS_OVERLAY
          overlay::init(game.title,
-@@ -935,7 +1125,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -935,7 +1156,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
              glPixelStorei(GL_PACK_ALIGNMENT, 4);
              glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
@@ -1508,7 +1558,7 @@ index c582959..fac062c 100644
          }
          SDL_GL_SwapWindow(display.window);
      });
-@@ -945,42 +1136,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -945,42 +1167,51 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      if (const char* d = std::getenv("GCRT_EFB_DUMP")) adapter.efb_dump = d;
      StarletOptions gx;
      gx.efb_height = game.efb_height;
@@ -1568,7 +1618,7 @@ index c582959..fac062c 100644
          };
      } else {
          if (!std::getenv("GCRT_GL_INLINE")) SDL_GL_MakeCurrent(display.window, nullptr);
-@@ -995,9 +1195,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -995,9 +1226,18 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      options.retrace_wait = game.retrace_wait;
      options.gx = &backend;
      options.gx_thread = gx_thread;
@@ -1588,7 +1638,7 @@ index c582959..fac062c 100644
      options.pads = [&pads](int port) { return pads.read(port); };
      options.motor = [&pads](int port, bool on) {
          if (pads.controllers) pads.controllers->motor(static_cast<unsigned>(port), on);
-@@ -1007,7 +1216,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1007,7 +1247,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
          std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0,
                        process = process_cpu_ns();
          IdleTime idle = idle_time();
@@ -1597,7 +1647,7 @@ index c582959..fac062c 100644
          sg::GlesStats gles;
          std::uint64_t faults = 0;
          std::uint64_t start = now_ns();
-@@ -1015,49 +1224,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1015,49 +1255,122 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -1656,7 +1706,7 @@ index c582959..fac062c 100644
          poll_quit();
          pads.update();
 +        if (field % 60 == 0) {
-+            follow_console_clock();
++            if (game.follow_clock) follow_console_clock();
 +#ifdef GCRT_WITH_GCBE
 +            gcbe::hot_code_collect();
 +#endif
@@ -1742,7 +1792,7 @@ index c582959..fac062c 100644
          });
          // Fields between new display copies, as the screen shows them.
          static std::uint64_t paced_copies = 0, paced_field = 0;
-@@ -1082,7 +1364,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1082,7 +1395,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
              double frames = static_cast<double>(s.display_copies - stats.copies);
@@ -1751,7 +1801,7 @@ index c582959..fac062c 100644
              double gx_ms = (gx_now - stats.gx) / 1e6;
              double guest_ms = (cpu - stats.cpu) / 1e6 - (gx_thread ? 0.0 : gx_ms);
              const std::uint64_t process = process_cpu_ns();
-@@ -1090,7 +1372,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1090,7 +1403,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const IdleTime idle = idle_time();
              const double idle_ms = (idle.total_ns - stats.idle.total_ns) / 1e6,
                           idle_gx_ms = (idle.gx_busy_ns - stats.idle.gx_busy_ns) / 1e6;
@@ -1760,7 +1810,7 @@ index c582959..fac062c 100644
              const sg::GlesStats r = renderer.stats();
              const double f = frames ? frames : 1.0;
              log("perf: %.1f fps (%.1f drawn), %.1f fields/s; per frame: guest thread %.2f ms, GX %.2f ms (%s), GL thread %.2f ms, guest idle "
-@@ -1103,14 +1385,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1103,14 +1416,14 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const auto& d = r.direct;
              const auto& o = stats.gles.direct;
              log("gl: per frame %.0f draws (%.0f batched, %.0f culled) in %.0f GL draw calls, %.1f segments, %.0f KB vertices, %.0f uniform blocks, "
@@ -1777,7 +1827,7 @@ index c582959..fac062c 100644
                  (r.live_peeks - stats.gles.live_peeks) / f, (r.peek_waits - stats.gles.peek_waits) / f,
                  (r.shader_compiles - stats.gles.shader_compiles) / f,
                  (r.format_conversions - stats.gles.format_conversions) / f,
-@@ -1118,6 +1400,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1118,6 +1431,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -1800,7 +1850,7 @@ index c582959..fac062c 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -1127,7 +1425,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1127,7 +1456,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  log("programs: %llu linked on the GL thread after their draws waited (longest link %llu ms)\n",
                      static_cast<unsigned long long>(links),
                      static_cast<unsigned long long>(r.direct.fallback_link_max_ms));
@@ -1814,7 +1864,7 @@ index c582959..fac062c 100644
              const GxSyncStats sync = gx_sync_stats();
              if (sync.snapshot_tokens != last_sync.snapshot_tokens)
                  log("sync: per frame %.1f snapshot tokens (%.1f forced, %.1f late), %.1f snapshot peeks (%.1f waited)\n",
-@@ -1135,6 +1439,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1135,6 +1470,41 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                      (sync.forced_tokens - last_sync.forced_tokens) / f, (sync.late_tokens - last_sync.late_tokens) / f,
                      (sync.snapshot_peeks - last_sync.snapshot_peeks) / f,
                      (sync.waited_peeks - last_sync.waited_peeks) / f);
@@ -1856,7 +1906,7 @@ index c582959..fac062c 100644
              last_sync = sync;
              stats = {now,  cpu, gx_now, s.display_copies,      s.drawn_frames, field,         process,
                       idle, gl,  r,      ram_tracking_faults(), stats.start,    stats.captures};
-@@ -1150,6 +1489,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -1150,6 +1520,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      std::string error;
      pads.start = now_ns();
